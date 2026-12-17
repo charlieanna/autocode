@@ -1208,7 +1208,7 @@ class SourceBindingTests(unittest.TestCase):
             explicit_ignored_file,
         )
         leading_slash_ignore, _, _ = probe._python_targets(
-            ["--ignore=/tests/ignored", "tests/ignored"],
+            ["--ignore=/tests/ignored", "tests"],
             "pytest",
             self.tree,
         )
@@ -1296,6 +1296,91 @@ class SourceBindingTests(unittest.TestCase):
         sym_result = self.probe("pytest", f"{sys.executable} -m pytest -q tests/clean")
         self.assertEqual("unverified", sym_result["status"], sym_result)
         self.assertIn("live workspace", sym_result["reason"])
+        sym.unlink()
+
+        # 6. Exposed .venv symlink (with pyvenv.cfg) in a clean repo does NOT false-positive on full-repo discovery.
+        import autocode_source_probe as probe
+
+        self.write(self.workspace, {".venv/pyvenv.cfg": "home = /usr/bin\n", ".venv/lib/test_pkg.py": "pass\n"})
+        clean_root = self.tree / "clean_repo"
+        self.write(clean_root, {"test_ok.py": "def test_ok():\n    assert True\n"})
+        (clean_root / ".venv").symlink_to(self.workspace / ".venv")
+        clean_targets, clean_dirs, _ = probe._python_targets(
+            ["discover", "-v"], "unittest", clean_root, tree=clean_root
+        )
+        self.assertEqual([("test_ok", (clean_root / "test_ok.py").resolve())], clean_targets)
+        self.assertEqual([clean_root.resolve()], clean_dirs)
+        clean_pt_targets, clean_pt_dirs, _ = probe._python_targets(["-q"], "pytest", clean_root, tree=clean_root)
+        self.assertEqual([("test_ok", (clean_root / "test_ok.py").resolve())], clean_pt_targets)
+        self.assertEqual([clean_root.resolve()], clean_pt_dirs)
+
+        # 7. An in-tree virtualenv under backend/.venv must NOT prune sibling backend/tests/.
+
+        self.write(
+            self.tree,
+            {
+                "backend/.venv/pyvenv.cfg": "home = /usr/bin\n",
+                "backend/.venv/lib/python3.12/site-packages/pkg.py": "X = 1\n",
+                "backend/tests/test_backend_leak.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        mono_targets, _, _ = probe._python_targets(
+            ["discover", "-v"],
+            "unittest",
+            self.tree,
+            skip_roots=(self.tree / "backend/.venv/lib/python3.12/site-packages",),
+            tree=self.tree,
+        )
+        self.assertIn(
+            ("test_backend_leak", (self.tree / "backend/tests/test_backend_leak.py").resolve()),
+            mono_targets,
+        )
+
+        # 8. PYTHONPATH=src unittest discover -s pkg walks src/pkg via find_spec and catches live leaks.
+        self.write(
+            self.tree,
+            {
+                "src/pkg/__init__.py": "",
+                "src/pkg/test_src_leak.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        pp_result = self.probe(
+            "unittest",
+            f"env PYTHONPATH=src {sys.executable} -m unittest discover -v -s pkg",
+            env={"PYTHONPATH": f"src{os.pathsep}{Path(verify.__file__).parent}"},
+        )
+        self.assertEqual("unverified", pp_result["status"], pp_result)
+        self.assertIn("live workspace", pp_result["reason"])
+
+        # 9. pytest --ignore <sub/conftest.py> still observes conftest.py (real pytest still loads it).
+        self.write(
+            self.tree,
+            {
+                "tests/a/test_ok.py": "def test_ok():\n    assert True\n",
+                "tests/a/sub/conftest.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        ig_conftest = self.probe(
+            "pytest",
+            f"{sys.executable} -m pytest -q --ignore tests/a/sub/conftest.py tests/a",
+        )
+        self.assertEqual("unverified", ig_conftest["status"], ig_conftest)
+        self.assertIn("live workspace", ig_conftest["reason"])
+
+        # 10. unittest shell-globbed selectors observe matched files and catch live leaks.
+        self.write(
+            self.tree,
+            {
+                "test_ok_glob.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                "test_leak_glob.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        ut_glob = self.probe(
+            "unittest",
+            f"{sys.executable} -m unittest -v test_ok_glob.py test_leak_*.py",
+        )
+        self.assertEqual("unverified", ut_glob["status"], ut_glob)
+        self.assertIn("live workspace", ut_glob["reason"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is not installed")
     def test_node_relative_import_resolves_from_the_importing_file(self):

@@ -675,6 +675,8 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
 
     active_patterns = (discover_pattern,) if discover else tuple(file_patterns)
     env_roots = tuple(Path(item).resolve() for item in skip_roots)
+    prefix_path = Path(sys.prefix).resolve()
+    active_venv = prefix_path if prefix_path != Path(sys.base_prefix).resolve() else None
     targets = []
     selected_dirs = []
     dir_conftests = []
@@ -720,14 +722,13 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
             for name in sorted(dirs):
                 if name in {".git", "__pycache__", "node_modules", ".autocode"}:
                     continue
+                if name in {".venv", "venv"} and (current_path / name / "pyvenv.cfg").is_file():
+                    continue
                 child = (current_path / name).resolve()
                 if any(child == ig or child.is_relative_to(ig) for ig in effective_ignores):
                     continue
-                if any(
-                    child == env
-                    or child.is_relative_to(env)
-                    or (child.is_relative_to(root) and env.is_relative_to(child))
-                    for env in env_roots
+                if (active_venv is not None and (child == active_venv or child.is_relative_to(active_venv))) or any(
+                    child == env or child.is_relative_to(env) for env in env_roots
                 ):
                     continue
                 if not child.is_relative_to(tree_root):
@@ -739,11 +740,12 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                 if not name.endswith(".py"):
                     continue
                 member = (current_path / name).resolve()
-                if any(member == ig or member.is_relative_to(ig) for ig in effective_ignores):
-                    continue
                 if kind == "pytest" and name == "conftest.py":
                     dir_conftests.append(member)
-                elif matches_test_file(name):
+                    continue
+                if any(member == ig or member.is_relative_to(ig) for ig in effective_ignores):
+                    continue
+                if matches_test_file(name):
                     found.append((importable_name(member), member))
         return found
 
@@ -761,7 +763,21 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
             if pkg_dir.is_dir():
                 selected_dirs.append(pkg_dir)
                 targets.extend(collect_directory(pkg_dir))
-            return list(dict.fromkeys(targets)), selected_dirs, dir_conftests
+            else:
+                saved_modules = sys.modules.copy()
+                try:
+                    spec = importlib.util.find_spec(discover_start_arg)
+                except (Exception, SystemExit):
+                    spec = None
+                finally:
+                    sys.modules.clear()
+                    sys.modules.update(saved_modules)
+                for location in getattr(spec, "submodule_search_locations", None) or ():
+                    loc_path = Path(location).resolve()
+                    selected_dirs.append(loc_path)
+                    if loc_path.is_dir():
+                        targets.extend(collect_directory(loc_path))
+            return list(dict.fromkeys(targets)), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
         selected_dirs.append(fs_start)
         return [], selected_dirs, dir_conftests
 
@@ -777,7 +793,7 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
             matched_directory = True
             selected_dirs.append(path)
             targets.extend(collect_directory(path))
-        elif kind == "pytest" and any(char in selector for char in "*?["):
+        elif any(char in selector for char in "*?["):
             pattern = selector if os.path.isabs(selector) else str(root / selector)
             prefix_text = re.split(r"[*?\[]", selector, maxsplit=1)[0]
             if prefix_text:
@@ -789,10 +805,14 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                 resolved = Path(entry).resolve()
                 if resolved.suffix == ".py" and resolved.is_file():
                     targets.append((importable_name(resolved), resolved))
-                elif resolved.is_dir():
+                elif kind == "pytest" and resolved.is_dir():
                     matched_directory = True
                     selected_dirs.append(resolved)
                     targets.extend(collect_directory(resolved))
+                elif kind == "unittest" and resolved.is_dir() and resolved.is_relative_to(root):
+                    mod = _module_name(resolved, root)
+                    if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", mod):
+                        targets.append((mod, None))
         elif re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", selector):
             targets.append((selector, None))
     if targets or matched_directory:
