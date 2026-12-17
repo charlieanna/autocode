@@ -1104,6 +1104,318 @@ class SourceBindingTests(unittest.TestCase):
                 self.assertEqual(source_binding.UNOBSERVED, result["status"], result)
                 self.assertIn("import", result["reason"])
 
+    def test_python_directory_node_id_and_discover_selectors_scope_observation(self):
+        # Live django-filteredrelation-join-lifecycle (2026-12-16): `pytest tests/filtered_relation tests/queries`
+        # fell through to scanning all 3,134 repo test files and timed out at 90s because _python_targets did not
+        # recognize directory selectors (or pytest :: node IDs or unittest discover -s directories).
+        import autocode_source_probe as probe
+
+        self.write(
+            self.tree,
+            {
+                "app.py": "VALUE = 1\n",
+                "tests/__init__.py": "",
+                "tests/filtered_relation/__init__.py": "",
+                "tests/filtered_relation/tests.py": "from app import VALUE\ndef test_fr():\n    assert VALUE == 1\n",
+                "tests/queries/__init__.py": "",
+                "tests/queries/test_q.py": "from app import VALUE\ndef test_q():\n    assert VALUE == 1\n",
+                "tests/unrelated/test_other.py": "import importlib\ndef test_other():\n    assert True\n",
+                "tests/empty/.keep": "",
+                "tests/ignored/test_skip.py": "import importlib\ndef test_skip():\n    assert True\n",
+                "tests/dir[1]/test_bracket.py": "from app import VALUE\ndef test_b():\n    assert VALUE == 1\n",
+            },
+        )
+        # 1. Directory selectors observe only tests under those directories (and resolve nested package names).
+        dir_targets, _, _ = probe._python_targets(
+            ["-q", "-o", "python_files=test*.py", "tests/filtered_relation", "tests/queries"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual(
+            [
+                ("tests.filtered_relation.tests", (self.tree / "tests/filtered_relation/tests.py").resolve()),
+                ("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve()),
+            ],
+            dir_targets,
+        )
+        dir_result = self.probe(
+            "pytest",
+            f"{sys.executable} -m pytest -q tests/filtered_relation tests/queries",
+        )
+        self.assertEqual("established", dir_result["status"], dir_result)
+        observed_tests = {row["path"] for row in dir_result["observations"] if row.get("kind") == "python_test"}
+        self.assertEqual(
+            {
+                str((self.tree / "tests/filtered_relation/tests.py").resolve()),
+                str((self.tree / "tests/queries/test_q.py").resolve()),
+            },
+            observed_tests,
+        )
+
+        # 2. Mixed file + directory selectors keep both instead of dropping the directory.
+        mixed, _, _ = probe._python_targets(
+            ["tests/filtered_relation/tests.py", "tests/queries"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual(dir_targets, mixed)
+
+        # 3. Pytest :: node ID selector maps to its test file (and --pyargs dotted node IDs keep module name).
+        node_id, _, _ = probe._python_targets(
+            ["tests/queries/test_q.py::TestQ::test_q[a/b]"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual([("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve())], node_id)
+        pyargs_targets, _, _ = probe._python_targets(
+            ["--pyargs", "pkg.test_ok", "pkg.test_leak::test_fn"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual([("pkg.test_ok", None), ("pkg.test_leak", None)], pyargs_targets)
+
+        # 4. Literal path containing brackets is resolved as a file before glob handling.
+        bracket, _, _ = probe._python_targets(["tests/dir[1]/test_bracket.py"], "pytest", self.tree)
+        self.assertEqual([("test_bracket", (self.tree / "tests/dir[1]/test_bracket.py").resolve())], bracket)
+
+        # 5. Empty directory selector returns [] rather than falling back to the whole repo.
+        empty_targets, _, _ = probe._python_targets(["tests/empty"], "pytest", self.tree)
+        self.assertEqual([], empty_targets)
+
+        # 6. --ignore skips subdirectories discovered during traversal, NEVER explicitly selected paths or leading-/.
+        traversed_ignored, _, _ = probe._python_targets(
+            ["--ignore", "tests/ignored", "--ignore", "tests/unrelated", "--ignore", "tests/dir[1]", "tests"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual(dir_targets, traversed_ignored)
+        explicit_ignored_dir, _, _ = probe._python_targets(
+            ["--ignore", "tests/ignored", "tests/queries", "tests/ignored"],
+            "pytest",
+            self.tree,
+        )
+        self.assertIn(
+            ("test_skip", (self.tree / "tests/ignored/test_skip.py").resolve()),
+            explicit_ignored_dir,
+        )
+        explicit_ignored_file, _, _ = probe._python_targets(
+            ["--ignore", "tests/ignored/test_skip.py", "tests/ignored/test_skip.py", "tests/queries"],
+            "pytest",
+            self.tree,
+        )
+        self.assertIn(
+            ("test_skip", (self.tree / "tests/ignored/test_skip.py").resolve()),
+            explicit_ignored_file,
+        )
+        leading_slash_ignore, _, _ = probe._python_targets(
+            ["--ignore=/tests/ignored", "tests"],
+            "pytest",
+            self.tree,
+        )
+        self.assertIn(
+            ("test_skip", (self.tree / "tests/ignored/test_skip.py").resolve()),
+            leading_slash_ignore,
+        )
+
+        # 7. unittest discover -s / --start-directory (path, attached -s, dotted pkg) and -c boolean flag.
+        for discover_args in (
+            ["discover", "-s", "tests/queries", "-t", "."],
+            ["discover", "--start-directory=tests/queries", "-t", "."],
+            ["discover", "-stests/queries", "-t", "."],
+            ["discover", "tests/queries"],
+        ):
+            with self.subTest(discover=discover_args):
+                found, _, _ = probe._python_targets(discover_args, "unittest", self.tree)
+                self.assertEqual(
+                    [("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve())],
+                    found,
+                )
+        dotted_discover, _, _ = probe._python_targets(["discover", "-v", "-s", "tests.queries"], "unittest", self.tree)
+        self.assertIn(("tests.queries", None), dotted_discover)
+        self.assertIn(("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve()), dotted_discover)
+        # Non-discover unittest keeps package names as dotted targets instead of walking directories.
+        pkg_targets, _, _ = probe._python_targets(["-v", "-c", "tests"], "unittest", self.tree)
+        self.assertEqual([("tests", None)], pkg_targets)
+
+    def test_python_directory_and_pattern_escapes_remain_fail_closed(self):
+        # Every fail-closed escape path across pytest and unittest selectors must still hold as unverified.
+        self.write(
+            self.workspace,
+            {
+                "live_mod.py": "SECRET = 1\n",
+                "escape/test_live.py": "def test_live():\n    assert True\n",
+                "escape_empty/conftest.py": "import os\n",
+            },
+        )
+        live_ref = repr(str(self.workspace))
+        self.write(
+            self.tree,
+            {
+                "pytest.ini": "[pytest]\n",
+                "tests/__init__.py": f"import sys\nsys.path.insert(0, {live_ref})\n",
+                "tests/clean/test_ok.py": "def test_ok():\n    assert True\n",
+                "tests/custom/check_leak.py": f"LIVE = {live_ref}\ndef test_c():\n    assert True\n",
+                "tests/conftest_only/conftest.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        # 1. Non-discover unittest package selector observes tests/__init__.py and catches live workspace leak.
+        ut_pkg = self.probe("unittest", f"{sys.executable} -m unittest -v tests")
+        self.assertEqual("unverified", ut_pkg["status"], ut_pkg)
+        self.assertIn("live workspace", ut_pkg["reason"])
+
+        # 2. Custom python_files (-o) and unittest discover -p observe non-TEST_MODULE files.
+        custom_pt = self.probe("pytest", f"{sys.executable} -m pytest -q -o python_files=check_*.py tests/custom")
+        self.assertEqual("unverified", custom_pt["status"], custom_pt)
+        self.assertIn("live workspace", custom_pt["reason"])
+        custom_ut = self.probe("unittest", f"{sys.executable} -m unittest discover -s tests/custom -p check_*.py")
+        self.assertEqual("unverified", custom_ut["status"], custom_ut)
+        self.assertIn("live workspace", custom_ut["reason"])
+
+        # 3. conftest.py-only directory is observed and catches live workspace leak.
+        conftest_only = self.probe("pytest", f"{sys.executable} -m pytest -q tests/conftest_only")
+        self.assertEqual("unverified", conftest_only["status"], conftest_only)
+        self.assertIn("live workspace", conftest_only["reason"])
+
+        # 4. Outside directory selectors (even empty/conftest-only, with -c or unittest discover -s) are held.
+        outside_rel = os.path.relpath(self.workspace / "escape", self.tree)
+        outside_empty_rel = os.path.relpath(self.workspace / "escape_empty", self.tree)
+        for fw, cmd in (
+            ("pytest", f"{sys.executable} -m pytest -q {outside_rel}"),
+            ("pytest", f"{sys.executable} -m pytest -q -c pytest.ini {outside_empty_rel}"),
+            ("unittest", f"{sys.executable} -m unittest discover -v -s {outside_empty_rel} -p check_*.py"),
+            ("pytest", f"{sys.executable} -m pytest -q {self.workspace / 'escape' / 'test_*.py'}"),
+        ):
+            with self.subTest(cmd=cmd):
+                result = self.probe(fw, cmd)
+                self.assertEqual("unverified", result["status"], result)
+                self.assertIn("live workspace", result["reason"])
+
+        # 5. Symlinked subdirectory inside a selected directory pointing into live workspace is held.
+        sym = self.tree / "tests/clean/symdir"
+        sym.symlink_to(self.workspace / "escape")
+        sym_result = self.probe("pytest", f"{sys.executable} -m pytest -q tests/clean")
+        self.assertEqual("unverified", sym_result["status"], sym_result)
+        self.assertIn("live workspace", sym_result["reason"])
+        sym.unlink()
+
+        # 6. Exposed .venv symlink (with pyvenv.cfg) in a clean repo does NOT false-positive on full-repo discovery.
+        import autocode_source_probe as probe
+
+        self.write(self.workspace, {".venv/pyvenv.cfg": "home = /usr/bin\n", ".venv/lib/test_pkg.py": "pass\n"})
+        clean_root = self.tree / "clean_repo"
+        self.write(clean_root, {"test_ok.py": "def test_ok():\n    assert True\n"})
+        (clean_root / ".venv").symlink_to(self.workspace / ".venv")
+        clean_targets, clean_dirs, _ = probe._python_targets(
+            ["discover", "-v"], "unittest", clean_root, tree=clean_root
+        )
+        self.assertEqual([("test_ok", (clean_root / "test_ok.py").resolve())], clean_targets)
+        self.assertEqual([clean_root.resolve()], clean_dirs)
+        clean_pt_targets, clean_pt_dirs, _ = probe._python_targets(["-q"], "pytest", clean_root, tree=clean_root)
+        self.assertEqual([("test_ok", (clean_root / "test_ok.py").resolve())], clean_pt_targets)
+        self.assertEqual([clean_root.resolve()], clean_pt_dirs)
+
+        # 7. An in-tree virtualenv under backend/.venv must NOT prune sibling backend/tests/.
+
+        self.write(
+            self.tree,
+            {
+                "backend/__init__.py": "",
+                "backend/.venv/pyvenv.cfg": "home = /usr/bin\n",
+                "backend/.venv/lib/python3.12/site-packages/pkg.py": "X = 1\n",
+                "backend/tests/__init__.py": "",
+                "backend/tests/test_backend_leak.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        mono_targets, _, _ = probe._python_targets(
+            ["discover", "-v"],
+            "unittest",
+            self.tree,
+            skip_roots=(self.tree / "backend/.venv/lib/python3.12/site-packages",),
+            tree=self.tree,
+        )
+        self.assertIn(
+            ("backend.tests.test_backend_leak", (self.tree / "backend/tests/test_backend_leak.py").resolve()),
+            mono_targets,
+        )
+        # Non-package data directories (no __init__.py) holding fixture symlinks are not recursed by unittest discover.
+        data_repo = self.tree / "data_fixture_repo"
+        self.write(
+            data_repo,
+            {
+                "tests/__init__.py": "",
+                "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+            },
+        )
+        data_link = data_repo / "tests/data/root"
+        data_link.parent.mkdir(parents=True, exist_ok=True)
+        data_link.symlink_to("/")
+        self.addCleanup(data_link.unlink, missing_ok=True)
+        for ut_args in (["discover", "-v"], ["-v"]):
+            with self.subTest(ut_args=ut_args):
+                ut_data_targets, ut_data_dirs, _ = probe._python_targets(ut_args, "unittest", data_repo, tree=data_repo)
+                self.assertEqual([("tests.test_ok", (data_repo / "tests/test_ok.py").resolve())], ut_data_targets)
+                self.assertEqual([data_repo.resolve()], ut_data_dirs)
+        # Meanwhile a package symlink (with __init__.py) pointing into live workspace IS caught by unittest discover.
+        self.write(self.workspace, {"escape_pkg/__init__.py": "", "escape_pkg/test_live.py": "pass\n"})
+        pkg_link = data_repo / "tests/ext"
+        pkg_link.symlink_to(self.workspace / "escape_pkg")
+        self.addCleanup(pkg_link.unlink, missing_ok=True)
+        _, ut_pkg_dirs, _ = probe._python_targets(["discover", "-v"], "unittest", data_repo, tree=data_repo)
+        self.assertIn((self.workspace / "escape_pkg").resolve(), ut_pkg_dirs)
+
+        # 8. PYTHONPATH=src unittest discover -s pkg walks src/pkg via find_spec and catches live leaks.
+        self.write(
+            self.tree,
+            {
+                "src/pkg/__init__.py": "",
+                "src/pkg/test_src_leak.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        pp_result = self.probe(
+            "unittest",
+            f"env PYTHONPATH=src {sys.executable} -m unittest discover -v -s pkg",
+            env={"PYTHONPATH": f"src{os.pathsep}{Path(verify.__file__).parent}"},
+        )
+        self.assertEqual("unverified", pp_result["status"], pp_result)
+        self.assertIn("live workspace", pp_result["reason"])
+
+        # 9. pytest --ignore <sub/conftest.py> still observes conftest.py (real pytest still loads it).
+        self.write(
+            self.tree,
+            {
+                "tests/a/test_ok.py": "def test_ok():\n    assert True\n",
+                "tests/a/sub/conftest.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        ig_conftest = self.probe(
+            "pytest",
+            f"{sys.executable} -m pytest -q --ignore tests/a/sub/conftest.py tests/a",
+        )
+        self.assertEqual("unverified", ig_conftest["status"], ig_conftest)
+        self.assertIn("live workspace", ig_conftest["reason"])
+
+        # 10. unittest shell-globbed selectors observe matched files and catch live leaks.
+        self.write(
+            self.tree,
+            {
+                "test_ok_glob.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                "test_leak_glob.py": f"LIVE = {live_ref}\n",
+            },
+        )
+        ut_glob = self.probe(
+            "unittest",
+            f"{sys.executable} -m unittest -v test_ok_glob.py test_leak_*.py",
+        )
+        self.assertEqual("unverified", ut_glob["status"], ut_glob)
+        self.assertIn("live workspace", ut_glob["reason"])
+        # Unittest glob matching root itself (../*) must not crash _module_name and must still hold outside escapes.
+        ut_parent_glob = self.probe(
+            "unittest",
+            f"{sys.executable} -m unittest -v ../* {outside_rel}/test_live.py",
+        )
+        self.assertEqual("unverified", ut_parent_glob["status"], ut_parent_glob)
+        self.assertIn("live workspace", ut_parent_glob["reason"])
+
     @unittest.skipUnless(shutil.which("node"), "Node is not installed")
     def test_node_relative_import_resolves_from_the_importing_file(self):
         # import.meta.resolve ignores its parent URL in the observer's -e module: a nested
