@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fnmatch
+import glob
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -593,12 +595,24 @@ def _module_name(path, root):
     return ".".join(parts)
 
 
-def _python_targets(words, kind, root, *, script=False):
+def _glob_patterns(value) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return tuple(value.split())
+    if isinstance(value, (list, tuple)):
+        return tuple(part for item in value if isinstance(item, str) for part in item.split())
+    return ()
+
+
+def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_roots=(), tree=None):
     root = Path(root).resolve()
-    value_options = PYTHON_VALUE_OPTIONS | ({"-s"} if kind == "unittest" else set())
+    tree_root = Path(tree).resolve() if tree is not None else root
+    value_options = (PYTHON_VALUE_OPTIONS - {"-c"}) | {"-s"} if kind == "unittest" else PYTHON_VALUE_OPTIONS
     values = [] if script else _selectors(words, value_options, stop=("--",))
-    discover_start = None
+    discover = False
+    discover_start_arg = None
+    discover_pattern = "test*.py"
     if kind == "unittest" and values[:1] == ["discover"]:
+        discover = True
         discover_args = values[1:]
         values = []
         index = 0
@@ -607,38 +621,67 @@ def _python_targets(words, kind, root, *, script=False):
             if word == "--":
                 break
             if word in ("-s", "--start-directory") and index + 1 < len(words):
-                discover_start = (root / words[index + 1]).resolve()
+                discover_start_arg = words[index + 1]
                 index += 2
                 continue
             if word.startswith(("-s=", "--start-directory=")):
-                discover_start = (root / word.split("=", 1)[1]).resolve()
+                discover_start_arg = word.split("=", 1)[1]
+                index += 1
+                continue
+            if word.startswith("-s") and not word.startswith("--") and len(word) > 2:
+                discover_start_arg = word[2:]
+                index += 1
+                continue
+            if word in ("-p", "--pattern") and index + 1 < len(words):
+                discover_pattern = words[index + 1]
+                index += 2
+                continue
+            if word.startswith(("-p=", "--pattern=")):
+                discover_pattern = word.split("=", 1)[1]
+                index += 1
+                continue
+            if word.startswith("-p") and not word.startswith("--") and len(word) > 2:
+                discover_pattern = word[2:]
                 index += 1
                 continue
             if word in value_options:
                 index += 2
                 continue
             index += 1
-        if discover_start is None and discover_args:
-            discover_start = (root / discover_args[0]).resolve()
-    ignored = set()
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if word in ("--ignore", "--ignore-glob") and index + 1 < len(words):
-            ignored.add(words[index + 1])
-            index += 2
-            continue
-        if word.startswith(("--ignore=", "--ignore-glob=")):
-            ignored.add(word.split("=", 1)[1])
-        index += 1
-    targets = []
+        if discover_start_arg is None and discover_args:
+            discover_start_arg = discover_args[0]
+        if discover_pattern == "test*.py" and len(discover_args) > 1:
+            discover_pattern = discover_args[1]
 
-    def is_ignored(path):
-        if not ignored or not path.is_relative_to(root):
-            return False
-        relative = path.relative_to(root).as_posix()
-        return relative in ignored or any(
-            (prefix := item.strip("/")) and relative.startswith(prefix + "/") for item in ignored
+    ignored_paths = []
+    if kind == "pytest":
+        index = 0
+        while index < len(words):
+            word = words[index]
+            if word == "--":
+                break
+            if word == "--ignore" and index + 1 < len(words):
+                ignored_paths.append((root / words[index + 1]).resolve())
+                index += 2
+                continue
+            if word.startswith("--ignore="):
+                ignored_paths.append((root / word.split("=", 1)[1]).resolve())
+                index += 1
+                continue
+            if word in value_options:
+                index += 2
+                continue
+            index += 1
+
+    active_patterns = (discover_pattern,) if discover else tuple(file_patterns)
+    env_roots = tuple(Path(item).resolve() for item in skip_roots)
+    targets = []
+    selected_dirs = []
+    dir_conftests = []
+
+    def matches_test_file(name):
+        return bool(python_tests.TEST_MODULE.match(name)) or any(
+            fnmatch.fnmatch(name, pattern) for pattern in active_patterns
         )
 
     def importable_name(path):
@@ -655,44 +698,107 @@ def _python_targets(words, kind, root, *, script=False):
         return path.stem
 
     def collect_directory(directory):
-        return [
-            (importable_name(member), member)
-            for member in sorted(
-                path.resolve()
-                for path in directory.rglob("*.py")
-                if python_tests.TEST_MODULE.match(path.name) and not is_ignored(path.resolve())
-            )
-        ]
+        # Real pytest applies --ignore only when traversing inside a directory, never to an
+        # explicitly passed path or directory itself.
+        effective_ignores = [ig for ig in ignored_paths if not directory.is_relative_to(ig)]
+        found = []
+        visited = set()
+        for current, dirs, filenames in os.walk(directory, followlinks=True):
+            current_path = Path(current)
+            resolved_dir = current_path.resolve()
+            try:
+                st = resolved_dir.stat()
+            except OSError:
+                dirs[:] = []
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in visited:
+                dirs[:] = []
+                continue
+            visited.add(key)
+            kept = []
+            for name in sorted(dirs):
+                if name in {".git", "__pycache__", "node_modules", ".autocode"}:
+                    continue
+                child = (current_path / name).resolve()
+                if any(child == ig or child.is_relative_to(ig) for ig in effective_ignores):
+                    continue
+                if any(
+                    child == env
+                    or child.is_relative_to(env)
+                    or (child.is_relative_to(root) and env.is_relative_to(child))
+                    for env in env_roots
+                ):
+                    continue
+                if not child.is_relative_to(tree_root):
+                    selected_dirs.append(child)
+                    continue
+                kept.append(name)
+            dirs[:] = kept
+            for name in sorted(filenames):
+                if not name.endswith(".py"):
+                    continue
+                member = (current_path / name).resolve()
+                if any(member == ig or member.is_relative_to(ig) for ig in effective_ignores):
+                    continue
+                if kind == "pytest" and name == "conftest.py":
+                    dir_conftests.append(member)
+                elif matches_test_file(name):
+                    found.append((importable_name(member), member))
+        return found
+
+    if discover:
+        if discover_start_arg is None:
+            selected_dirs.append(root)
+            return collect_directory(root), selected_dirs, dir_conftests
+        fs_start = (root / discover_start_arg).resolve()
+        if fs_start.is_dir():
+            selected_dirs.append(fs_start)
+            return collect_directory(fs_start), selected_dirs, dir_conftests
+        if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", discover_start_arg):
+            pkg_dir = root.joinpath(*discover_start_arg.split(".")).resolve()
+            targets.append((discover_start_arg, None))
+            if pkg_dir.is_dir():
+                selected_dirs.append(pkg_dir)
+                targets.extend(collect_directory(pkg_dir))
+            return list(dict.fromkeys(targets)), selected_dirs, dir_conftests
+        selected_dirs.append(fs_start)
+        return [], selected_dirs, dir_conftests
 
     matched_directory = False
     for value in values:
         selector = value.partition("::")[0] if kind == "pytest" and "::" in value else value
         if not selector:
             continue
-        if any(char in selector for char in "*?["):
-            for entry in sorted(root.glob(selector)):
-                resolved = entry.resolve()
-                if resolved.suffix == ".py" and resolved.is_file() and not is_ignored(resolved):
+        path = (root / selector).resolve()
+        if path.suffix == ".py" and path.is_file():
+            targets.append((importable_name(path), path))
+        elif kind == "pytest" and path.is_dir():
+            matched_directory = True
+            selected_dirs.append(path)
+            targets.extend(collect_directory(path))
+        elif kind == "pytest" and any(char in selector for char in "*?["):
+            pattern = selector if os.path.isabs(selector) else str(root / selector)
+            prefix_text = re.split(r"[*?\[]", selector, maxsplit=1)[0]
+            if prefix_text:
+                prefix_path = Path(prefix_text)
+                if not prefix_path.is_absolute():
+                    prefix_path = root / prefix_path
+                selected_dirs.append(prefix_path.resolve())
+            for entry in sorted(glob.glob(pattern, recursive=True)):
+                resolved = Path(entry).resolve()
+                if resolved.suffix == ".py" and resolved.is_file():
                     targets.append((importable_name(resolved), resolved))
                 elif resolved.is_dir():
                     matched_directory = True
+                    selected_dirs.append(resolved)
                     targets.extend(collect_directory(resolved))
-            continue
-        path = (root / selector).resolve()
-        if path.suffix == ".py" and path.is_file():
-            if not is_ignored(path):
-                targets.append((importable_name(path), path))
-        elif path.is_dir():
-            matched_directory = True
-            targets.extend(collect_directory(path))
-        elif re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", value):
-            targets.append((value, None))
+        elif re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", selector):
+            targets.append((selector, None))
     if targets or matched_directory:
-        return list(dict.fromkeys(targets))
-    start = discover_start if discover_start is not None else root
-    if not start.is_dir():
-        return []
-    return collect_directory(start)
+        return list(dict.fromkeys(targets)), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
+    selected_dirs.append(root)
+    return collect_directory(root), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
 
 
 def _python_file_root(node, filename):
@@ -1530,6 +1636,7 @@ def _python(request):
             for source in files:
                 observe_file(source, "source", paths, search_paths)
 
+    pytest_file_patterns = ()
     if kind == "pytest":
         pytest_root, inicfg, setup_errors = _pytest_setup(arguments, root)
         errors.extend(setup_errors)
@@ -1544,6 +1651,8 @@ def _python(request):
         if configured_addopts:
             pytest_root, inicfg, setup_errors = _pytest_setup(arguments, root)
             errors.extend(setup_errors)
+        if inicfg is not None:
+            pytest_file_patterns = _glob_patterns(inicfg("python_files"))
         if pytest_root is not None:
             observations.append({"kind": "pytest_rootdir", "path": str(pytest_root), "role": "root"})
             values = inicfg("pythonpath")
@@ -1568,7 +1677,17 @@ def _python(request):
             for path in files:
                 observe_file(path, "test", inherited, search_paths)
     else:
-        targets = _python_targets(arguments, kind, root)
+        targets, selected_dirs, dir_conftests = _python_targets(
+            arguments,
+            kind,
+            root,
+            file_patterns=pytest_file_patterns,
+            skip_roots=(*dependencies, *site_paths),
+            tree=tree,
+        )
+        for directory in selected_dirs:
+            if not directory.is_relative_to(tree):
+                observations.append({"kind": "python_test", "path": str(directory), "role": "test"})
         target_paths = {path.resolve() for _name, path in targets if path is not None}
         for name, path in targets:
             context = path
@@ -1583,8 +1702,8 @@ def _python(request):
                     context = candidate
             resolve(name, context=str(context) if context is not None else None, paths=scoped)
         if kind == "pytest":
-            conftests = set()
-            starts = [root, *(path.parent for _name, path in targets if path is not None)]
+            conftests = set(dir_conftests)
+            starts = [root, *selected_dirs, *(path.parent for _name, path in targets if path is not None)]
             for start in starts:
                 directory = start.resolve()
                 while directory.is_relative_to(tree):
