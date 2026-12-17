@@ -1319,8 +1319,10 @@ class SourceBindingTests(unittest.TestCase):
         self.write(
             self.tree,
             {
+                "backend/__init__.py": "",
                 "backend/.venv/pyvenv.cfg": "home = /usr/bin\n",
                 "backend/.venv/lib/python3.12/site-packages/pkg.py": "X = 1\n",
+                "backend/tests/__init__.py": "",
                 "backend/tests/test_backend_leak.py": f"LIVE = {live_ref}\n",
             },
         )
@@ -1332,9 +1334,34 @@ class SourceBindingTests(unittest.TestCase):
             tree=self.tree,
         )
         self.assertIn(
-            ("test_backend_leak", (self.tree / "backend/tests/test_backend_leak.py").resolve()),
+            ("backend.tests.test_backend_leak", (self.tree / "backend/tests/test_backend_leak.py").resolve()),
             mono_targets,
         )
+        # Non-package data directories (no __init__.py) holding fixture symlinks are not recursed by unittest discover.
+        data_repo = self.tree / "data_fixture_repo"
+        self.write(
+            data_repo,
+            {
+                "tests/__init__.py": "",
+                "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+            },
+        )
+        data_link = data_repo / "tests/data/root"
+        data_link.parent.mkdir(parents=True, exist_ok=True)
+        data_link.symlink_to("/")
+        self.addCleanup(data_link.unlink, missing_ok=True)
+        ut_data_targets, ut_data_dirs, _ = probe._python_targets(
+            ["discover", "-v"], "unittest", data_repo, tree=data_repo
+        )
+        self.assertEqual([("tests.test_ok", (data_repo / "tests/test_ok.py").resolve())], ut_data_targets)
+        self.assertEqual([data_repo.resolve()], ut_data_dirs)
+        # Meanwhile a package symlink (with __init__.py) pointing into live workspace IS caught by unittest discover.
+        self.write(self.workspace, {"escape_pkg/__init__.py": "", "escape_pkg/test_live.py": "pass\n"})
+        pkg_link = data_repo / "tests/ext"
+        pkg_link.symlink_to(self.workspace / "escape_pkg")
+        self.addCleanup(pkg_link.unlink, missing_ok=True)
+        _, ut_pkg_dirs, _ = probe._python_targets(["discover", "-v"], "unittest", data_repo, tree=data_repo)
+        self.assertIn((self.workspace / "escape_pkg").resolve(), ut_pkg_dirs)
 
         # 8. PYTHONPATH=src unittest discover -s pkg walks src/pkg via find_spec and catches live leaks.
         self.write(

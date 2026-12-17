@@ -699,7 +699,7 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
             return _module_name(path, root)
         return path.stem
 
-    def collect_directory(directory):
+    def collect_directory(directory, *, require_init=False):
         # Real pytest applies --ignore only when traversing inside a directory, never to an
         # explicitly passed path or directory itself.
         effective_ignores = [ig for ig in ignored_paths if not directory.is_relative_to(ig)]
@@ -723,6 +723,8 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                 if name in {".git", "__pycache__", "node_modules", ".autocode"}:
                     continue
                 if name in {".venv", "venv"} and (current_path / name / "pyvenv.cfg").is_file():
+                    continue
+                if require_init and not (current_path / name / "__init__.py").is_file():
                     continue
                 child = (current_path / name).resolve()
                 if any(child == ig or child.is_relative_to(ig) for ig in effective_ignores):
@@ -752,17 +754,17 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
     if discover:
         if discover_start_arg is None:
             selected_dirs.append(root)
-            return collect_directory(root), selected_dirs, dir_conftests
+            return collect_directory(root, require_init=True), selected_dirs, dir_conftests
         fs_start = (root / discover_start_arg).resolve()
         if fs_start.is_dir():
             selected_dirs.append(fs_start)
-            return collect_directory(fs_start), selected_dirs, dir_conftests
+            return collect_directory(fs_start, require_init=True), selected_dirs, dir_conftests
         if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", discover_start_arg):
             pkg_dir = root.joinpath(*discover_start_arg.split(".")).resolve()
             targets.append((discover_start_arg, None))
             if pkg_dir.is_dir():
                 selected_dirs.append(pkg_dir)
-                targets.extend(collect_directory(pkg_dir))
+                targets.extend(collect_directory(pkg_dir, require_init=(pkg_dir / "__init__.py").is_file()))
             else:
                 saved_modules = sys.modules.copy()
                 try:
@@ -772,11 +774,12 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                 finally:
                     sys.modules.clear()
                     sys.modules.update(saved_modules)
+                is_regular = spec is not None and spec.origin not in (None, "namespace")
                 for location in getattr(spec, "submodule_search_locations", None) or ():
                     loc_path = Path(location).resolve()
                     selected_dirs.append(loc_path)
                     if loc_path.is_dir():
-                        targets.extend(collect_directory(loc_path))
+                        targets.extend(collect_directory(loc_path, require_init=is_regular))
             return list(dict.fromkeys(targets)), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
         selected_dirs.append(fs_start)
         return [], selected_dirs, dir_conftests
