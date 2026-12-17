@@ -1419,7 +1419,7 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual(0, receipt["exit_code"])
         self.assertEqual(
             [
-                "Doc-tests sample::src/lib.rs - (line 7)",
+                "Doc-tests sample::src/lib.rs -",
                 "src/lib.rs::module::rejects",
                 "tests/integration.rs::module::rejects",
             ],
@@ -1429,6 +1429,59 @@ class AuditFindings6To9Tests(unittest.TestCase):
             "cargo test -- --exact module::rejects",
             proof.proof_stability.narrow("cargo", "cargo test", [receipt["results"]["passed"][1]]),
         )
+        self.assertEqual(
+            "cargo test -- 'src/lib.rs -'",
+            proof.proof_stability.narrow("cargo", "cargo test", [receipt["results"]["passed"][0]]),
+        )
+        self.assertEqual(
+            "cargo test -- 'src/lib.rs -' 'src/lib.rs - add' 'src/lib.rs - compile'",
+            proof.proof_stability.narrow(
+                "cargo",
+                "cargo test",
+                [
+                    "Doc-tests sample::src/lib.rs - - compile",
+                    "Doc-tests sample::src/lib.rs - add",
+                    "Doc-tests sample::src/lib.rs - add #2",
+                    "Doc-tests sample::src/lib.rs - add - compile fail #2",
+                    "Doc-tests sample::src/lib.rs - compile",
+                ],
+            ),
+        )
+        first_docs = proof.verify.parse_cargo_output(
+            "   Doc-tests sample\n"
+            "test src/lib.rs - add (line 15) ... FAILED\n"
+            "test src/lib.rs - add (line 8) ... ignored, slow\n"
+            "test src/lib.rs - add (line 11) ... ok\n"
+            "test src/lib.rs - add (line 20) - compile fail ... ok\n"
+            "test src/lib.rs - add (line 24) - should panic ... ok\n"
+            "test src/lib.rs - (line 2) - compile ... ok\n"
+            "   Doc-tests second\n"
+            "test src/lib.rs - (line 3) ... ok\n"
+        )
+        shifted_docs = proof.verify.parse_cargo_output(
+            "   Doc-tests sample\n"
+            "test src/lib.rs - (line 12) - compile ... ok\n"
+            "test src/lib.rs - add (line 21) ... ok\n"
+            "test src/lib.rs - add (line 18) ... ignored, slow\n"
+            "test src/lib.rs - add (line 34) - should panic ... ok\n"
+            "test src/lib.rs - add (line 30) - compile fail ... ok\n"
+            "test src/lib.rs - add (line 25) ... FAILED\n"
+            "   Doc-tests second\n"
+            "test src/lib.rs - (line 13) ... ok\n"
+        )
+        self.assertEqual(first_docs, shifted_docs)
+        self.assertEqual(
+            [
+                "Doc-tests sample::src/lib.rs - - compile",
+                "Doc-tests sample::src/lib.rs - add #2",
+                "Doc-tests sample::src/lib.rs - add - compile fail",
+                "Doc-tests sample::src/lib.rs - add - should panic",
+                "Doc-tests second::src/lib.rs -",
+            ],
+            first_docs["passed"],
+        )
+        self.assertEqual(["Doc-tests sample::src/lib.rs - add #3"], first_docs["failed"])
+        self.assertEqual(["Doc-tests sample::src/lib.rs - add"], first_docs["skipped"])
 
     def test_nested_runners_keep_imports_coverage_and_errors_separate(self) -> None:
         from unittest.mock import patch

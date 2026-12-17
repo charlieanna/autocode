@@ -43,9 +43,10 @@ _UNITTEST_CONT_RE = re.compile(rf".*\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
 _UNITTEST_BARE_STATUS_RE = re.compile(rf"^{_UNITTEST_STATUS_PAT}$")
 _UNITTEST_SUBTEST_RE = re.compile(rf"^\s+(\S+)\s+\(([^)]+)\)\s+\([^)]*\)\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
 _UNITTEST_SUMMARY_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
-_CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
+_CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)(?:,\s*.*)?\s*$")
 _CARGO_RUNNING_RE = re.compile(r"^Running\s+(?:unittests\s+)?(.+?)\s+\(")
 _CARGO_DOCS_RE = re.compile(r"^Doc-tests\s+(.+)$")
+_CARGO_DOC_LINE_RE = re.compile(r" \(line (\d+)\)(?=$| - )")
 _MINITEST_ROW_RE = re.compile(r"^([A-Za-z0-9_:]+#[A-Za-z0-9_?!]+)\s*=\s*[\d.]+\s*s\s*=\s*([.FES])\s*$")
 _MAKE_TEST_TARGET_RE = re.compile(r"^test[ \t]*:(?!=)", re.M)
 
@@ -1251,26 +1252,67 @@ def parse_mocha_json(output: str, tree: Path | None = None) -> dict[str, Any] | 
     }
 
 
+def _normalize_cargo_doc_tests(tests: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    grouped: dict[str, list[tuple[int | None, int, str]]] = {}
+    for index, (raw, status) in enumerate(tests):
+        matches = list(_CARGO_DOC_LINE_RE.finditer(raw))
+        if matches:
+            match = matches[-1]
+            line: int | None = int(match.group(1))
+            base = raw[: match.start()] + raw[match.end() :]
+        else:
+            line = None
+            base = raw
+        grouped.setdefault(base, []).append((line, index, status))
+    normalized: list[tuple[str, str]] = []
+    for base, items in grouped.items():
+        items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1]))
+        for ordinal, (_, _, status) in enumerate(items, 1):
+            normalized.append((base if ordinal == 1 else f"{base} #{ordinal}", status))
+    return normalized
+
+
 def parse_cargo_output(output: str) -> dict[str, Any] | None:
     passed: list[str] = []
     failed: list[str] = []
     skipped: list[str] = []
     current_target = ""
     build_errors: list[str] = []
+    doc_tests: list[tuple[str, str]] = []
     if "error[E" in output or "could not compile `" in output:
         build_errors.append("cargo::[build failed]")
+
+    def flush_docs() -> None:
+        if not doc_tests:
+            return
+        for normalized, status in _normalize_cargo_doc_tests(doc_tests):
+            tid = f"{current_target}::{normalized}"
+            if status == "ok":
+                passed.append(tid)
+            elif status == "FAILED":
+                failed.append(tid)
+            else:
+                skipped.append(tid)
+        doc_tests.clear()
+
     for line in output.splitlines():
         run_m = _CARGO_RUNNING_RE.match(line.strip())
         if run_m:
+            flush_docs()
             current_target = run_m.group(1).strip()
             continue
         if _CARGO_DOCS_RE.match(line.strip()):
+            flush_docs()
             current_target = line.strip()
             continue
         m = _CARGO_ROW_RE.match(line.strip())
         if not m:
             continue
-        name, status = m.group(1).strip().removesuffix(" - should panic"), m.group(2)
+        raw_name, status = m.group(1).strip(), m.group(2)
+        if current_target.startswith("Doc-tests "):
+            doc_tests.append((raw_name, status))
+            continue
+        name = raw_name.removesuffix(" - should panic")
         # trybuild reports Rust file paths inside the enclosing libtest case.
         # These subprocess rows cannot be selected by the outer harness.
         if "/" in name and " - " not in name:
@@ -1282,6 +1324,7 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
             failed.append(tid)
         else:
             skipped.append(tid)
+    flush_docs()
     if not (passed or failed or skipped or build_errors):
         return None
     return {

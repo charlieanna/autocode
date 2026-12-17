@@ -20,6 +20,7 @@ import autocode_cargo_tests as cargo_tests
 import autocode_changed_tests as changed_tests
 import autocode_named_reporters as reporters
 import autocode_plan_test_suite as plan_test_suite
+import autocode_proof_stability as proof_stability
 import autocode_regression as regression
 import autocode_test_cases as test_cases
 import autocode_verify as verify
@@ -149,8 +150,8 @@ class ResultsTests(unittest.TestCase):
         found = cargo_tests.results(WORKSPACE)
         self.assertEqual(
             [
-                "Doc-tests a::crates/a/src/lib.rs - add (line 3)",
-                "Doc-tests b::crates/b/src/lib.rs - add (line 3)",
+                "Doc-tests a::crates/a/src/lib.rs - add",
+                "Doc-tests b::crates/b/src/lib.rs - add",
                 "src/lib.rs::tests::adds",
                 "tests/api.rs::api_adds",
             ],
@@ -201,6 +202,93 @@ class ResultsTests(unittest.TestCase):
         text = ONE_BINARY.replace("test exact_multiple ... ok", "test exact_multiple ... bench:  12 ns/iter (+/- 1)")
         found = cargo_tests.results(text.replace("2 passed; 1 failed; 0 ignored; 0 measured", "1 passed; 1 failed; 0 ignored; 1 measured"))  # fmt: skip
         self.assertEqual((["tests/pages.rs::rejects_zero"], 2, True), (found["passed"], found["total"], found["complete"]))  # fmt: skip
+
+    def test_doc_tests_strip_line_numbers_and_number_duplicates_deterministically_by_line(self):
+        first = """\
+   Doc-tests demo
+
+running 8 tests
+test src/lib.rs - add (line 31) ... ignored
+test src/lib.rs - add (line 27) - compile ... ok
+test src/lib.rs - add (line 23) - compile fail ... ok
+test src/lib.rs - (line 6) ... ok
+test src/lib.rs - add (line 19) ... FAILED
+test src/lib.rs - (line 2) ... ok
+test src/lib.rs - add (line 11) ... ok
+test src/lib.rs - add (line 15) ... ok
+
+test result: FAILED. 6 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.12s
+"""
+        shifted_reordered = """\
+   Doc-tests demo
+
+running 8 tests
+test src/lib.rs - (line 102) ... ok
+test src/lib.rs - add (line 115) ... ok
+test src/lib.rs - add (line 111) ... ok
+test src/lib.rs - (line 106) ... ok
+test src/lib.rs - add (line 119) ... FAILED
+test src/lib.rs - add (line 123) - compile fail ... ok
+test src/lib.rs - add (line 127) - compile ... ok
+test src/lib.rs - add (line 131) ... ignored
+
+test result: FAILED. 6 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.12s
+"""
+        expected = {
+            "passed": [
+                "Doc-tests demo::src/lib.rs -",
+                "Doc-tests demo::src/lib.rs - #2",
+                "Doc-tests demo::src/lib.rs - add",
+                "Doc-tests demo::src/lib.rs - add #2",
+                "Doc-tests demo::src/lib.rs - add - compile",
+                "Doc-tests demo::src/lib.rs - add - compile fail",
+            ],
+            "failed": ["Doc-tests demo::src/lib.rs - add #3"],
+            "skipped": ["Doc-tests demo::src/lib.rs - add #4"],
+            "collection_errors": [],
+            "uncollected": [],
+            "total": 8,
+            "complete": True,
+        }
+        self.assertEqual(expected, cargo_tests.results(first))
+        self.assertEqual(expected, cargo_tests.results(shifted_reordered))
+
+    def test_doc_test_normalization_handles_crate_modes_windows_paths_line_dirnames_and_crash(self):
+        special = """\
+   Doc-tests demo
+
+running 5 tests
+test src/lib.rs - (line 19) - compile ... ok
+test src\\lib.rs - add (line 10) ... ok
+test src\\lib.rs - (line 5) ... ok
+test dir (line 1)/src/lib.rs - add (line 10) ... ok
+test foo (line 1) - bar.rs - add (line 10) ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+"""
+        found = cargo_tests.results(special)
+        self.assertEqual(
+            [
+                "Doc-tests demo::dir (line 1)/src/lib.rs - add",
+                "Doc-tests demo::foo (line 1) - bar.rs - add",
+                "Doc-tests demo::src/lib.rs - - compile",
+                "Doc-tests demo::src\\lib.rs -",
+                "Doc-tests demo::src\\lib.rs - add",
+            ],
+            found["passed"],
+        )
+        self.assertEqual((5, True), (found["total"], found["complete"]))
+
+        crashed = """\
+   Doc-tests demo
+
+running 2 tests
+test src/lib.rs - add (line 10) ... ok
+"""
+        broken = cargo_tests.results(crashed)
+        self.assertEqual(["Doc-tests demo::src/lib.rs - add"], broken["passed"])
+        self.assertEqual(["Doc-tests demo::[no result]"], broken["failed"])
+        self.assertFalse(broken["complete"])
 
 
 class CommandTests(unittest.TestCase):
@@ -279,13 +367,14 @@ class CommandTests(unittest.TestCase):
             "tests/pages.rs::exact_multiple",
             "tests/pages.rs::test_partial_last_page",
             "src/lib.rs::tests::exact_multiple_inline",
-            "Doc-tests pager::src/lib.rs - page_count (line 3)",
+            "Doc-tests pager::src/lib.rs - page_count",
+            "Doc-tests pager::src/lib.rs -",
         ]
         cases = [
             {"id": "AC1", "test_name": "test_partial_last_page"},
             {"id": "AC2", "test_name": "exact_multiple"},
             {"id": "AC3", "test_name": "exact_multiple_inline"},
-            {"id": "AC4", "test_name": "tests"},  # a file or module is not a test
+            {"id": "AC4", "test_name": "tests"},  # a file, module, or "Doc-tests" prefix is not a test
         ]
         self.assertEqual(
             {"AC1": [ids[1]], "AC2": [ids[0]], "AC3": [ids[2]], "AC4": []},
@@ -295,6 +384,15 @@ class CommandTests(unittest.TestCase):
         self.assertEqual("exact_multiple", test_cases.function_name(ids[0]))
         self.assertEqual("exact_multiple_inline", test_cases.function_name(ids[2]))
         self.assertEqual("page_count", test_cases.function_name(ids[3]))
+        self.assertEqual("", test_cases.function_name(ids[4]))
+        self.assertEqual("", test_cases.function_name("Doc-tests pager::src/lib.rs - #2"))
+        self.assertEqual("", test_cases.function_name("Doc-tests pager::src/lib.rs - - compile"))
+        self.assertEqual("page_count", test_cases.function_name("Doc-tests pager::src/lib.rs - page_count #2"))
+        self.assertEqual("page_count", test_cases.function_name("Doc-tests demo::my crate/src/lib.rs - page_count"))
+        self.assertEqual("cmp", test_cases.function_name("Doc-tests semver::src/lib.rs - <Version as Ord>::cmp"))
+        self.assertEqual("compile", test_cases.function_name("Doc-tests demo::src/lib.rs - compile"))
+        self.assertEqual("add", test_cases.function_name("Doc-tests a::src/lib.rs - Sum::add - should panic"))
+        self.assertEqual("add", test_cases.function_name("Doc-tests a::src/lib.rs - Sum::add - should panic #2"))
         self.assertEqual("add", test_cases.function_name("Doc-tests a::src/lib.rs - Sum::add (line 9) - should panic"))
         self.assertFalse(test_cases.named_in(ids[0], "#[cfg(test)]\nmod tests {\n    fn other() {}\n}\n"))
         self.assertTrue(test_cases.named_in(ids[0], "#[test]\nfn exact_multiple() {}\n"))
@@ -420,7 +518,7 @@ class ChangedTests(unittest.TestCase):
             ("tests/api.rs::edges::api_subs", True),
             ("src/lib.rs::tests::api_subs", False),
             ("tests/new.rs::anything", True),
-            ("Doc-tests a::crates/a/src/lib.rs - add (line 3)", False),
+            ("Doc-tests a::crates/a/src/lib.rs - add", False),
             ('a (test "api")::[build failed]', False),
         ):
             with self.subTest(test=test):
@@ -663,6 +761,68 @@ class ProofTests(unittest.TestCase):
         result = self.verify(preserve_only=True)
         self.assertEqual("PASS", result["verdict"], result)
         self.assertEqual(["tests/pages.rs::exact_multiple"], result["checks"]["suite_on_candidate"]["results"]["passed"])  # fmt: skip
+
+    def test_adding_lines_above_doctests_keeps_them_preserved_and_deletion_still_fails(self):
+        documented = (
+            "//! Crate example:\n"
+            "//! ```\n"
+            "//! assert_eq!(pager::page_count(10, 5), 2);\n"
+            "//! ```\n"
+            "/// First example:\n"
+            "/// ```\n"
+            "/// assert_eq!(pager::page_count(10, 5), 2);\n"
+            "/// ```\n"
+            "/// Second example:\n"
+            "/// ```\n"
+            "/// assert_eq!(pager::page_count(5, 5), 1);\n"
+            "/// ```\n" + LIBRARY
+        )
+        self.write({"src/lib.rs": documented})
+        git(self.root, "add", "src/lib.rs")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "add doctests")
+        self.base = git(self.root, "rev-parse", "HEAD")
+
+        # Insert lines above the function doc comments (as in semver adding `use core::cmp::Ordering;`).
+        shifted = documented.replace(
+            "/// First example:",
+            "use core::cmp::Ordering;\n\n#[allow(dead_code)]\nconst _ORD: Ordering = Ordering::Equal;\n\n/// First example:",
+        ).replace("total / size", "total.div_ceil(size)")
+        self.write({"src/lib.rs": shifted, "tests/pages.rs": REGRESSION})
+        result = self.verify()
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertIn("Doc-tests pager::src/lib.rs -", result["pass_to_pass"])
+        self.assertIn("Doc-tests pager::src/lib.rs - page_count", result["pass_to_pass"])
+        self.assertIn("Doc-tests pager::src/lib.rs - page_count #2", result["pass_to_pass"])
+        self.assertEqual(["tests/pages.rs::test_partial_last_page"], result["fail_to_pass"])
+
+        # Narrowing a normalized doctest id strips synthetic #N so it stays a true rustdoc prefix,
+        # runs under real cargo, and parses back the exact normalized id.
+        narrowed = proof_stability.narrow("cargo", "cargo test", ["Doc-tests pager::src/lib.rs - page_count #2"])
+        self.assertEqual("cargo test -- 'src/lib.rs - page_count'", narrowed)
+        narrow_receipt = verify.run_suite(
+            Framework("cargo", "cargo test"), narrowed, self.root, self.evidence, "narrow-doc", timeout=120
+        )
+        self.assertEqual(0, narrow_receipt["exit_code"], narrow_receipt["tail"])
+        self.assertIn("Doc-tests pager::src/lib.rs - page_count #2", narrow_receipt["results"]["passed"])
+
+        # Weakening a running doctest to no_run (`- compile`) changes its id and must fail preservation.
+        weakened = shifted.replace(
+            "/// Second example:\n/// ```\n",
+            "/// Second example:\n/// ```no_run\n",
+        )
+        self.write({"src/lib.rs": weakened})
+        weak = self.verify()
+        self.assertEqual("FAIL", weak["verdict"], weak)
+        self.assertIn("Doc-tests pager::src/lib.rs - page_count #2", " ".join(weak["failures"]))
+
+        # Deleting one of two doctests on the same item must still fail preservation.
+        dropped_second = shifted.replace(
+            "/// Second example:\n/// ```\n/// assert_eq!(pager::page_count(5, 5), 1);\n/// ```\n", ""
+        )
+        self.write({"src/lib.rs": dropped_second})
+        dropped = self.verify()
+        self.assertEqual("FAIL", dropped["verdict"], dropped)
+        self.assertIn("Doc-tests pager::src/lib.rs - page_count #2", " ".join(dropped["failures"]))
 
 
 if __name__ == "__main__":

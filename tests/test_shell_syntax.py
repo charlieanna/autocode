@@ -63,10 +63,21 @@ class NarrowedCommandsAreRead(unittest.TestCase):
 
     def test_a_rust_documentation_test_is_selected_and_its_results_read(self):
         command = proof_stability.narrow(
-            "cargo", "cargo test", ["Doc-tests itoa::src/lib.rs - (line 20)", "tests/test.rs::test_u64_max"]
+            "cargo",
+            "cargo test",
+            [
+                "Doc-tests itoa::src/lib.rs -",
+                "Doc-tests itoa::src/lib.rs - - compile",
+                "Doc-tests itoa::src/lib.rs - add",
+                "Doc-tests itoa::src/lib.rs - add #2",
+                "Doc-tests itoa::src/lib.rs - add - compile fail #2",
+                "Doc-tests itoa::src/lib.rs - compile",
+                "tests/test.rs::test_u64_max",
+            ],
         )
-        # rustdoc matches no documentation test under --exact, so the selection filters by substring.
-        self.assertEqual("cargo test -- 'src/lib.rs - (line 20)' test_u64_max", command)
+        # rustdoc matches no documentation test under --exact, so the selection filters by substring,
+        # stripping synthetic #N / mode suffixes while preserving an item literally named `compile`.
+        self.assertEqual("cargo test -- 'src/lib.rs -' 'src/lib.rs - add' 'src/lib.rs - compile' test_u64_max", command)
         self.assertEqual(
             "cargo test -- --exact test_u64_max", proof_stability.narrow("cargo", "cargo test", ["t.rs::test_u64_max"])
         )
