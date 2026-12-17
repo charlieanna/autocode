@@ -370,21 +370,9 @@ def _removed_tests_proposal(state: RunState) -> dict | None:
     ):
         return None
     body = copy.deepcopy((state.get("goal_contract") or {}).get("body") or {})
-    if body.get("task_kind") == "bugfix" and relabel_ids:
-        return None  # A bugfix guard must not be silently turned into a new-behavior test without changed_guards.
     rows = {row.get("id"): row for row in body.get("acceptance_criteria") or [] if isinstance(row, dict)}
-    for cid in relabel_ids:
-        row = rows.get(cid)
-        method = str((row or {}).get("verification_method") or "").strip()
-        if row is None or test_cases.mark(method) != test_cases.GUARD_MARK:
-            return None
-        row["verification_method"] = test_cases.MARK + method[len(test_cases.GUARD_MARK) :]
-    target_cases = [case for case in test_cases.plan_cases(body) if case.get("kind") != "preserve"]
-    # A plan with no test: criterion changes no behavior; its first criterion takes the entries (may_supersede).
-    target_id = target_cases[0]["id"] if target_cases else next(iter(rows), None)
-    if target_id is None:
-        return None
-    listed, sent, tests = superseded_tests.approved(state, retired=True), _sent(state), []
+    listed, sent = superseded_tests.approved(state, retired=True), _sent(state)
+    entries: list[dict[str, str]] = []
     try:
         for path in deleted_paths:
             evidence = (proof.get("deleted_test_ids") or {}).get(path) or {}
@@ -399,12 +387,11 @@ def _removed_tests_proposal(state: RunState) -> dict | None:
                     continue
                 if (path, name) in sent:
                     return None
-                if entry not in rows[target_id].setdefault(superseded_tests.KEY, []):
-                    rows[target_id][superseded_tests.KEY].append(dict(entry))
-                    tests.append({"criterion": target_id, **entry})
+                if entry not in entries:
+                    entries.append(entry)
 
         def explained(test_id):
-            return any(superseded_tests.matches(entry, test_id) for entry in [*listed, *tests])
+            return any(superseded_tests.matches(entry, test_id) for entry in [*listed, *entries])
 
         if unexplained := [tid for tid in disappeared if not explained(tid)]:
             with store.opened(record, workspace) as root:
@@ -417,38 +404,114 @@ def _removed_tests_proposal(state: RunState) -> dict | None:
                         original["file"], current.read_text(errors="replace")
                     ):
                         return None  # still defined: skipped or deselected, not removed
-                    if not explained(test_id):
-                        rows[target_id].setdefault(superseded_tests.KEY, []).append(dict(original))
-                        tests.append({"criterion": target_id, **original})
-        if any(not explained(test_id) for test_id in [*disappeared, *removed]):
+                    if not explained(test_id) and original not in entries:
+                        entries.append(original)
+        if not entries or any(not explained(test_id) for test_id in [*disappeared, *removed]):
             return None
+
+        # A moved test that kept its function name in a new file or package can still sit on a guard:
+        # criterion because autocode_regression matched it at its new location (pass_to_pass or not_run_on_base).
+        # Resolve those collisions from the proof's own case_tests before running kept_and_replaced validation.
+        relabel_ids = list(dict.fromkeys(relabel_ids))
+        case_tests = proof.get("case_tests") or {}
+        fail_to_pass = set(proof.get("fail_to_pass") or ()) | set(proof.get("not_run_on_base") or ())
+        pass_to_pass = set(proof.get("pass_to_pass") or ()) | set(proof.get("suite_pass_to_pass") or ())
+        raw_fw = proof.get("framework")
+        framework = raw_fw.get("name") if isinstance(raw_fw, dict) else raw_fw
+        entry_owners: dict[tuple[str, str], str] = {}
+        qualified_guards: list[tuple[str, str]] = []
+        for case in test_cases.plan_cases(body):
+            if case.get("kind") != "preserve":
+                continue
+            cid = str(case.get("id") or "")
+            guard_names = [str(n) for n in (case.get("test_name"), case.get("native_name"), case.get("title")) if n]
+            colliding = [
+                entry for entry in entries if any(superseded_tests.guard_targets_entry(entry, g) for g in guard_names)
+            ]
+            if not colliding:
+                continue
+            if cid in relabel_ids:
+                for entry in colliding:
+                    entry_owners.setdefault((entry["file"], entry["test"]), cid)
+                continue
+            matched = [str(tid) for tid in (case_tests.get(cid) or []) if isinstance(tid, str)]
+            if not matched or any(superseded_tests.matches(e, tid) for e in colliding for tid in matched):
+                continue
+            if all(tid in fail_to_pass for tid in matched):
+                relabel_ids.append(cid)
+                for entry in colliding:
+                    entry_owners.setdefault((entry["file"], entry["test"]), cid)
+            elif len(matched) == 1 and matched[0] in pass_to_pass:
+                new_tid = matched[0]
+                if not any(superseded_tests.guard_targets_entry(e, new_tid) for e in colliding):
+                    probe_row = {**(rows.get(cid) or {}), "verification_method": f"{test_cases.GUARD_MARK} {new_tid}"}
+                    probe_cases = test_cases.plan_cases({"acceptance_criteria": [probe_row]})
+                    if probe_cases and test_cases.match_cases(probe_cases, [new_tid], framework=framework).get(cid) == [
+                        new_tid
+                    ]:
+                        rows[cid]["verification_method"] = probe_row["verification_method"]
+                        qualified_guards.append((cid, new_tid))
+
+        if body.get("task_kind") == "bugfix" and relabel_ids:
+            return None  # A bugfix guard must not be silently turned into a new-behavior test without changed_guards.
+        for cid in relabel_ids:
+            row = rows.get(cid)
+            method = str((row or {}).get("verification_method") or "").strip()
+            if row is None or test_cases.mark(method) != test_cases.GUARD_MARK:
+                return None
+            row["verification_method"] = test_cases.MARK + method[len(test_cases.GUARD_MARK) :]
+
+        target_cases = [case for case in test_cases.plan_cases(body) if case.get("kind") != "preserve"]
+        # A plan with no test: criterion changes no behavior; its first criterion takes the entries (may_supersede).
+        target_id = target_cases[0]["id"] if target_cases else next(iter(rows), None)
+        if target_id is None:
+            return None
+        tests = []
+        for entry in entries:
+            owner_id = entry_owners.get((entry["file"], entry["test"])) or target_id
+            if entry not in rows[owner_id].setdefault(superseded_tests.KEY, []):
+                rows[owner_id][superseded_tests.KEY].append(dict(entry))
+                tests.append({"criterion": owner_id, **entry})
         superseded_tests.validate(state, body.get("acceptance_criteria"))
     except (ValueError, OSError):
         return None
     if not tests:
         return None
-    changes = [
-        {
-            "item": cid,
-            "change": "reworded",
-            "basis": "runner_proof",
-            "answer_id": "",
-            "replacement": "test: instead of guard: for the moved or replacement test criterion",
-        }
-        for cid in relabel_ids
-    ] + [
-        {
-            "item": row["criterion"],
-            "change": "reworded",
-            "basis": "runner_proof",
-            "answer_id": "",
-            "replacement": (
-                f"supersedes {row['file']}::{row['test']} (the change removed this original test, or moved or "
-                f"deleted {row['file']}; review whether this criterion replaces that original test)"
-            ),
-        }
-        for row in tests
-    ]
+    changes = (
+        [
+            {
+                "item": cid,
+                "change": "reworded",
+                "basis": "runner_proof",
+                "answer_id": "",
+                "replacement": "test: instead of guard: for the moved or replacement test criterion",
+            }
+            for cid in relabel_ids
+        ]
+        + [
+            {
+                "item": cid,
+                "change": "reworded",
+                "basis": "runner_proof",
+                "answer_id": "",
+                "replacement": f"guard: {tid} (qualifies the moved preservation test at its new location)",
+            }
+            for cid, tid in qualified_guards
+        ]
+        + [
+            {
+                "item": row["criterion"],
+                "change": "reworded",
+                "basis": "runner_proof",
+                "answer_id": "",
+                "replacement": (
+                    f"supersedes {row['file']}::{row['test']} (the change removed this original test, or moved or "
+                    f"deleted {row['file']}; review whether this criterion replaces that original test)"
+                ),
+            }
+            for row in tests
+        ]
+    )
     return {"body": body, "changes": changes, "tests": tests}
 
 

@@ -356,6 +356,8 @@ class Gate(unittest.TestCase):
         for method in (
             f"guard: {ENTRY['test']}",
             f"guard: tests/test_shipping.py::{ENTRY['test']}",
+            f"guard: tests/test_shipping.py::{ENTRY['test']}[5000]",
+            f"guard: Shipping::{ENTRY['test']}",
             f"guard: tests.test_shipping.T.{ENTRY['test']}",
         ):
             with self.subTest(method=method):
@@ -364,6 +366,29 @@ class Gate(unittest.TestCase):
                 self.assertIn("guard AC7 keeps it passing unchanged", refused)
                 with self.assertRaisesRegex(ValueError, "guard AC7 keeps it"):
                     superseded.validate(self.state, criteria)
+        # Explicit file/package qualification to a different file or Go package does not conflict.
+        moved_file = [replacing, {"id": "AC7", "verification_method": f"guard: tests/test_other.py::{ENTRY['test']}"}]
+        self.assertIsNone(superseded.kept_and_replaced(moved_file))
+        superseded.validate(self.state, moved_file)
+        go_replacing = {
+            "id": "AC1",
+            "verification_method": "test: TestNewAPI",
+            "supersedes": [{"file": "simplelru/expirable_lru_test.go", "test": "TestExpirable"}],
+        }
+        self.assertIsNone(
+            superseded.kept_and_replaced(
+                [go_replacing, {"id": "AC8", "verification_method": "guard: example.com/m/expirable::TestExpirable"}]
+            )
+        )
+        for same_go in (
+            "guard: TestExpirable",
+            "guard: simplelru::TestExpirable",
+            "guard: example.com/m/simplelru::TestExpirable",
+        ):
+            with self.subTest(same_go=same_go):
+                self.assertIsNotNone(
+                    superseded.kept_and_replaced([go_replacing, {"id": "AC8", "verification_method": same_go}])
+                )
         other = [replacing, {"id": "AC7", "verification_method": "guard: test_small_order_pays_fee"}]
         self.assertIsNone(superseded.kept_and_replaced(other))
         superseded.validate(self.state, other)
@@ -569,6 +594,211 @@ class Retired(unittest.TestCase):
             result = self.replay()
             self.assertEqual("PASS", result["verdict"], result)
             self.assertEqual(skipped, (result.get("superseded") or {}).get("deleted_files"))
+
+    def test_moved_tests_on_guards_relabel_to_test_and_clear_deleted_file_proof(self):
+        # Live golang-lru-expirable-package (2026-12-16): moving a module and its test file into a new
+        # package kept the moved tests' function names on guard: criteria. The proof matched those guards
+        # via not_run_on_base (fail_to_pass) without emitting "Preserve case" failures, so _removed_tests_proposal
+        # previously collided with kept_and_replaced() and returned None.
+        old_mod = "def double(x):\n    return x * 2\n"
+        old_test = (
+            "import unittest\nfrom old_mod import double\nclass OldTests(unittest.TestCase):\n"
+            "    def test_alpha(self):\n        self.assertEqual(double(2), 4)\n"
+            "    def test_beta(self):\n        self.assertEqual(double(3), 6)\n"
+            "    def test_extra(self):\n        self.assertEqual(double(0), 0)\n"
+        )
+        new_test = (
+            "import unittest\nfrom new_mod import double\nclass NewTests(unittest.TestCase):\n"
+            "    def test_alpha(self):\n        self.assertEqual(double(2), 4)\n"
+            "    def test_beta(self):\n        self.assertEqual(double(3), 6)\n"
+            "    def test_new_api(self):\n        self.assertEqual(double(5), 10)\n"
+        )
+        for variant, rows in (
+            (
+                "with_test_criterion",
+                [
+                    {"id": "AC1", "criterion": "new api", "verification_method": "test: test_new_api"},
+                    {"id": "AC2", "criterion": "alpha", "verification_method": "guard: test_alpha"},
+                    {"id": "AC3", "criterion": "beta", "verification_method": "guard: test_beta"},
+                ],
+            ),
+            (
+                "guards_only",
+                [
+                    {"id": "AC2", "criterion": "alpha", "verification_method": "guard: test_alpha"},
+                    {"id": "AC3", "criterion": "beta", "verification_method": "guard: test_beta"},
+                ],
+            ),
+        ):
+            with self.subTest(variant=variant):
+                project = Project(
+                    {
+                        "old_mod.py": old_mod,
+                        "tests/__init__.py": "",
+                        "tests/test_old.py": old_test,
+                        "tests/test_keep.py": "import unittest\nclass Keep(unittest.TestCase):\n    def test_stay(self):\n        self.assertTrue(True)\n",
+                    }
+                )
+                self.addCleanup(project.close)
+                run_dir = project.root / ".autocode/runs/moved"
+                command = shlex.join([sys.executable, "-m", "unittest", "discover", "-v"])
+                state = {
+                    "workspace": str(project.root),
+                    "base_commit": project.base,
+                    "settings": {"regression": {}},
+                    "user_events": [],
+                }
+                guard.reconcile(
+                    state,
+                    state["settings"],
+                    SimpleNamespace(run_dir=None),
+                    project.root,
+                    run_dir,
+                    is_test_path=verify.is_test_path,
+                    discover_command=lambda: command,
+                )
+                # Move module and test file, deleting old_mod.py and tests/test_old.py.
+                (project.root / "old_mod.py").unlink()
+                (project.root / "tests" / "test_old.py").unlink()
+                project.write({"new_mod.py": old_mod, "tests/test_new.py": new_test})
+
+                def approve_rows(criteria_rows, *, task_kind="build"):
+                    body = {"task_kind": task_kind, "acceptance_criteria": criteria_rows, "open_blocking_questions": []}
+                    contract = {"task_id": "t", "revision": 1, "body": body}
+                    contract["hash"] = util.digest(contract)
+                    event = {"kind": "goal_approval", "actor": "user_cli", "token": contracts.token(contract)}
+                    contract.update(approval_status="approved", approval_event=event, origin="planner_draft")
+                    state["goal_contract"] = contract
+                    state["user_events"] = [event]
+
+                approve_rows([dict(r) for r in rows])
+                with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
+                    proof = regression.prove(state, project.root, run_dir / "proof-1")
+                self.assertEqual(verify.FAIL, proof["verdict"], proof)
+                state["regression_proof"] = proof
+                found = correction._removed_tests_proposal(state)
+                self.assertIsNotNone(found, proof)
+                draft_rows = {r["id"]: r for r in found["body"]["acceptance_criteria"]}
+                self.assertEqual("test: test_alpha", draft_rows["AC2"]["verification_method"])
+                self.assertEqual("test: test_beta", draft_rows["AC3"]["verification_method"])
+                expected_ac2 = (
+                    [{"file": "tests/test_old.py", "test": "test_alpha"}]
+                    if variant == "with_test_criterion"
+                    else [
+                        {"file": "tests/test_old.py", "test": "test_alpha"},
+                        {"file": "tests/test_old.py", "test": "test_extra"},
+                    ]
+                )
+                self.assertEqual(expected_ac2, draft_rows["AC2"]["supersedes"])
+                self.assertEqual([{"file": "tests/test_old.py", "test": "test_beta"}], draft_rows["AC3"]["supersedes"])
+                if variant == "with_test_criterion":
+                    self.assertEqual(
+                        [{"file": "tests/test_old.py", "test": "test_extra"}], draft_rows["AC1"]["supersedes"]
+                    )
+
+                # Approve the drafted revision: both regression proof and protected-oracles replay now PASS.
+                approve_rows(found["body"]["acceptance_criteria"])
+                with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
+                    proof2 = regression.prove(state, project.root, run_dir / "proof-2")
+                self.assertEqual(verify.PASS, proof2["verdict"], proof2)
+                state["regression_proof"] = proof2
+                replayed = guard.replay(state, project.root, run_dir / "replay", verify.scratch_run, timeout=30)
+                self.assertEqual("PASS", replayed["verdict"], replayed)
+                self.assertEqual(["tests/test_old.py"], (replayed.get("superseded") or {}).get("deleted_files"))
+
+                # Negative controls: bugfix tasks and guards without a passing moved test stay refused.
+                approve_rows([dict(r) for r in rows], task_kind="bugfix")
+                state["regression_proof"] = proof
+                self.assertIsNone(correction._removed_tests_proposal(state))
+
+                approve_rows([dict(r) for r in rows], task_kind="build")
+                missing_match = {**proof, "case_tests": {**proof["case_tests"], "AC2": []}}
+                state["regression_proof"] = missing_match
+                self.assertIsNone(correction._removed_tests_proposal(state))
+
+                same_file_match = {
+                    **proof,
+                    "case_tests": {**proof["case_tests"], "AC2": ["tests.test_old.OldTests.test_alpha"]},
+                }
+                state["regression_proof"] = same_file_match
+                self.assertIsNone(correction._removed_tests_proposal(state))
+
+    def test_pure_file_split_qualifies_pass_to_pass_guard_without_relabeling(self):
+        # Splitting a test file without changing product behavior leaves the moved test in pass_to_pass.
+        # Qualify the guard to its new path rather than relabeling it to test: (which would fail on base).
+        project = Project({"shipping.py": SHIPPING, "tests/__init__.py": "", "tests/test_shipping.py": ORIGINAL})
+        self.addCleanup(project.close)
+        run_dir = project.root / ".autocode/runs/split"
+        command = shlex.join([sys.executable, "-m", "unittest", "discover", "-v"])
+        state = {
+            "workspace": str(project.root),
+            "base_commit": project.base,
+            "settings": {"regression": {}},
+            "user_events": [],
+        }
+        guard.reconcile(
+            state,
+            state["settings"],
+            SimpleNamespace(run_dir=None),
+            project.root,
+            run_dir,
+            is_test_path=verify.is_test_path,
+            discover_command=lambda: command,
+        )
+        (project.root / "tests" / "test_shipping.py").unlink()
+        (project.root / "tests" / "test_small.py").write_text(
+            "import unittest\nfrom shipping import shipping_fee\nclass Small(unittest.TestCase):\n"
+            "    def test_small_order_pays_fee(self):\n        self.assertEqual(shipping_fee(1000), 499)\n"
+        )
+        record = state["settings"]["protected_tests"]
+        body = {
+            "task_kind": "build",
+            "acceptance_criteria": [
+                {
+                    "id": "AC1",
+                    "criterion": "small fee preserved",
+                    "verification_method": "guard: test_small_order_pays_fee",
+                }
+            ],
+            "open_blocking_questions": [],
+        }
+        contract = {"task_id": "t", "revision": 1, "body": body}
+        contract["hash"] = util.digest(contract)
+        event = {"kind": "goal_approval", "actor": "user_cli", "token": contracts.token(contract)}
+        contract.update(approval_status="approved", approval_event=event, origin="planner_draft")
+        state["goal_contract"] = contract
+        state["user_events"] = [event]
+        state["regression_proof"] = {
+            "verdict": "FAIL",
+            "framework": {"name": "pytest"},
+            "failures": [
+                "Existing test files were deleted: tests/test_shipping.py",
+                "Tests that pass on base did not pass on the candidate (skipped, deselected, renamed or missing): "
+                "tests/test_shipping.py::test_fifty_dollar_order_pays_standard_fee, "
+                "tests/test_shipping.py::test_small_order_pays_fee, "
+                "tests/test_shipping.py::test_large_order_ships_free",
+            ],
+            "deleted_test_ids": {
+                "tests/test_shipping.py": {
+                    "sha256": record["files"]["tests/test_shipping.py"]["sha256"],
+                    "tests": [
+                        "tests/test_shipping.py::test_fifty_dollar_order_pays_standard_fee",
+                        "tests/test_shipping.py::test_small_order_pays_fee",
+                        "tests/test_shipping.py::test_large_order_ships_free",
+                    ],
+                }
+            },
+            "case_tests": {"AC1": ["tests/test_small.py::test_small_order_pays_fee"]},
+            "fail_to_pass": [],
+            "pass_to_pass": ["tests/test_small.py::test_small_order_pays_fee"],
+            "suite_pass_to_pass": ["tests/test_small.py::test_small_order_pays_fee"],
+        }
+        found = correction._removed_tests_proposal(state)
+        self.assertIsNotNone(found)
+        ac1 = found["body"]["acceptance_criteria"][0]
+        self.assertEqual("guard: tests/test_small.py::test_small_order_pays_fee", ac1["verification_method"])
+        self.assertEqual(3, len(ac1["supersedes"]))
+        self.assertIn("qualifies the moved preservation test", " ".join(c["replacement"] for c in found["changes"]))
 
 
 JS_FEE = "exports.shippingFee = (cents) => (cents > 5000 ? 0 : 499);\n"
