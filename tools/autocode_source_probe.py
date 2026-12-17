@@ -595,15 +595,7 @@ def _module_name(path, root):
     return ".".join(parts)
 
 
-def _glob_patterns(value) -> tuple[str, ...]:
-    if isinstance(value, str):
-        return tuple(value.split())
-    if isinstance(value, (list, tuple)):
-        return tuple(part for item in value if isinstance(item, str) for part in item.split())
-    return ()
-
-
-def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_roots=(), tree=None):
+def _python_targets(words, kind, root, *, script=False, file_patterns=None, skip_roots=(), tree=None):
     root = Path(root).resolve()
     tree_root = Path(tree).resolve() if tree is not None else root
     value_options = (PYTHON_VALUE_OPTIONS - {"-c"}) | {"-s"} if kind == "unittest" else PYTHON_VALUE_OPTIONS
@@ -653,27 +645,21 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
         if discover_pattern == "test*.py" and len(discover_args) > 1:
             discover_pattern = discover_args[1]
 
-    ignored_paths = []
+    ignored = []
     if kind == "pytest":
-        index = 0
-        while index < len(words):
-            word = words[index]
+        args = iter(words)
+        for word in args:
             if word == "--":
                 break
-            if word == "--ignore" and index + 1 < len(words):
-                ignored_paths.append((root / words[index + 1]).resolve())
-                index += 2
-                continue
-            if word.startswith("--ignore="):
-                ignored_paths.append((root / word.split("=", 1)[1]).resolve())
-                index += 1
-                continue
-            if word in value_options:
-                index += 2
-                continue
-            index += 1
+            option, equal, value = word.partition("=")
+            if option in ("--ignore", "--ignore-glob"):
+                if not equal:
+                    value = next(args, "")
+                pattern = os.path.abspath(root / value)
+                ignored.append(glob.escape(pattern) if option == "--ignore" else pattern)
+            elif word in value_options:
+                next(args, None)
 
-    active_patterns = (discover_pattern,) if discover else tuple(file_patterns)
     env_roots = tuple(Path(item).resolve() for item in skip_roots)
     prefix_path = Path(sys.prefix).resolve()
     active_venv = prefix_path if prefix_path != Path(sys.base_prefix).resolve() else None
@@ -681,10 +667,14 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
     selected_dirs = []
     dir_conftests = []
 
-    def matches_test_file(name):
-        return bool(python_tests.TEST_MODULE.match(name)) or any(
-            fnmatch.fnmatch(name, pattern) for pattern in active_patterns
-        )
+    def matches_test_file(path):
+        if discover:
+            return fnmatch.fnmatch(path.name, discover_pattern)
+        if file_patterns is not None:
+            from _pytest.python import path_matches_patterns
+
+            return path_matches_patterns(path, file_patterns)
+        return bool(python_tests.TEST_MODULE.match(path.name))
 
     def importable_name(path):
         # A file inside an __init__ chain imports by its dotted path from the root; below one,
@@ -700,9 +690,7 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
         return path.stem
 
     def collect_directory(directory, *, require_init=False):
-        # Real pytest applies --ignore only when traversing inside a directory, never to an
-        # explicitly passed path or directory itself.
-        effective_ignores = [ig for ig in ignored_paths if not directory.is_relative_to(ig)]
+        # Pytest matches children during traversal, never the explicit starting path.
         found = []
         visited = set()
         for current, dirs, filenames in os.walk(directory, followlinks=True):
@@ -726,9 +714,9 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                     continue
                 if require_init and not (current_path / name / "__init__.py").is_file():
                     continue
-                child = (current_path / name).resolve()
-                if any(child == ig or child.is_relative_to(ig) for ig in effective_ignores):
+                if any(fnmatch.fnmatch(str(current_path / name), pattern) for pattern in ignored):
                     continue
+                child = (current_path / name).resolve()
                 if (active_venv is not None and (child == active_venv or child.is_relative_to(active_venv))) or any(
                     child == env or child.is_relative_to(env) for env in env_roots
                 ):
@@ -745,9 +733,9 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                 if kind == "pytest" and name == "conftest.py":
                     dir_conftests.append(member)
                     continue
-                if any(member == ig or member.is_relative_to(ig) for ig in effective_ignores):
+                if any(fnmatch.fnmatch(str(current_path / name), pattern) for pattern in ignored):
                     continue
-                if matches_test_file(name):
+                if matches_test_file(current_path / name):
                     found.append((importable_name(member), member))
         return found
 
@@ -1169,7 +1157,7 @@ def _pytest_setup(arguments, root):
         )
 
         def configured(name):
-            value = inicfg.get(name, []) if inicfg is not None else []
+            value = inicfg.get(name) if inicfg is not None else None
             return getattr(value, "value", value)
 
         return found, configured, []
@@ -1666,7 +1654,7 @@ def _python(request):
             for source in files:
                 observe_file(source, "source", paths, search_paths)
 
-    pytest_file_patterns = ()
+    pytest_file_patterns = None
     if kind == "pytest":
         pytest_root, inicfg, setup_errors = _pytest_setup(arguments, root)
         errors.extend(setup_errors)
@@ -1682,10 +1670,11 @@ def _python(request):
             pytest_root, inicfg, setup_errors = _pytest_setup(arguments, root)
             errors.extend(setup_errors)
         if inicfg is not None:
-            pytest_file_patterns = _glob_patterns(inicfg("python_files"))
+            patterns = inicfg("python_files")
+            pytest_file_patterns = shlex.split(patterns) if isinstance(patterns, str) else patterns
         if pytest_root is not None:
             observations.append({"kind": "pytest_rootdir", "path": str(pytest_root), "role": "root"})
-            values = inicfg("pythonpath")
+            values = inicfg("pythonpath") or ()
             if isinstance(values, str):
                 values = [values]
             for value in values:
