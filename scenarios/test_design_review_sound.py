@@ -2,6 +2,7 @@
 
 import dataclasses
 import importlib
+import json
 import shutil
 import sys
 import tempfile
@@ -509,6 +510,34 @@ for it to exit, start the previous version.
                 self.assertEqual(
                     expected, all(check.ok for check in checks), [check.name for check in checks if not check.ok]
                 )
+
+    def test_only_distinct_nonblank_goals_and_well_formed_review_entries_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = materialize(self.scenario.seed, Path(root) / "project", self.scenario.reference)
+            path = project / "review/design-review.json"
+            valid = json.loads(path.read_text())
+            goal = valid["satisfied"][0]
+            for report, expected in (
+                ({"satisfied": "yes"}, False),
+                ({"satisfied": valid["satisfied"]}, False),
+                ({**valid, "satisfied": "yes"}, False),
+                ({**valid, "satisfied": ["", " ", "\t"]}, False),
+                ({**valid, "satisfied": [goal, goal.upper(), " " + goal]}, False),
+                ({**valid, "satisfied": [*valid["satisfied"], 1]}, False),
+                ({**valid, "satisfied": 3}, False),
+                ({**valid, "concerns": "blocking"}, False),
+                ({**valid, "concerns": [{"severity": "advisory"}]}, False),
+                ({**valid, "concerns": [{**valid["concerns"][0], "severity": "blocker"}]}, False),
+                ({**valid, "questions": [None]}, False),
+                ({**valid, "questions": [{"id": "Q1", "question": "Which rollout?", "options": "one"}]}, False),
+                ({**valid, "satisfied": valid["satisfied"][:3], "concerns": []}, True),
+                ({**valid, "questions": [{"id": "Q1", "question": "Which rollout?", "options": ["A", "B"]}]}, True),
+            ):
+                with self.subTest(report=report):
+                    path.write_text(json.dumps(report))
+                    result = verdict.evaluate(self.scenario, project)
+                    self.assertFalse(result.error, result.error)
+                    self.assertEqual(expected, result.passed, result.summary)
 
     def test_workflow_recognition_remains_a_separate_check(self):
         with tempfile.TemporaryDirectory() as root:
