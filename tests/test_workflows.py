@@ -368,6 +368,32 @@ class JobRouteTests(unittest.TestCase):
 class DesignCritiqueRoutingTests(unittest.TestCase):
     """#4629: unpinned design critiques route to ``design`` while preserving PR/diff reviews and --review-only."""
 
+    def test_design_file_is_the_review_target_or_just_part_of_a_change(self):
+        for task, expected in (
+            ("Review the design in docs/design/sync.md for consistency.", "design"),
+            ("Review PR 22 updating docs/design/sync.md.", "review"),
+            ("Review PRs 22 and 23 updating docs/design/sync.md.", "review"),
+            ("Review MRs 22 and 23. Assess the design in docs/design/sync.md as part of that review.", "review"),
+            ("Review changes to docs/design/sync.md.", "review"),
+            ("Check the changes to docs/design/sync.md for typos only.", "review"),
+            ("Inspect the edits in `./docs/architecture/queue.md`.", "review"),
+            ("Review docs/cli.md while referring to docs/design/queue.md.", "review"),
+            ("Review docs/cli.md against the architecture in docs/design/queue.md.", "review"),
+            ("Review docs/cli.md to ensure it accurately explains the new design.", "review"),
+            ("Compare the revisions of design.md.", "review"),
+            ("Inspect `./docs/architecture/queue.md` before implementation.", "design"),
+            ("Check docs/design/sync.md for consistency.", "design"),
+            ("Review the proposal in docs/design/sync.md.", "design"),
+            ("Review the migration proposal in docs/design/sync.md.", "design"),
+            ("Review docs/service.md, our proposed architecture.", "design"),
+            ("Review the technical proposal in docs/service.md.", "design"),
+        ):
+            with self.subTest(task=task):
+                state = fresh(task=task)
+                workflows.begin_requirements(state)
+                workflows.from_requirements(state, {"job": "review", "intended_outcome": "Review"})
+                self.assertEqual(expected, workflows.kind(state))
+
     def test_unpinned_design_critique_briefs_replayed_with_wrong_review_job_route_to_design(self):
         import shutil
 
@@ -555,6 +581,9 @@ class DesignCritiqueRoutingTests(unittest.TestCase):
                 ("Now review the billing service in src/billing.py.", "review"),
                 ("Now review the checkout handler against the architecture doc in docs/arch/checkout.md.", "review"),
                 ("Now review the feat-cache branch.", "review"),
+                ("Check the changes to docs/design/queue.md for typos only.", "review"),
+                ("Review PRs 22 and 23 updating docs/design/queue.md.", "review"),
+                ("Review PRs 22 and 23.", "review"),
             ):
                 with self.subTest(say=say, expected=expected):
                     state = {
