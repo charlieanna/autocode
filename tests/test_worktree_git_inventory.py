@@ -296,6 +296,16 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"\.git"):
                     plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
 
+    def test_filter_must_compare_text_with_a_filename_not_a_path_or_directory_entry(self):
+        for source in ("Path().iterdir()", "os.scandir()", "entries()"):
+            for style in ("assert {expr} == ['a']", "items = {expr}; assert items == ['a']"):
+                for operand in ("x", "x.name"):
+                    with self.subTest(source=source, style=style, operand=operand):
+                        expr = f"[x.name for x in {source} if {operand} != '.git']"
+                        code = "from pathlib import Path; import os; from os import scandir as entries; "
+                        command = shlex.join([sys.executable, "-c", code + style.format(expr=expr)])
+                        self.assertEqual(operand == "x", bool(plan.worktree_git_file_problem(command)))
+
     def test_subdirectory_listing_is_checked_without_running_any_planned_code(self):
         with tempfile.TemporaryDirectory() as root:
             marker = Path(root) / "premature"

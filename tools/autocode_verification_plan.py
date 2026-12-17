@@ -557,7 +557,7 @@ def _python_worktree_git_problem(code: str, directory: str) -> str:
         return ""
     os_names: set[str] = set()
     walk_names: set[str] = set()
-    listdir_names: set[str] = set()
+    listing_names: dict[str, str] = {}
     path_names: set[str] = set()
     pathlib_names: set[str] = set()
     for node in ast.walk(tree):
@@ -575,7 +575,7 @@ def _python_worktree_git_problem(code: str, directory: str) -> str:
                     if alias.name == "walk":
                         walk_names.add(bound)
                     elif alias.name in ("listdir", "scandir"):
-                        listdir_names.add(bound)
+                        listing_names[bound] = alias.name
                 elif node.module == "pathlib" and alias.name == "Path":
                     path_names.add(bound)
     root_kwargs = {"os_names": os_names, "path_names": path_names, "pathlib_names": pathlib_names}
@@ -596,15 +596,12 @@ def _python_worktree_git_problem(code: str, directory: str) -> str:
         if not isinstance(call, ast.Call):
             return ""
         func = call.func
-        is_ld = (isinstance(func, ast.Name) and func.id in listdir_names) or (
-            isinstance(func, ast.Attribute)
-            and func.attr in ("listdir", "scandir")
-            and isinstance(func.value, ast.Name)
-            and func.value.id in os_names
-        )
-        if is_ld:
+        entrypoint = listing_names.get(func.id, "") if isinstance(func, ast.Name) else ""
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in os_names:
+            entrypoint = func.attr
+        if entrypoint in ("listdir", "scandir"):
             arg = call.args[0] if call.args else None
-            return "os.listdir/scandir" if _is_repo_root_expr(arg, directory, **root_kwargs) else ""
+            return f"os.{entrypoint}" if _is_repo_root_expr(arg, directory, **root_kwargs) else ""
         if isinstance(func, ast.Attribute) and func.attr in ("iterdir", "glob", "rglob"):
             if not _is_repo_root_expr(func.value, directory, **root_kwargs):
                 return ""
@@ -628,19 +625,25 @@ def _python_worktree_git_problem(code: str, directory: str) -> str:
     listing_kind = ""
     # Bind each comprehension filter to the listing it consumes, even inside an assert.
     # A comparison in the expected result or diagnostic is not a filter on other listings.
-    filtered = {
-        comp.iter
-        for comp in ast.walk(tree)
-        if isinstance(comp, ast.comprehension)
-        and isinstance(comp.iter, ast.Call)
-        and not _uses_startswith_dot_git(comp, dirs_vars)
-        and any(
-            _name_ids(comp.target) == _name_ids(clause)
-            and _expr_excludes_git(clause, keep=True, dirs_vars=dirs_vars, root_vars=root_vars)
-            for clause in comp.ifs
-        )
-    }
+    filtered: set[ast.AST] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.comprehension) and node.ifs and (kind := is_root_listing(node.iter)):
+            # Only listdir yields strings. A Path or DirEntry always differs from the string '.git'.
+            target = _name_ids(node.target)
+            if kind != "os.listdir" and any(
+                any(isinstance(side, ast.Name) and side.id in target for side in (cmp.left, *cmp.comparators))
+                and any(".git" in _const_strings(side) for side in (cmp.left, *cmp.comparators))
+                for clause in node.ifs
+                for cmp in ast.walk(clause)
+                if isinstance(cmp, ast.Compare)
+            ):
+                return f"compares a `{kind}` entry directly with `.git` instead of checking its name"
+            if not _uses_startswith_dot_git(node, dirs_vars) and any(
+                target == _name_ids(clause)
+                and _expr_excludes_git(clause, keep=True, dirs_vars=dirs_vars, root_vars=root_vars)
+                for clause in node.ifs
+            ):
+                filtered.add(node.iter)
         if isinstance(node, (ast.For, ast.comprehension)) and is_root_walk(node.iter):
             walk_found = True
             if isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) == 3:
