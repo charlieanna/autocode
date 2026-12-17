@@ -132,19 +132,19 @@ def _sphinx_probe_inputs(state: RunState, workspace) -> tuple[list[Path], list[s
     settings = state.get("settings") or {}
     options = settings.get("regression") or {}
     project = state.get("project_workspace")
-    roots: list[Path] = []
+    bases: list[Path] = []
     for seed in (workspace, project):
         if seed and Path(seed).is_dir():
-            roots.extend(test_environment.dependency_roots(seed))
+            path = Path(seed)
+            if path not in bases:
+                bases.append(path)
+    roots: list[Path] = []
     pythons: list[str] = []
     tool_dirs: list[Path] = []
-    for base in (workspace, project):
-        if not base or not Path(base).is_dir():
-            continue
+    for base in bases:
+        roots.extend(test_environment.dependency_roots(base))
         if rec := test_environment.recorded_python(settings, base):
             pythons.append(rec)
-    if resolved := test_environment.resolved_project_python(state, workspace):
-        pythons.append(resolved)
     if isinstance(options.get("python"), str) and options["python"].strip():
         pythons.append(options["python"].strip())
     proof_python = ((state.get("regression_proof") or {}).get("framework") or {}).get("python")
@@ -159,15 +159,15 @@ def _sphinx_probe_inputs(state: RunState, workspace) -> tuple[list[Path], list[s
     for command in commands:
         if not isinstance(command, str) or not command.strip():
             continue
-        for base in (workspace, project):
-            if base and Path(base).is_dir() and (py := test_environment.python_for_test_command(base, command)):
+        for base in bases:
+            if py := test_environment.python_for_test_command(base, command):
                 pythons.append(py)
-        exe = _command_executable(workspace or project, command)
-        if exe is not None and exe.is_file():
-            if reference_diagnostics._PYTHON.fullmatch(exe.name):
-                pythons.append(str(exe))
-            else:
-                tool_dirs.append(exe.parent)
+            exe = _command_executable(base, command)
+            if exe is not None and exe.is_file():
+                if reference_diagnostics._PYTHON.fullmatch(exe.name):
+                    pythons.append(str(exe))
+                else:
+                    tool_dirs.append(exe.parent)
     return roots, pythons, tool_dirs
 
 

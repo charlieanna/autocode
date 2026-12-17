@@ -625,10 +625,21 @@ class ReportCheckClaimTests(unittest.TestCase):
         planted_py.chmod(0o755)
 
         # Host-safe isolated python stub without sphinx-build beside it.
+        # Exits 0 (failing the test!) if -I, scrubbed PYTHONPATH, or non-repo cwd is omitted.
         stub_dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, stub_dir)
         no_sphinx_py = stub_dir / "python3"
-        no_sphinx_py.write_text("#!/bin/sh\nexit 1\n")
+        no_sphinx_py.write_text(
+            "#!/bin/sh\n"
+            "has_I=0\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "-I" ]; then has_I=1; fi\n'
+            "done\n"
+            f'if [ "$has_I" -ne 1 ] || [ -n "$PYTHONPATH" ] || [ "$(pwd -P)" = {shlex.quote(str(self.root.resolve()))} ]; then\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
         no_sphinx_py.chmod(0o755)
 
         criterion = "docs/api.rst lists .. autofunction:: subfactorial directly after .. autofunction:: derangements."
@@ -644,6 +655,10 @@ class ReportCheckClaimTests(unittest.TestCase):
         ):
             ctx = claim_evidence.context(state, self.root, self.run)
             self.assertFalse(ctx["sphinx_available"])
+            self.assertFalse(planted_marker.exists())
+            # Passing the planted non-venv interpreter explicitly via test_command must also refuse to execute it.
+            planted_state = {**state, "settings": {"regression": {"test_command": ".venv/bin/python -m pytest"}}}
+            self.assertFalse(claim_evidence.context(planted_state, self.root, self.run)["sphinx_available"])
             self.assertFalse(planted_marker.exists())
             problems, rows = claim_evidence.judge("tester", report, ctx)
             self.assertEqual([], problems)
@@ -750,14 +765,34 @@ class ReportCheckClaimTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, project_ws)
             (project_ws / ".venv/bin").mkdir(parents=True)
             (project_ws / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
+            (project_ws / ".venv/bin/python").symlink_to(no_sphinx_py)
+            site_dir = project_ws / ".venv/lib/python3.12/site-packages"
+            site_dir.mkdir(parents=True)
+            (site_dir / "editable.pth").write_text(f"{project_ws}\n")
             (project_ws / ".venv/bin/sphinx-build").write_text("#!/bin/sh\nexit 0\n")
             (project_ws / ".venv/bin/sphinx-build").chmod(0o755)
             worktree_state = {**state, "project_workspace": str(project_ws)}
             ctx_wt = claim_evidence.context(worktree_state, self.root, self.run)
             self.assertTrue(ctx_wt["sphinx_available"])
+            self.assertFalse((self.root / ".autocode/dependencies").exists())
             enforced = claim_evidence.judge("tester", report, ctx_wt)[0]
             self.assertEqual(1, len(enforced), enforced)
             self.assertIn("--reference-doc docs/api.rst", enforced[0])
+
+            # Linked worktree with a relative non-python command living in project_workspace (not .venv).
+            project_rel = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, project_rel)
+            (project_rel / ".custom-tools/bin").mkdir(parents=True)
+            (project_rel / ".custom-tools/bin/pytest").write_text("#!/bin/sh\nexit 0\n")
+            (project_rel / ".custom-tools/bin/pytest").chmod(0o755)
+            (project_rel / ".custom-tools/bin/sphinx-build").write_text("#!/bin/sh\nexit 0\n")
+            (project_rel / ".custom-tools/bin/sphinx-build").chmod(0o755)
+            project_rel_state = {
+                **state,
+                "project_workspace": str(project_rel),
+                "settings": {"regression": {"test_command": ".custom-tools/bin/pytest -q"}},
+            }
+            self.assertTrue(claim_evidence.context(project_rel_state, self.root, self.run)["sphinx_available"])
 
     def proof_state(self, criterion, suite_exit):
         """A run whose current PASS proof recorded the suite command and its exit code on the candidate."""
