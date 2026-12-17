@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_completion_result as completion_result
 import autocode_conversation as conversation
 import autocode_discussion_scope as discussion_scope
 import autocode_follow_up as follow_up
@@ -201,6 +202,60 @@ class ReadOnlyDiscussionScopeTests(unittest.TestCase):
         ):
             with self.subTest(task=task):
                 self.assertFalse(discussion_scope.requests_workspace_write([task]))
+
+    def test_requested_files_are_current_literal_destinations_without_source_references(self):
+        self.assertEqual(
+            {"notes.md", "docs/findings.json"},
+            discussion_scope.requested_files(
+                [
+                    "Explain how to edit app/cache.py and save your recommendation to ./notes.md.",
+                    "Write a report about app/cache.py to `docs/findings.json`.",
+                ]
+            ),
+        )
+        self.assertEqual(set(), discussion_scope.requested_files(["Write notes.md.", "No file changes."]))
+        self.assertEqual({"audit.jsonl"}, discussion_scope.requested_files(["Save a short audit to audit.jsonl."]))
+
+    def test_missing_file_refusal_is_turn_and_workflow_scoped(self):
+        state = _base_state(Path.cwd(), task="Write notes.md.")
+        self.assertIn("notes.md", discussion_scope.output_refusal(state, {"files": {}}))
+        state["workflow"]["kind"] = "build"
+        self.assertFalse(discussion_scope.output_refusal(state, {"files": {}}))
+        state["workflow"]["kind"] = "discuss"
+        state["turns"] = [{"say": "Explain how to update notes.md."}]
+        self.assertFalse(discussion_scope.output_refusal(state, {"files": {}}))
+
+    def test_named_output_directory_accepts_a_file_below_it_only(self):
+        state = _base_state(Path.cwd(), task="Write a short report under docs/.")
+        current = {"files": {"docs-other/findings.md": "a" * 64}}
+        self.assertIn("docs/", discussion_scope.output_refusal(state, current))
+        current["files"]["docs/notes/findings.md"] = "a" * 64
+        self.assertFalse(discussion_scope.output_refusal(state, current))
+
+    def test_question_about_a_dotted_symbol_does_not_require_a_file(self):
+        for task in (
+            "Explain why we update sys.path.",
+            "How should I update cache.strategy?",
+            "Describe how we update sys.path.",
+        ):
+            with self.subTest(task=task):
+                self.assertFalse(discussion_scope.requests_workspace_write([task]))
+                self.assertFalse(discussion_scope.output_refusal(_base_state(Path.cwd(), task=task), {"files": {}}))
+
+    def test_missing_output_goes_back_for_rework_with_the_existing_bound(self):
+        for stage in ("review_completion", "review_checkpoint"):
+            with self.subTest(stage=stage):
+                state = _base_state(Path.cwd(), task="Write a short report to notes.md.")
+                state["version"] = 3
+                current = {"revision": "verified", "files": {}}
+                record = {"stage": stage}
+                sent = completion_result._send_back_unproven(state, current, record, mock.Mock())
+                self.assertEqual(("RUNNING", stage), (sent["status"], sent["next_stage"]))
+                self.assertIn("notes.md", sent["stop_reason"])
+                self.assertIn("REWORK", sent["stop_reason"])
+                again = completion_result._send_back_unproven(state, current, record, mock.Mock())
+                self.assertEqual("PAUSED_COMPLETION_REVIEW", again["status"])
+                self.assertIn("notes.md", again["stop_reason"])
 
     def test_explicit_no_file_edits_beats_an_edit_in_the_requirements_report(self):
         report = {"required_behaviors": ["Update app/cache.py."], "acceptance_tests": ["Write app/test.py."]}

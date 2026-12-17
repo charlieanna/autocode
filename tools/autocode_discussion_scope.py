@@ -63,13 +63,14 @@ _AND_BREAK = re.compile(r"\band\b", re.IGNORECASE)
 _POLITE_REQUEST = re.compile(r"\b(?:can|could|would|will|please)\s+you\b", re.IGNORECASE)
 _HYPOTHETICAL_PREFIX = re.compile(
     r"\b(?:should\s+we|would\s+we|could\s+we|if\s+we|whether\s+(?:we|to)|"
-    r"why\s+(?:does|do|did)|how\s+(?:does|do|did|to)|does\s+[A-Za-z0-9_./-]+)\b",
+    r"(?:explain|describe)\s+(?:how|why)|why\s+(?:does|do|did)|how\s+(?:does|do|did|to)|"
+    r"does\s+[A-Za-z0-9_./-]+)\b",
     re.IGNORECASE,
 )
 _FILE_TARGET = (
-    r"[`'\"]?(?:"
+    r"[`'\"]?(?P<path>"
     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]*"
-    r"|[A-Za-z0-9_.-]+\.(?:md|json|txt|ya?ml|toml|py|go|ts|tsx|js|jsx|rs|rb|java|rst|csv|html|xml|sql|sh)"
+    r"|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_-]*"
     r")[`'\"]?"
 )
 _WRITE_VERBS = (
@@ -133,19 +134,25 @@ def _is_non_directive_question(clause: str, prefix: str) -> bool:
     return "," not in tail and not _AND_BREAK.search(tail) and len(tail.split()) <= 6
 
 
-def requests_workspace_write(texts: list[str] | tuple[str, ...]) -> bool:
-    """True when any non-negated directive clause in ``texts`` requests writing/editing a repository file."""
+def requested_files(texts: list[str] | tuple[str, ...]) -> set[str]:
+    """Literal file destinations. A later instruction to leave files alone clears earlier requests."""
+    outputs = set()
     for raw in texts:
         text = str(raw or "").strip()
-        if not text:
+        if _NO_FILE_EDITS.search(text):
+            outputs.clear()
             continue
         for clause in _CLAUSE_SPLIT.split(text):
             for match in _WRITE_FILE_RE.finditer(clause):
                 prefix = clause[: match.start()]
                 if _is_negated(prefix, clause[match.end() :]) or _is_non_directive_question(clause, prefix):
                     continue
-                return True
-    return False
+                outputs.add(match["path"].removeprefix("./").rstrip("."))
+    return outputs
+
+
+def requests_workspace_write(texts: list[str] | tuple[str, ...]) -> bool:
+    return bool(requested_files(texts))
 
 
 _NON_USER_ANSWER_KINDS = frozenset({"delegated", "permission", "checkpoint_answer"})
@@ -202,18 +209,41 @@ def user_texts(state: RunState) -> list[str]:
 
 def discussion_requests_write(report: dict[str, Any] | None, *, user_texts: list[str] | tuple[str, ...] = ()) -> bool:
     """An explicit file instruction from the person takes precedence over suggested edits in a report."""
-    for text in reversed(user_texts):
-        if _NO_FILE_EDITS.search(text):
-            return False
-        if requests_workspace_write([text]):
-            return True
     texts = []
     if isinstance(report, dict):
         for key in ("required_behaviors", "acceptance_tests"):
             for item in report.get(key) or []:
                 if isinstance(item, str) and item.strip():
                     texts.append(item.strip())
-    return requests_workspace_write(texts)
+    return requests_workspace_write([*texts, *user_texts])
+
+
+def output_refusal(state: RunState, current: dict | None = None) -> str:
+    """Check the person's named outputs against the verified tree, never a model's claim or a link target."""
+    if (state.get("workflow") or {}).get("kind") != "discuss":
+        return ""
+    outputs = requested_files(user_texts(state))
+    if not outputs:
+        return ""
+    if current is None:
+        current = source_scope.snapshot(state["workspace"], state)
+    files = current.get("files") or {}
+    missing = []
+    for name in sorted(outputs):
+        candidates = (
+            (value for path, value in files.items() if path.startswith(name))
+            if name.endswith("/")
+            else (files.get(name, ""),)
+        )
+        if not any(re.fullmatch(r"(?:executable:)?[0-9a-f]{64}", value) for value in candidates):
+            missing.append(name)
+    if not missing:
+        return ""
+    return (
+        "Completion rejected: the verified source is missing requested discussion files: "
+        + ", ".join(missing)
+        + ". Return REWORK to produce and verify the requested output."
+    )
 
 
 def is_read_only_discussion(state: RunState) -> bool:
