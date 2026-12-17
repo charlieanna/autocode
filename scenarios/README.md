@@ -507,9 +507,10 @@ answers in fake and live runs alike:
 - `match` is searched (case-insensitively) in a question's text and `why`; the first entry that
   matches answers it, recorded with `source = "person"`, the options offered, the proposed default and
   `stages_before_answer` (the stages run so far when the question was asked).
-- A question with options takes one of its own labels (docs/task-run.md, needs `answer`): the first
-  label `choose` finds, or `answer` when it is itself a label. When none fits, the driver gives the
-  default as before rather than text the CLI would refuse.
+- For a matched topic with options, the driver takes the exact scripted answer when offered, or the first
+  option or proposed default accepted by `choose` and `reject`. If none fits, it uses the scripted text
+  only when `allow_custom` is true. Otherwise the harness records an error and submits no answers in that
+  batch. Unmatched topics still take a usable default or the first concrete option.
 - A question without options takes `answer`.
 - Requirements' confirmation (`requirements-review-*`) is answered with the `answer` of each entry it
   mentions whose line does not already say the person's choice, once per entry, so the person corrects

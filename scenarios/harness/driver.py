@@ -170,15 +170,28 @@ def _question_answer(question: dict) -> str:
     )
 
 
+def _scripted_answers(
+    questions: list[dict], explicit_answers: dict, person, turn: int | None
+) -> list[tuple[dict, str, bool]]:
+    """Resolve the entire batch before recording an approval or changing a route."""
+    replies = []
+    for question in questions:
+        qid = question["id"]
+        answer = explicit_answers.get(qid)
+        if answer is None and person and not qid.startswith(REQUIREMENTS_REVIEW):
+            answer = person_answers.answer_for(person, question, turn=turn)
+            if answer is None and person_answers.entry_for(person, question, turn=turn) is not None:
+                raise DriveError(f"question {qid} offers no compatible choice for the scripted answer")
+        replies.append((question, answer if answer is not None else _question_answer(question), answer is not None))
+    return replies
+
+
 def questions_answerable(questions: list[dict], explicit_answers: dict, person=(), *, turn: int | None = None) -> bool:
     """Can the whole batch be answered without inventing a person's decision?"""
-    for question in questions:
-        if question["id"] in explicit_answers or person_answers.answer_for(person, question, turn=turn) is not None:
-            continue
-        try:
-            _question_answer(question)
-        except DriveError:
-            return False
+    try:
+        _scripted_answers(questions, explicit_answers, person, turn)
+    except DriveError:
+        return False
     return True
 
 
@@ -761,14 +774,6 @@ class Driver:
                 continue
             if view["done"] or leaves_for_person(need) or say_at == f"needs:{need['kind']}":
                 return view
-            if (
-                need["kind"] == "answer"
-                and not self.person_spec
-                and not questions_answerable(
-                    need["questions"], self.explicit_answers, self.person, turn=self.current_turn
-                )
-            ):
-                return view
             if need["kind"] == "continue":
                 action = need.get("action")
                 if isinstance(action, str) and action.startswith("--reconcile-only "):
@@ -919,22 +924,10 @@ class Driver:
                     }
                 )
                 pairs.append(f"{question['id']}={said['answer']}")
-            for question in () if self.person_spec else need["questions"]:
-                explicit = question["id"] in self.explicit_answers
+            for question, answer, explicit in _scripted_answers(
+                [] if self.person_spec else need["questions"], self.explicit_answers, self.person, self.current_turn
+            ):
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
-                by_topic = (
-                    None
-                    if explicit or review
-                    else person_answers.answer_for(self.person, question, turn=self.current_turn)
-                )
-                answer = (
-                    self.explicit_answers[question["id"]]
-                    if explicit
-                    else by_topic
-                    if by_topic is not None
-                    else _question_answer(question)
-                )
-                explicit = explicit or by_topic is not None
                 if review:
                     applied, correction = person_answers.corrections_for(
                         self.person, question, self.person_applied, turn=self.current_turn

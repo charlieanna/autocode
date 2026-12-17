@@ -108,7 +108,7 @@ def answer_for(entries, question: dict, *, turn: int | None = None) -> str | Non
     options = [option for option in question.get("options") or [] if isinstance(option, str) and option.strip()]
     if not options:
         return entry["answer"]
-    if entry["answer"] in options:
+    if entry["answer"] in options or entry["answer"] == question.get("proposed_default"):
         return entry["answer"]
     if entry.get("choose"):
         chosen = next((option for option in options if _matches_choice(entry, option)), None)
