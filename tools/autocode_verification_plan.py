@@ -478,8 +478,6 @@ def _expr_excludes_git(expr: ast.AST, *, keep: bool, dirs_vars: set[str], root_v
                     return keep
             if func.attr == "startswith" and expr.args:
                 vals = _const_strings(expr.args[0])
-                if vals == {"."}:
-                    return not keep  # skipping dotfiles (`if f.startswith('.'): continue` / `not f.startswith('.')`)
                 if vals and all(val and not val.startswith(".") for val in vals):
                     return keep  # keeping only a non-dot prefix (`f.startswith('architecture')`)
             if func.attr in ("fnmatch", "fnmatchcase") and len(expr.args) >= 2:
@@ -612,6 +610,20 @@ def _python_worktree_git_problem(code: str) -> str:
     root_vars: set[str] = set()
     walk_found = False
     listing_kind = ""
+    # Bind each comprehension filter to the listing it consumes, even inside an assert.
+    # A comparison in the expected result or diagnostic is not a filter on other listings.
+    filtered = {
+        comp.iter
+        for comp in ast.walk(tree)
+        if isinstance(comp, ast.comprehension)
+        and isinstance(comp.iter, ast.Call)
+        and not _uses_startswith_dot_git(comp, dirs_vars)
+        and any(
+            _name_ids(comp.target) == _name_ids(clause)
+            and _expr_excludes_git(clause, keep=True, dirs_vars=dirs_vars, root_vars=root_vars)
+            for clause in comp.ifs
+        )
+    }
     for node in ast.walk(tree):
         if isinstance(node, (ast.For, ast.comprehension)) and is_root_walk(node.iter):
             walk_found = True
@@ -623,15 +635,15 @@ def _python_worktree_git_problem(code: str) -> str:
         elif isinstance(node, ast.Call):
             if is_root_walk(node):
                 walk_found = True
-            elif kind := is_root_listing(node):
+            elif node not in filtered and (kind := is_root_listing(node)):
                 listing_kind = listing_kind or kind
 
     if not walk_found and not listing_kind:
         return ""
-    if _excludes_git_on_files(tree, dirs_vars, root_vars):
-        return ""
     if _uses_startswith_dot_git(tree, dirs_vars):
         return "uses `startswith('.git')`, which hides `.gitignore` instead of excluding exact `.git`"
+    if _excludes_git_on_files(tree, dirs_vars, root_vars):
+        return ""
     if walk_found:
         return "walks the repository root with `os.walk` without excluding `.git` from files (in a linked worktree `.git` is a regular file, not a directory)"
     return f"inventories repository-root entries with `{listing_kind}` without excluding exact `.git` (linked worktrees store `.git` as a file)"

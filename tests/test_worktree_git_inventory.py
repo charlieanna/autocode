@@ -38,6 +38,15 @@ EXPECTED_DELIVERABLES = [
     "architecture/smoke.json",
 ]
 
+INLINE_INVENTORY = shlex.join(
+    [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; assert {p.name for p in Path('.').iterdir() if p.name != '.git'} == {'architecture'}",
+    ]
+)
+
+
 # The exact architecture-two-services bug: os.walk filters `.git` only from dirs, never from files.
 UNSAFE_OS_WALK_CODE = (
     "import os; files = [];\n"
@@ -181,6 +190,35 @@ class RegularVsLinkedWorktreeInventoryTests(unittest.TestCase):
         self.assertNotEqual(0, linked.returncode)
         self.assertIn(".git", linked.stderr)
 
+    def test_inline_inventory_filters_match_assigned_filters_and_still_find_extra_files(self):
+        for command in (
+            INLINE_INVENTORY,
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; assert sorted(n for n in os.listdir() if n != '.git') == ['architecture']",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; items = [n for n in os.listdir() if n != '.git']; assert items == ['architecture']",
+                ]
+            ),
+        ):
+            with self.subTest(command=command):
+                for cwd in (self.repo, self.worktree):
+                    self.assertEqual(0, self.run_cmd(cwd, command).returncode)
+                    extra = cwd / ".gitignore"
+                    extra.write_text("*.pyc\n")
+                    try:
+                        self.assertNotEqual(0, self.run_cmd(cwd, command).returncode)
+                    finally:
+                        extra.unlink()
+                plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
+
     def test_portable_inventory_counts_identically_in_both_and_still_catches_real_defects(self):
         for cwd in (self.repo, self.worktree):
             with self.subTest(checkout=cwd.name):
@@ -220,6 +258,23 @@ class RegularVsLinkedWorktreeInventoryTests(unittest.TestCase):
 
 class PlanningAndPlanReviewTests(unittest.TestCase):
     """Detect worktree-unsafe inventory checks BEFORE plan approval across planning, plan review and tasks."""
+
+    def test_assertion_message_or_unrelated_filter_cannot_exclude_an_unfiltered_root_listing(self):
+        for code in (
+            "assert os.listdir() == ['a'], [x for x in os.listdir() if x != '.git']",
+            "assert os.listdir() == [x for x in expected if x != '.git']",
+            "assert [x for x in os.listdir() if other != '.git'] == ['a']",
+            "assert [x for x in os.listdir() if not x.startswith('.git')] == ['a']",
+            "assert [x for x in os.listdir() if not x.startswith('.')] == ['a']",
+            "assert [x for x in os.listdir() if x != '.git' and not x.startswith('.git')] == ['a']",
+            "assert [x for x in os.listdir() if x and other != '.git'] == ['a']",
+            "items = [x for x in os.listdir() if not x.startswith('.')]; assert items == ['a']",
+            "items = [x for x in os.listdir() if x != '.git' and not x.startswith('.git')]; assert items == ['a']",
+        ):
+            with self.subTest(code=code):
+                command = shlex.join([sys.executable, "-c", "import os; " + code])
+                with self.assertRaisesRegex(ValueError, r"\.git"):
+                    plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
 
     def test_refuse_new_plan_rejects_worktree_unsafe_inventories_and_accepts_portable_ones(self):
         unsafe_commands = [
@@ -732,6 +787,14 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
             "source_revision": support.snapshot(self.workspace)["revision"],
         }
         return state
+
+    def test_before_review_keeps_the_exact_approved_portable_inventory(self):
+        state = self.approved_state(INLINE_INVENTORY)
+        token = goals.token(state["goal_contract"])
+        self.assertFalse(completion_result.before_review(state, "tester", self.workspace, self.run_dir))
+        self.assertEqual("approved", state["goal_contract"]["approval_status"])
+        self.assertEqual(token, goals.token(state["goal_contract"]))
+        self.assertEqual([INLINE_INVENTORY], state["current_task"]["validation_plan"])
 
     def test_before_review_reopens_saved_unsafe_plan_preserving_candidate_work_and_requiring_fresh_approval(self):
         state = self.approved_state(UNSAFE_OS_WALK_CMD)
