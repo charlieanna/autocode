@@ -219,6 +219,26 @@ class RegularVsLinkedWorktreeInventoryTests(unittest.TestCase):
                         extra.unlink()
                 plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
 
+    def test_changing_directory_and_naming_it_directly_check_the_same_files(self):
+        for script in (
+            "cd architecture && find . -type f",
+            "cd ./architecture/contracts && find . -type f",
+            "cd architecture && sh -c 'find . -type f'",
+            "find architecture -type f",
+        ):
+            count = 1 if "contracts" in script else 4
+            command = shlex.join(["sh", "-c", f"{script} | wc -l | grep -q '{count}$'"])
+            with self.subTest(command=command):
+                for cwd in (self.repo, self.worktree):
+                    self.assertEqual(0, self.run_cmd(cwd, command).returncode)
+                    extra = cwd / "architecture/contracts/extra"
+                    extra.touch()
+                    try:
+                        self.assertNotEqual(0, self.run_cmd(cwd, command).returncode)
+                    finally:
+                        extra.unlink()
+                plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
+
     def test_portable_inventory_counts_identically_in_both_and_still_catches_real_defects(self):
         for cwd in (self.repo, self.worktree):
             with self.subTest(checkout=cwd.name):
@@ -273,6 +293,34 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
         ):
             with self.subTest(code=code):
                 command = shlex.join([sys.executable, "-c", "import os; " + code])
+                with self.assertRaisesRegex(ValueError, r"\.git"):
+                    plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
+
+    def test_subdirectory_listing_is_checked_without_running_any_planned_code(self):
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root) / "premature"
+            command = f"touch {shlex.quote(str(marker))} && cd package && " + shlex.join(
+                [sys.executable, "-c", "import os; assert os.listdir('.')"]
+            )
+            plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
+            self.assertFalse(marker.exists())
+
+    def test_nested_check_must_still_exclude_git_when_it_walks_the_root(self):
+        for script in (
+            "cd . && find . -type f",
+            "cd nested && cd .. && find . -type f",
+            "cd nested && find .. -type f",
+            "cd .. && find . -type f",
+            "cd nested && python3 -c \"import os; assert os.listdir('..')\"",
+            "cd nested && python3 -c \"from pathlib import Path; assert list(Path('..').iterdir())\"",
+            "cd nested && find . .. -type f",
+            "cd $DIR && find . -type f",
+            "cd missing || find . -type f",
+            "cd nested | find . -type f",
+            "echo ok | cd nested && find . -type f",
+        ):
+            with self.subTest(script=script):
+                command = shlex.join(["sh", "-c", script])
                 with self.assertRaisesRegex(ValueError, r"\.git"):
                     plan.refuse_new_plan([("AC1", f"Run `{command}` and confirm exit 0.")])
 
