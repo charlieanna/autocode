@@ -1381,6 +1381,13 @@ class SourceBindingTests(unittest.TestCase):
         )
         self.assertEqual("unverified", ut_glob["status"], ut_glob)
         self.assertIn("live workspace", ut_glob["reason"])
+        # Unittest glob matching root itself (../*) must not crash _module_name and must still hold outside escapes.
+        ut_parent_glob = self.probe(
+            "unittest",
+            f"{sys.executable} -m unittest -v ../* {outside_rel}/test_live.py",
+        )
+        self.assertEqual("unverified", ut_parent_glob["status"], ut_parent_glob)
+        self.assertIn("live workspace", ut_parent_glob["reason"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is not installed")
     def test_node_relative_import_resolves_from_the_importing_file(self):

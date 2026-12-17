@@ -809,10 +809,13 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
                     matched_directory = True
                     selected_dirs.append(resolved)
                     targets.extend(collect_directory(resolved))
-                elif kind == "unittest" and resolved.is_dir() and resolved.is_relative_to(root):
-                    mod = _module_name(resolved, root)
-                    if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", mod):
-                        targets.append((mod, None))
+                elif kind == "unittest" and resolved.is_dir():
+                    if not resolved.is_relative_to(tree_root):
+                        selected_dirs.append(resolved)
+                    elif resolved != root and resolved.is_relative_to(root):
+                        mod = ".".join(resolved.relative_to(root).parts)
+                        if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", mod):
+                            targets.append((mod, None))
         elif re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", selector):
             targets.append((selector, None))
     if targets or matched_directory:
