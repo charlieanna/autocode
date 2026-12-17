@@ -254,6 +254,119 @@ class ObserveTests(WorkspaceCase):
         self.assertIn("test_sub", question["why"])
         self.assertIn("fails", question["why"])
 
+    def test_an_ambiguous_bare_guard_is_caught_before_approval_and_accepted_once_qualified(self):
+        (self.root / "tests" / "test_other.py").write_text(
+            "import unittest\n\nfrom calc import add\n\n\n"
+            "class OtherTest(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(3, add(1, 2))\n"
+        )
+        git = ["git", "-C", str(self.root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "duplicate test_add"], check=True)
+        state = {**self.state(), "base_commit": "HEAD"}
+        ambiguous_draft = plan("guard: test_add")
+        [found] = base_guards.observe(state, ambiguous_draft)
+        output = Path(found["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+        self.addCleanup(shutil.rmtree, output.parent, True)
+        self.assertEqual(("C1", "test_add"), (found["id"], found["test"]))
+        self.assertEqual(2, len(found["ambiguous"]))
+        question = base_guards.defect(state, ambiguous_draft)
+        self.assertEqual(["C1"], plan_defects.named_parts(question, ambiguous_draft))
+        self.assertIn("more than one existing test", question["question"])
+        for tid in found["ambiguous"]:
+            self.assertIn(tid, question["why"])
+
+        # Mixed failed + ambiguous + skipped rows must report every defective criterion ID in one pass
+        # so SINGLE_ROUND_IDS does not stall Draft 2.
+        mixed_draft = plan("guard: test_add", "guard: test_sub", "guard: test_skip")
+        mixed_two = base_guards.question(
+            [found, {"id": "C3", "test": "test_skip", "skipped": ["tests.t.T.test_skip"], "detail": "skips C3"}]
+        )
+        self.assertEqual(["C1", "C3"], plan_defects.named_parts(mixed_two, mixed_draft))
+        self.assertIn("more than one existing test", mixed_two["question"])
+        self.assertIn("this host skips", mixed_two["question"])
+        self.assertIn("skips C3", mixed_two["why"])
+
+        mixed_three = base_guards.question(
+            [
+                found,
+                {"id": "C2", "test": "test_sub", "failed": ["tests.t.T.test_sub"], "detail": "fails C2"},
+                {"id": "C3", "test": "test_skip", "skipped": ["tests.t.T.test_skip"], "detail": "skips C3"},
+            ]
+        )
+        self.assertEqual(["C1", "C2", "C3"], plan_defects.named_parts(mixed_three, mixed_draft))
+        self.assertIn("fails C2", mixed_three["why"])
+        self.assertIn("skips C3", mixed_three["why"])
+
+        # Mixed-outcome ambiguous guards annotate failed/skipped candidates (and note when none passed);
+        # single-owner parametrized variants are never flagged ambiguous.
+        fake_mixed = {
+            "framework": "pytest",
+            "command": "pytest -q",
+            "results": {
+                "complete": True,
+                "passed": [
+                    "tests/test_calc.py::test_add",
+                    "tests/test_calc.py::test_total[a]",
+                    "tests/test_calc.py::test_total[b]",
+                ],
+                "failed": ["tests/test_other.py::test_add", "tests/test_calc.py::test_sub"],
+                "skipped": ["tests/test_other.py::test_sub"],
+            },
+            "output": str(self.root / "mixed.log"),
+        }
+        (self.root / "tests" / "test_other.py").write_text("def test_add(): pass\ndef test_sub(): pass\n")
+        (self.root / "tests" / "test_calc.py").write_text(
+            "def test_add(): pass\ndef test_sub(): pass\ndef test_total(): pass\n"
+        )
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "mixed outcomes"], check=True)
+        base_guards.clear()
+        with patch.object(base_guards, "_run", return_value=fake_mixed):
+            observed = base_guards.observe(state, plan("guard: test_add", "guard: test_sub", "guard: test_total"))
+        self.assertEqual(["C1", "C2"], [row["id"] for row in observed])
+        self.assertIn("tests/test_other.py::test_add (failed)", observed[0]["detail"])
+        self.assertNotIn("none passed", observed[0]["detail"])
+        self.assertIn("tests/test_calc.py::test_sub (failed)", observed[1]["detail"])
+        self.assertIn("tests/test_other.py::test_sub (skipped)", observed[1]["detail"])
+        self.assertIn("none passed on the original code", observed[1]["detail"])
+
+        # Restore original two-passing-unittest commit and verify qualifying resolves the ambiguity.
+        subprocess.run([*git, "reset", "--hard", "HEAD~1"], check=True)
+        base_guards.clear()
+        qualified_draft = plan(f"guard: {found['ambiguous'][0]}")
+        self.assertEqual([], base_guards.observe(state, qualified_draft))
+
+        # Installing the ambiguous draft sends it back to draft_plan without queuing a person question.
+        current = copy.deepcopy(state)
+        lifecycle.install_draft(current, ambiguous_draft, origin="planner_draft")
+        self.assertEqual(("RUNNING", "draft_plan"), (current["status"], current["next_stage"]))
+        self.assertEqual("none", lifecycle.human.evaluate(current))
+
+    @unittest.skipIf(shutil.which("cargo") is None, "requires Cargo")
+    def test_ambiguous_cargo_guard_is_caught_and_file_qualified_guard_passes(self):
+        rust_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, rust_root, True)
+        (rust_root / "Cargo.toml").write_text('[package]\nname = "cmp"\nversion = "0.1.0"\nedition = "2021"\n')
+        (rust_root / "src").mkdir()
+        (rust_root / "src" / "lib.rs").write_text("pub fn same(a: i32, b: i32) -> bool { a == b }\n")
+        (rust_root / "tests").mkdir()
+        (rust_root / "tests" / "test_a.rs").write_text("#[test]\nfn test_eq() { assert!(cmp::same(1, 1)); }\n")
+        (rust_root / "tests" / "test_b.rs").write_text("#[test]\nfn test_eq() { assert!(cmp::same(2, 2)); }\n")
+        git = ["git", "-C", str(rust_root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run(["git", "init", "-q", str(rust_root)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "base"], check=True)
+        state = {**self.state(), "workspace": str(rust_root), "base_commit": "HEAD"}
+        [found] = base_guards.observe(state, plan("guard: test_eq"))
+        self.assertEqual(
+            ["tests/test_a.rs::test_eq", "tests/test_b.rs::test_eq"],
+            found["ambiguous"],
+        )
+        output = Path(found["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+        self.addCleanup(shutil.rmtree, output.parent, True)
+        self.assertEqual([], base_guards.observe(state, plan("guard: tests/test_b.rs::test_eq")))
+
 
 class InstallTests(WorkspaceCase):
     def corrections(self, current):

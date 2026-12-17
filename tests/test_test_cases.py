@@ -444,6 +444,139 @@ class ContractCasesTests(unittest.TestCase):
                 framework="pytest",
             ),
         )
+        self.assertEqual(
+            {
+                "AC1": [
+                    "tests/test_a.py::WorkerTests::test_single_item_guard[plain]",
+                    "tests/test_b.py::WorkerTests::test_single_item_guard[plain]",
+                ]
+            },
+            test_cases.ambiguous_cases(
+                retained,
+                [
+                    "tests/test_a.py::WorkerTests::test_single_item_guard[plain]",
+                    "tests/test_b.py::WorkerTests::test_single_item_guard[plain]",
+                ],
+                framework="pytest",
+            ),
+        )
+
+    def test_go_example_and_fuzz_tests_and_file_qualified_rust_selectors_bind_cleanly(self):
+        self.assertEqual("ExampleLRU", test_cases.declared_test_name("ExampleLRU"))
+        self.assertEqual("Example_basic", test_cases.declared_test_name("Example_basic — checks README"))
+        self.assertEqual("FuzzParse/seed#0", test_cases.declared_test_name("FuzzParse/seed#0"))
+        for prose in (
+            "Example of caching",
+            "Examples",
+            "Example: prints output",
+            "Fuzzing parser",
+            "ExampleData/input.json",
+            "ExampleHTTP/REST",
+        ):
+            with self.subTest(prose=prose):
+                self.assertIsNone(test_cases.declared_test_name(prose))
+
+        go_cases = test_cases.plan_cases(
+            {
+                "acceptance_criteria": [
+                    {"id": "AC1", "verification_method": "test: ExampleLRU"},
+                    {"id": "AC2", "verification_method": "test: FuzzParse"},
+                    {"id": "AC3", "verification_method": "guard: m/a::TestEq"},
+                    {"id": "AC4", "verification_method": "guard: golang-lru::TestEq"},
+                    {"id": "AC5", "verification_method": "guard: golang-lru::ExampleLRU"},
+                ]
+            }
+        )
+        go_ids = [
+            "github.com/org/testutil/expirable::ExampleLRU",
+            "github.com/org/testutil/parse::FuzzParse",
+            "m/a::TestEq",
+            "m/b::TestEq",
+            "golang-lru::TestEq",
+            "golang-lru::ExampleLRU",
+        ]
+        self.assertEqual("ExampleLRU", test_cases.function_name(go_ids[0]))
+        self.assertEqual("FuzzParse", test_cases.function_name(go_ids[1]))
+        self.assertEqual((None, None, "TestEq"), test_cases.source_target(go_cases[2]))
+        self.assertEqual((None, None, "TestEq"), test_cases.source_target(go_cases[3]))
+        self.assertEqual((None, None, "ExampleLRU"), test_cases.source_target(go_cases[4]))
+        self.assertEqual(
+            {
+                "AC1": [],
+                "AC2": [go_ids[1]],
+                "AC3": ["m/a::TestEq"],
+                "AC4": ["golang-lru::TestEq"],
+                "AC5": ["golang-lru::ExampleLRU"],
+            },
+            test_cases.match_cases(go_cases, go_ids, framework="go"),
+        )
+        self.assertEqual(
+            {"AC1": [go_ids[0], "golang-lru::ExampleLRU"], "AC2": [], "AC3": [], "AC4": [], "AC5": []},
+            test_cases.ambiguous_cases(go_cases, go_ids, framework="go"),
+        )
+        self.assertEqual(
+            {"AC1": [go_ids[0]]},
+            test_cases.match_cases(go_cases[:1], go_ids[:4], framework="go"),
+        )
+
+        # Non-Go :: selectors (Python dotted classes, JS, Ruby) must not be stripped by the Go package rule.
+        self.assertEqual(
+            (None, "tests.test_a.TestCls.test_foo", "test_foo"),
+            test_cases.source_target({"title": "tests.test_a::TestCls::test_foo"}),
+        )
+        self.assertEqual(
+            (None, "tests.test_a.ExampleHelper.test_foo", "test_foo"),
+            test_cases.source_target({"title": "tests.test_a::ExampleHelper::test_foo"}),
+        )
+        self.assertEqual((None, None, ""), test_cases.source_target({"title": "tests/a.test.js::TestFoo"}))
+        self.assertEqual((None, None, ""), test_cases.source_target({"title": "tests/a.rb::TestCls::test_foo"}))
+
+        # Rust file-qualified selectors disambiguate bare collisions (including non-test_ native names)
+        # while bare prose like "guard: manual" stays unbound, and Step-2 module ambiguity matches match_cases.
+        rust_cases = test_cases.plan_cases(
+            {
+                "acceptance_criteria": [
+                    {"id": "AC1", "verification_method": "guard: test_eq"},
+                    {"id": "AC2", "verification_method": "guard: tests/test_version.rs::test_eq"},
+                    {"id": "AC3", "verification_method": "guard: tests/pages.rs::exact_multiple"},
+                    {"id": "AC4", "verification_method": "guard: manual"},
+                    {"id": "AC5", "verification_method": "guard: mod_a::exact_multiple; checks it"},
+                ]
+            }
+        )
+        rust_ids = [
+            "tests/test_identifier.rs::test_eq",
+            "tests/test_version.rs::test_eq",
+            "tests/pages.rs::exact_multiple",
+            "tests/other.rs::exact_multiple",
+            "tests/pages.rs::manual",
+            "tests/a.rs::mod_a::exact_multiple",
+            "tests/b.rs::outer::mod_a::exact_multiple",
+        ]
+        self.assertEqual(("tests/test_version.rs", None, "test_eq"), test_cases.source_target(rust_cases[1]))
+        self.assertEqual(("tests/pages.rs", None, "exact_multiple"), test_cases.source_target(rust_cases[2]))
+        self.assertEqual((None, None, ""), test_cases.source_target(rust_cases[3]))
+        self.assertIn("TestEq", test_cases._runner_selectors("tests/test_version.rs::TestEq", "cargo"))
+        self.assertEqual(
+            {
+                "AC1": [],
+                "AC2": ["tests/test_version.rs::test_eq"],
+                "AC3": ["tests/pages.rs::exact_multiple"],
+                "AC4": [],
+                "AC5": [],
+            },
+            test_cases.match_cases(rust_cases, rust_ids, framework="cargo"),
+        )
+        self.assertEqual(
+            {
+                "AC1": ["tests/test_identifier.rs::test_eq", "tests/test_version.rs::test_eq"],
+                "AC2": [],
+                "AC3": [],
+                "AC4": [],
+                "AC5": ["tests/a.rs::mod_a::exact_multiple", "tests/b.rs::outer::mod_a::exact_multiple"],
+            },
+            test_cases.ambiguous_cases(rust_cases, rust_ids, framework="cargo"),
+        )
 
     def test_approved_test_name_can_prove_two_criteria_with_one_focused_test(self):
         criteria = [

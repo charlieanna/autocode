@@ -121,13 +121,19 @@ def non_build(state: RunState) -> bool:
 # fallback (autocode_native_test_names). Retained selectors not bound before execution also bind through
 # titled() once the runner collects or reports its actual test IDs.
 _PLACEHOLDER = re.compile(r"<[A-Za-z_][^>\r\n]*>")
-_ANNOTATION_TAIL = r"(?:;\s+(?!test_|Test[A-Z0-9_]).+|\s+(?:[—–-]\s+.+|\(.+\)))"
+_GO_SUBTEST_NAME = r"(?:Test|Fuzz)[A-Z0-9_][A-Za-z0-9_]*"
+_GO_EXAMPLE_NAME = r"Example[A-Z0-9_][A-Za-z0-9_]*"
+_GO_TEST_NAME = rf"(?:{_GO_SUBTEST_NAME}|{_GO_EXAMPLE_NAME})"
+_GO_QUALIFIED_TAIL = re.compile(rf"^(?:{_GO_SUBTEST_NAME}(?:$|/)|{_GO_EXAMPLE_NAME}$)")
+_ANNOTATION_TAIL = rf"(?:;\s+(?!test_|{_GO_TEST_NAME}).+|\s+(?:[—–-]\s+.+|\(.+\)))"
 _SELECTOR_SPLIT = re.compile(_ANNOTATION_TAIL, re.DOTALL)
 _DECLARED = re.compile(
-    r"(test_[A-Za-z0-9_]+(?:\[[^\r\n\]]+\])?|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[^\s/]+)*)" + _ANNOTATION_TAIL + r"?",
+    rf"(test_[A-Za-z0-9_]+(?:\[[^\r\n\]]+\])?|{_GO_SUBTEST_NAME}(?:/[^\s/]+)*|{_GO_EXAMPLE_NAME})"
+    + _ANNOTATION_TAIL
+    + r"?",
     re.DOTALL,
 )
-_GO_SUBTEST_ID = re.compile(r"^(?:(?P<package>[^:]+)::)?(?P<function>Test[A-Z0-9_][A-Za-z0-9_]*)/")
+_GO_SUBTEST_ID = re.compile(rf"^(?:(?P<package>[^:]+)::)?(?P<function>{_GO_SUBTEST_NAME})/")
 
 
 def declared_test_name(text: str) -> str | None:
@@ -244,11 +250,13 @@ def _function_owner(test_id: str) -> str:
     return project_kinds.strip_test_parameters(test_id)
 
 
-def _runner_selectors(test_id: str) -> tuple[str, ...]:
+def _runner_selectors(test_id: str, framework=None) -> tuple[str, ...]:
     if _JS_ID.match(test_id) or _RUBY_ID.match(test_id):
         return ()
     fn = _test_function(test_id)
-    if not (fn.startswith("test_") or re.match(r"Test[A-Z0-9_]", fn)):
+    has_prefix = fn.startswith("test_") or bool(re.match(_GO_TEST_NAME, fn))
+    is_native = not has_prefix and framework in NATIVE_RUNNERS and bool(re.fullmatch(_NAME, fn))
+    if not (has_prefix or is_native):
         return ()
     if go := _GO_SUBTEST_ID.match(test_id):
         leaf = test_id[go.start("function") :]
@@ -256,11 +264,15 @@ def _runner_selectors(test_id: str) -> tuple[str, ...]:
     owner = _function_owner(test_id)
     suffix = test_id[len(owner) :]
     parts = owner.split("::")
-    return (
-        tuple(dict.fromkeys((test_id, "::".join(parts[1:]) + suffix, parts[-1] + suffix)))
-        if len(parts) > 1
-        else (test_id,)
-    )
+    if len(parts) > 1:
+        selectors = [test_id]
+        mid = "::".join(parts[1:]) + suffix
+        if not is_native or "::" in mid or "_" in mid:
+            selectors.append(mid)
+        if not is_native or "_" in parts[-1]:
+            selectors.append(parts[-1] + suffix)
+        return tuple(dict.fromkeys(selectors))
+    return (test_id,) if not is_native or "_" in test_id else ()
 
 
 def _declares_selector(declared: str, selector: str) -> bool:
@@ -286,7 +298,7 @@ def titled(cases: list[dict], framework, test_ids) -> list[dict]:
         return result
     if not test_ids:
         return list(cases)
-    indexed = [(test, sel) for test in test_ids for sel in _runner_selectors(test)]
+    indexed = [(test, sel) for test in test_ids for sel in _runner_selectors(test, framework)]
     if not indexed:
         return list(cases)
     result = []
@@ -562,6 +574,9 @@ def _test_function(test_id: str) -> str:
     if go := _GO_SUBTEST_ID.match(test_id):
         return go["function"]
     cleaned = _function_owner(test_id)
+    leaf = cleaned.rsplit("::", 1)[-1]
+    if re.fullmatch(r"(?:Example|Fuzz)[A-Z0-9_][A-Za-z0-9_]*", leaf):
+        return leaf
     names = re.findall(_NAME, cleaned)
     tests = [name for name in names if name.lower().startswith("test")]
     return tests[-1] if tests else (names[-1] if names else "")
@@ -598,9 +613,19 @@ def source_target(case: dict) -> tuple[str | None, str | None, str]:
     else:
         return None, None, ""
     file_hint = None
-    if "::" in raw and raw.split("::", 1)[0].endswith(".py"):
-        file_hint, selector = raw.split("::", 1)
-        file_hint = file_hint.lstrip("./")
+    if "::" in raw and not (_JS_ID.match(raw) or _RUBY_ID.match(raw)):
+        head, tail = raw.split("::", 1)
+        if head.endswith((".py", ".rs")):
+            file_hint, selector = head.lstrip("./"), tail
+        elif (
+            head
+            and not any(ch.isspace() for ch in head)
+            and ("/" in head or "." in head or "-" in head)
+            and _GO_QUALIFIED_TAIL.match(tail)
+        ):
+            selector = tail
+        else:
+            selector = raw
     else:
         selector = raw
     stripped = _function_owner(selector)
@@ -609,7 +634,11 @@ def source_target(case: dict) -> tuple[str | None, str | None, str]:
     if not parts or not all(re.fullmatch(_NAME, part) for part in parts):
         return None, None, ""
     leaf = parts[-1]
-    if not case.get("test_name") and not (leaf.startswith("test_") or re.match(r"Test[A-Z0-9_]", leaf)):
+    if (
+        not case.get("test_name")
+        and not (leaf.startswith("test_") or re.match(_GO_TEST_NAME, leaf))
+        and not (file_hint and file_hint.endswith(".rs"))
+    ):
         return None, None, ""
     return file_hint, (dotted if len(parts) > 1 else None), leaf
 
@@ -624,30 +653,51 @@ def file_defines_case(case: dict, path: str, text: str) -> bool:
     return named_in(func, text)
 
 
+def _exact_hits(name: str, test_ids: list[str], *, framework=None) -> list[str]:
+    return [
+        test
+        for test in test_ids
+        if (
+            (re.fullmatch(_NAME, name) and _test_function(test) == name)
+            or test == name
+            or name in _runner_selectors(test, framework)
+            or (framework in TITLE_RUNNERS and test.rsplit("::", 1)[-1] == name)
+            or (framework in NATIVE_RUNNERS and test.endswith("::" + name))
+            or (framework in TITLE_RUNNERS and name in _titles(test))
+            or (
+                framework == "go"
+                and name.startswith("test_")
+                and re.match(r"^Test[A-Z0-9_]", _test_function(test))
+                and _go_words(_test_function(test)) == _go_words(name)
+            )
+        )
+    ]
+
+
+def ambiguous_cases(cases: list[dict], test_ids: list[str], *, framework=None) -> dict[str, list[str]]:
+    """Matching runner test IDs for each named case that resolves to more than one distinct owner."""
+    if framework in TITLE_RUNNERS or not test_ids:
+        return {case["id"]: [] for case in cases}
+    indexed = [(test, sel) for test in test_ids for sel in _runner_selectors(test, framework)]
+    ambiguous: dict[str, list[str]] = {}
+    for case in titled(bound(cases, framework), framework, test_ids):
+        if case.get("test_name"):
+            hits = _exact_hits(case["test_name"], test_ids, framework=framework)
+        elif isinstance(case.get("title"), str) and case["title"] and case["title"][:1] not in ('"', "'", "`"):
+            declared = case["title"]
+            hits = [test for test, sel in indexed if _declares_selector(declared, sel)]
+        else:
+            hits = []
+        ambiguous[case["id"]] = sorted(dict.fromkeys(hits)) if len({_function_owner(test) for test in hits}) > 1 else []
+    return ambiguous
+
+
 def match_cases(cases: list[dict], test_ids: list[str], *, framework=None) -> dict[str, list[str]]:
     """Match an approved exact test name, or a diagnosis case's id-based test name."""
     matched = {}
     for case in titled(bound(cases, framework), framework, test_ids):
         if case.get("test_name"):
-            name = case["test_name"]
-            hits = [
-                test
-                for test in test_ids
-                if (
-                    (re.fullmatch(_NAME, name) and _test_function(test) == name)
-                    or test == name
-                    or name in _runner_selectors(test)
-                    or (framework in TITLE_RUNNERS and test.rsplit("::", 1)[-1] == name)
-                    or (framework in NATIVE_RUNNERS and test.endswith("::" + name))
-                    or (framework in TITLE_RUNNERS and name in _titles(test))
-                    or (
-                        framework == "go"
-                        and name.startswith("test_")
-                        and re.match(r"^Test[A-Z0-9_]", _test_function(test))
-                        and _go_words(_test_function(test)) == _go_words(name)
-                    )
-                )
-            ]
+            hits = _exact_hits(case["test_name"], test_ids, framework=framework)
             if framework not in TITLE_RUNNERS and len({_function_owner(test) for test in hits}) > 1:
                 hits = []
             matched[case["id"]] = hits

@@ -139,8 +139,8 @@ def _run(state: RunState, workspace: Path, base: str, files: list[str]) -> dict 
 
 
 def observe(state: RunState, body) -> list[dict]:
-    """Each guard whose existing test fails, or only skips, on the original code here: id, test name, the
-    failing (or ``skipped``) test ids and detail."""
+    """Each guard whose existing test fails, skips, or matches multiple tests on the original code here:
+    id, test name, the failing/skipped/ambiguous test ids and detail."""
     cases = guards(body)
     where = state.get("workspace")
     if not cases or not where or not Path(where).is_dir() or test_cases.non_build(state):
@@ -150,7 +150,11 @@ def observe(state: RunState, body) -> list[dict]:
     if not base:
         return []
     base = str(base)
-    key = (str(workspace), base, tuple((case["id"], case.get("test_name") or case.get("title")) for case in cases))
+    key = (
+        str(workspace),
+        base,
+        tuple((case["id"], case.get("test_name") or case.get("native_name") or case.get("title")) for case in cases),
+    )
     if key not in _ANSWERS:
         runner_check.report_progress("Checking planned guard tests on base", phase="plan_base_guards")
         try:
@@ -175,13 +179,37 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
     results = run["results"]
     setup = test_setup.not_evidence(results, new_behavior=False)
     named = [case for case in cases if case["id"] in defined]
-    passed = test_cases.match_cases(named, list(results.get("passed") or []), framework=run["framework"])
-    failed = test_cases.match_cases(named, list(results.get("failed") or []), framework=run["framework"])
-    skipped = test_cases.match_cases(named, list(results.get("skipped") or []), framework=run["framework"])
+    passed_ids = list(results.get("passed") or [])
+    failed_ids = list(results.get("failed") or [])
+    skipped_ids = list(results.get("skipped") or [])
+    passed_set, failed_set, skipped_set = set(passed_ids), set(failed_ids), set(skipped_ids)
+    all_ids = [*passed_ids, *failed_ids, *skipped_ids]
+    passed = test_cases.match_cases(named, passed_ids, framework=run["framework"])
+    failed = test_cases.match_cases(named, failed_ids, framework=run["framework"])
+    skipped = test_cases.match_cases(named, skipped_ids, framework=run["framework"])
+    ambiguous = test_cases.ambiguous_cases(named, all_ids, framework=run["framework"])
     found = []
     for case in named:
         cid = case["id"]
-        label = str(case.get("test_name") or case.get("title") or "")
+        label = str(case.get("test_name") or case.get("native_name") or case.get("title") or "")
+        if ambiguous[cid]:
+            annotated = [
+                f"{tid} (failed)" if tid in failed_set else f"{tid} (skipped)" if tid in skipped_set else tid
+                for tid in ambiguous[cid]
+            ]
+            note = "" if any(tid in passed_set for tid in ambiguous[cid]) else " (none passed on the original code)"
+            found.append(
+                {
+                    "id": cid,
+                    "test": label,
+                    "ambiguous": ambiguous[cid],
+                    "detail": (
+                        f"`{run['command']}` on the original code ({base[:12]}) matches multiple tests for `{label}`: "
+                        f"{', '.join(annotated)}{note} (output {run['output']})"
+                    ),
+                }
+            )
+            continue
         if skipped[cid] and not passed[cid] and not failed[cid]:
             # #4459: a test this host skips (no systemd, no SSH server, another OS) can never pass here.
             found.append(
@@ -208,9 +236,29 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
 
 
 def question(found) -> dict:
-    ids = list(dict.fromkeys(row["id"] for row in found))
-    named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in found)
-    if all(row.get("skipped") for row in found):
+    failed_rows = [row for row in found if row.get("failed")]
+    ambiguous_rows = [row for row in found if row.get("ambiguous")]
+    skipped_rows = [row for row in found if row.get("skipped")]
+    present = sum(bool(rows) for rows in (failed_rows, ambiguous_rows, skipped_rows))
+    if present > 1:
+        ids = list(dict.fromkeys(row["id"] for row in found))
+        clauses = []
+        if failed_rows:
+            failed_named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in failed_rows)
+            clauses.append(
+                f"{failed_named} {'names a test that fails' if len(failed_rows) == 1 else 'name tests that fail'} "
+                "on the original code"
+            )
+        if ambiguous_rows:
+            ambig_named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in ambiguous_rows)
+            clauses.append(
+                f"{ambig_named} {'matches' if len(ambiguous_rows) == 1 else 'match'} more than one existing test"
+            )
+        if skipped_rows:
+            skip_named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in skipped_rows)
+            clauses.append(
+                f"{skip_named} {'names a test that this host skips' if len(skipped_rows) == 1 else 'name tests that this host skips'}"
+            )
         return {
             "id": QUESTION_ID,
             "kind": "plan_defect",
@@ -218,22 +266,74 @@ def question(found) -> dict:
             "delegable": True,
             "convention_ref": "",
             "question": (
-                f"{named} {'names a test that this host skips' if len(found) == 1 else 'name tests that this host skips'}, "
-                f"so the proof cannot show it here. Should {', '.join(ids)} guard a test that runs on this host, or "
-                "should the plan say the behavior cannot be proven on this host?"
+                "; ".join(clauses)
+                + f". Should {', '.join(ids)} be updated so every guard names one existing test that passes on the "
+                "original code (relabeling failing guards as test:, qualifying ambiguous guards, or replacing skipped guards)?"
             ),
             "why": (
                 "AutoCode ran each guard's existing test on the original code before approval: "
                 + "; ".join(row["detail"] for row in found)
-                + ". A skipped test is no evidence, so the regression proof cannot pass for it on this host."
+                + ". The regression proof requires each guard to bind unambiguously to one test that passes on the "
+                "original code."
             ),
             "options": [
-                "Guard a test that runs on this host",
-                "Say in the plan that this host cannot prove it",
+                "Update each guard to bind unambiguously to a passing test (or test: for failing behavior)",
+                "Replace each affected guard with an unambiguous test that runs and passes here",
             ],
-            "proposed_default": "Guard a test that runs on this host",
+            "proposed_default": "Update each guard to bind unambiguously to a passing test (or test: for failing behavior)",
         }
-    found = [row for row in found if not row.get("skipped")]
+    if failed_rows:
+        ids = list(dict.fromkeys(row["id"] for row in failed_rows))
+        named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in failed_rows)
+        return {
+            "id": QUESTION_ID,
+            "kind": "plan_defect",
+            "category": "technical",
+            "delegable": True,
+            "convention_ref": "",
+            "question": (
+                f"{named} {'names a test that fails' if len(failed_rows) == 1 else 'name tests that fail'} on the original "
+                f"code, so the behavior does not work yet. Should {', '.join(ids)} be a test: criterion for behavior "
+                "the change adds, or guard a test that passes on the original code?"
+            ),
+            "why": (
+                "AutoCode ran each guard's existing test on the original code before approval: "
+                + "; ".join(row["detail"] for row in failed_rows)
+                + ". The regression proof requires a guard's test to pass on the original code, so the plan as "
+                "written cannot be proven."
+            ),
+            "options": [
+                "Make it a test: criterion for behavior the change adds",
+                "Guard a test that passes on the original code",
+            ],
+            "proposed_default": "Make it a test: criterion for behavior the change adds",
+        }
+    if ambiguous_rows:
+        ids = list(dict.fromkeys(row["id"] for row in ambiguous_rows))
+        named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in ambiguous_rows)
+        return {
+            "id": QUESTION_ID,
+            "kind": "plan_defect",
+            "category": "technical",
+            "delegable": True,
+            "convention_ref": "",
+            "question": (
+                f"{named} {'matches' if len(ambiguous_rows) == 1 else 'match'} more than one existing test on the "
+                f"original code, so the proof cannot bind {'it' if len(ambiguous_rows) == 1 else 'them'} unambiguously. "
+                f"Should {', '.join(ids)} qualify each guard with its exact passing test path?"
+            ),
+            "why": (
+                "AutoCode ran each guard's existing test on the original code before approval: "
+                + "; ".join(row["detail"] for row in ambiguous_rows)
+                + ". An ambiguous bare guard name cannot bind to one test in the regression proof, so qualify it "
+                "with a passing test ID above (or use test: if none pass on the original code)."
+            ),
+            "options": [
+                "Qualify each guard with its exact passing test path",
+                "Guard a different unambiguous test",
+            ],
+            "proposed_default": "Qualify each guard with its exact passing test path",
+        }
     ids = list(dict.fromkeys(row["id"] for row in found))
     named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in found)
     return {
@@ -243,21 +343,20 @@ def question(found) -> dict:
         "delegable": True,
         "convention_ref": "",
         "question": (
-            f"{named} {'names a test that fails' if len(found) == 1 else 'name tests that fail'} on the original "
-            f"code, so the behavior does not work yet. Should {', '.join(ids)} be a test: criterion for behavior "
-            "the change adds, or guard a test that passes on the original code?"
+            f"{named} {'names a test that this host skips' if len(found) == 1 else 'name tests that this host skips'}, "
+            f"so the proof cannot show it here. Should {', '.join(ids)} guard a test that runs on this host, or "
+            "should the plan say the behavior cannot be proven on this host?"
         ),
         "why": (
             "AutoCode ran each guard's existing test on the original code before approval: "
             + "; ".join(row["detail"] for row in found)
-            + ". The regression proof requires a guard's test to pass on the original code, so the plan as "
-            "written cannot be proven."
+            + ". A skipped test is no evidence, so the regression proof cannot pass for it on this host."
         ),
         "options": [
-            "Make it a test: criterion for behavior the change adds",
-            "Guard a test that passes on the original code",
+            "Guard a test that runs on this host",
+            "Say in the plan that this host cannot prove it",
         ],
-        "proposed_default": "Make it a test: criterion for behavior the change adds",
+        "proposed_default": "Guard a test that runs on this host",
     }
 
 
