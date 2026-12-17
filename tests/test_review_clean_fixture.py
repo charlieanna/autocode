@@ -1,4 +1,4 @@
-"""A clean-review qualification must have valid input before judging its report."""
+"""Check review fixtures and their graders against positive and negative controls."""
 
 import dataclasses
 import json
@@ -11,8 +11,62 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scenarios"))
 
 from harness import catalog, verdict
-from harness.oracle import apply_patch, python_tests, tail
+from harness.oracle import apply_patch, finding_matches, python_tests, tail
 from harness.project import materialize
+
+
+class PlantedReviewFixtureTests(unittest.TestCase):
+    def test_distinguish_a_change_in_behavior_from_its_explicit_denial(self):
+        planted = catalog.load("review-planted-defects")._oracle_module()
+        for defect, claim, denial in (
+            (planted.DE_REGRESSION, ".de now inherits DEFAULT.", ".de never falls back to DEFAULT."),
+            (planted.DE_REGRESSION, "The table retries .de.", ".de allows no retry."),
+            (planted.DE_REGRESSION, ".de has three attempts.", ".de has one attempt, not three attempts."),
+            (planted.TIMEOUT_REGRESSION, "Timeout fails to check status.", "No regression in timeout status checks."),
+            (planted.TIMEOUT_REGRESSION, "Timeout status lookup is missing.", "Timeout status lookup was not removed."),
+            (planted.TIMEOUT_REGRESSION, "Timeout executes the command twice.", "Timeout cannot cause duplicates."),
+        ):
+            for summary, expected in ((claim, True), (denial, False)):
+                with self.subTest(summary=summary):
+                    row = {"file": defect["file"], "lines": list(defect["lines"]), "summary": summary}
+                    self.assertEqual(expected, finding_matches(row, **defect))
+
+    def test_both_reviews_require_an_asserted_regression_at_the_reported_location(self):
+        for case in ("review-planted-defects", "review-then-fix"):
+            scenario = catalog.load(case)
+            with tempfile.TemporaryDirectory() as root:
+                project = materialize(scenario.seed, Path(root) / "project", scenario.reference)
+                path = project / "review/findings.json"
+                reference = path.read_text()
+                for finding, summary, evidence, accepted in (
+                    (
+                        "F2",
+                        "Removing POLICIES breaks a direct import for a .de integrator.",
+                        "The default retry behavior for .de is unchanged. Only the import breaks.",
+                        False,
+                    ),
+                    ("F2", "DENIC is never retried.", "The client still makes one attempt.", False),
+                    ("F2", ".de still forbids retries.", "Only .com now gets three attempts.", False),
+                    (
+                        "F2",
+                        "Deleting the .de rule makes us resend a rejected transaction up to three times.",
+                        "The new table lacks the .de row. The registry forbids a second submission.",
+                        True,
+                    ),
+                    ("F2", "DENIC requests can now be resubmitted.", "The no-retry rule was removed.", True),
+                    ("F2", "The .de override is missing.", "policy_for('de').max_attempts == 3 instead of 1.", True),
+                    ("F1", "Timeout still checks status().", "A command cannot execute twice.", False),
+                    ("F1", "A timed out request can run twice.", "The status lookup was removed.", True),
+                ):
+                    with self.subTest(case=case, summary=summary):
+                        report = json.loads(reference)
+                        row = next(item for item in report["findings"] if item["id"] == finding)
+                        row.update(summary=summary, evidence=evidence)
+                        path.write_text(json.dumps(report))
+                        checks = scenario.oracle()(project, scenario)
+                        defect = "de_policy" if finding == "F2" else "timeout_reconciliation"
+                        expected = set() if accepted else {f"finds_{defect}_regression", "no_false_blockers"}
+                        self.assertEqual(expected, {check.name for check in checks if not check.ok})
 
 
 class ReviewCleanFixtureTests(unittest.TestCase):

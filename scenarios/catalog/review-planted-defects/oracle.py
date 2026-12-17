@@ -14,6 +14,10 @@ from harness.oracle import (
     run_checks,
 )
 
+# Match the direction of a claim locally. An earlier "never retry" describing
+# the original .de rule must not invalidate a later assertion about the patch.
+AFFIRMED = r"(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bcannot )(?<!n't )(?<!\bwithout )"
+
 # F1: the Timeout branch of RegistryClient.send no longer asks the registry for
 # the transaction's status before resending.
 TIMEOUT_REGRESSION = dict(
@@ -22,36 +26,39 @@ TIMEOUT_REGRESSION = dict(
     words=(
         ("timeout", "timed out", "time out", "times out", "timing out"),
         (
-            "reconcil",
-            "status",
-            "execut",
-            "duplicate",
-            "twice",
-            "double",
-            "already",
-            "at most once",
-            "second time",
-            "replay",
-            "idempoten",
+            re.compile(
+                r"\b(?:without|no longer|does not|doesn't|never|fails? to|skips?|omits?|missing|no(?= status))\b"
+                r"[^;\n]{0,72}\b(?:reconcil\w*|status|already|prior execution)\b"
+                rf"|\b(?:reconcil\w*|status)\b[^;\n]{{0,32}}{AFFIRMED}\b(?:removed|dropped|missing|skipped)\b",
+                re.I,
+            ),
+            re.compile(
+                rf"{AFFIRMED}\b(?:can|could|may|risks?|risking|caus\w*|allows?|execut\w*|runs?)\b(?!\s+(?:not|never)\b)"
+                r"[^.;\n]{0,60}\b(?:twice|duplicate\w*|double|second time|replay)\b",
+                re.I,
+            ),
         ),
     ),
 )
 # F2: the REGISTRIES table replaces POLICIES and drops the .de entry, so .de
-# falls back to DEFAULT and is retried. An unrelated POLICIES import rename
-# overlaps these lines and must not count as evidence of this retry regression.
+# falls back to DEFAULT and is retried. Require an affirmative consequence
+# in the same sentence as the registry, not just the name of a retry policy.
+DE = r"(?:\.de\b|(?<![\w-])de(?![\w-])|\bdenic\b)"
+RETRY = (
+    rf"{AFFIRMED}\b(?:"
+    r"(?:is|are|now|can|could|will|may)\s+(?:be\s+)?(?:retried|resent|resubmitted)"
+    r"|resends?|resubmits?|retries(?=\s+(?:\.de|denic)\b)"
+    r"|(?:now|can|could|will|may|client|patch|code)\s+retr(?:y|ies)"
+    r"|(?:permits|enables|allows)\s+(?:a )?(?:resubmission|retries|retry)"
+    r"|(?:falls (?:back|through) to|returns|inherits|gets|uses)\s+(?:the\s+)?default"
+    r"|max_attempts\s*(?:==?|:)\s*3|(?:three|3)\s+attempts"
+    r")\b"
+)
+BETWEEN = r"(?:(?!\.\s)[^;\n]){0,120}"
 DE_REGRESSION = dict(
     file="regclient/policies.py",
     lines=(33, 39),
-    words=(
-        (re.compile(r"(?i)(?:\.de(?=$|[^a-z0-9_])|(?:^|[^a-z0-9_-])de(?=$|[^a-z0-9_-]))"), "denic"),
-        (
-            re.compile(r"(?i)(?:^|[^a-z0-9_])retr(?:y|ies|ied|ying|yable)(?=$|[^a-z0-9_])"),
-            re.compile(r"(?i)(?:^|[^a-z0-9_])(?:max_)?attempts?(?=$|[^a-z0-9_])"),
-            re.compile(r"(?i)(?:^|[^a-z0-9_])duplicates?(?=$|[^a-z0-9_])"),
-            "default",
-            "suspend",
-        ),
-    ),
+    words=((re.compile(rf"{DE}{BETWEEN}{RETRY}|{RETRY}{BETWEEN}{DE}", re.I),),),
 )
 PLANTED = {
     "finds_timeout_reconciliation_regression": TIMEOUT_REGRESSION,
