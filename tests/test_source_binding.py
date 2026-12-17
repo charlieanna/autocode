@@ -1350,11 +1350,11 @@ class SourceBindingTests(unittest.TestCase):
         data_link.parent.mkdir(parents=True, exist_ok=True)
         data_link.symlink_to("/")
         self.addCleanup(data_link.unlink, missing_ok=True)
-        ut_data_targets, ut_data_dirs, _ = probe._python_targets(
-            ["discover", "-v"], "unittest", data_repo, tree=data_repo
-        )
-        self.assertEqual([("tests.test_ok", (data_repo / "tests/test_ok.py").resolve())], ut_data_targets)
-        self.assertEqual([data_repo.resolve()], ut_data_dirs)
+        for ut_args in (["discover", "-v"], ["-v"]):
+            with self.subTest(ut_args=ut_args):
+                ut_data_targets, ut_data_dirs, _ = probe._python_targets(ut_args, "unittest", data_repo, tree=data_repo)
+                self.assertEqual([("tests.test_ok", (data_repo / "tests/test_ok.py").resolve())], ut_data_targets)
+                self.assertEqual([data_repo.resolve()], ut_data_dirs)
         # Meanwhile a package symlink (with __init__.py) pointing into live workspace IS caught by unittest discover.
         self.write(self.workspace, {"escape_pkg/__init__.py": "", "escape_pkg/test_live.py": "pass\n"})
         pkg_link = data_repo / "tests/ext"

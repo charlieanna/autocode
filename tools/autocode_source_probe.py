@@ -824,7 +824,11 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=(), skip_r
     if targets or matched_directory:
         return list(dict.fromkeys(targets)), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
     selected_dirs.append(root)
-    return collect_directory(root), list(dict.fromkeys(selected_dirs)), list(dict.fromkeys(dir_conftests))
+    return (
+        collect_directory(root, require_init=(kind == "unittest")),
+        list(dict.fromkeys(selected_dirs)),
+        list(dict.fromkeys(dir_conftests)),
+    )
 
 
 def _python_file_root(node, filename):
