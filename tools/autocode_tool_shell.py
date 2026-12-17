@@ -77,7 +77,7 @@ def search_path(runtime: dict, path: str) -> str:
 
 # The selected toolchain may pass nonsecret Rustup or JDK selections; Rustup's home is
 # replaced with owned scratch metadata and read-only selected toolchains.
-TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "JAVA_HOME")
+TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS", "JAVA_HOME")
 
 
 def _rustup_settings(source):
@@ -190,6 +190,10 @@ def environment(runtime, scratch, control_name, original, verification, tools=No
     for name, value in (tools or {}).items():
         if name not in TOOL_VARIABLES or not isinstance(value, str):
             raise ValueError(f"Unsupported toolchain variable for tool containment: {name}")
+        if name == "RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS":
+            fallback = Path(value)
+            if not fallback.is_absolute() or "\0" in value or fallback.is_symlink() or not fallback.is_file():
+                raise ValueError("Invalid rustup fallback settings path for tool containment")
         safe[name] = _rustup_home(scratch, value) if name == "RUSTUP_HOME" else value
     if verification:
         safe["AUTOCODE_VERIFICATION_COPY"] = verification["manifest"]

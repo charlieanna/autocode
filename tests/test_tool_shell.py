@@ -214,6 +214,24 @@ class ToolShellTests(unittest.TestCase):
         for group in invalid:
             with self.subTest(group=group), self.assertRaisesRegex(ValueError, "aliases"):
                 shell.environment(runtime, scratch, "control", {"PATH": "/bin"}, None, aliases=[group])
+
+    def test_rustup_fallback_settings_accepts_regular_file_and_rejects_unsafe_paths(self):
+        fallback = self.root / "fallback-settings.toml"
+        fallback.write_text('default_toolchain = "stable"\n')
+        sym = self.root / "sym-settings.toml"
+        sym.symlink_to(fallback)
+        runtime = {"path": str(self.binary), "alias": str(self.root / "shell-bin/bash")}
+        scratch = self.root / "scratch-ok"
+        scratch.mkdir()
+        safe = shell.environment(
+            runtime, scratch, "control", {}, None, {"RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS": str(fallback)}
+        )
+        self.assertEqual(str(fallback), safe["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"])
+        for bad in ("relative.toml", str(self.root / "missing.toml"), str(sym), f"{fallback}\0bad"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "fallback settings"):
+                s = self.root / f"scratch-{abs(hash(bad))}"
+                s.mkdir(exist_ok=True)
+                shell.environment(runtime, s, "control", {}, None, {"RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS": bad})
             self.assertFalse(any(scratch.iterdir()))
 
     def test_selecting_bash_preserves_every_other_tools_path_precedence(self):
