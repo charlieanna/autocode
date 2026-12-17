@@ -648,6 +648,19 @@ def _python_targets(words, kind, root, *, script=False, file_patterns=None, skip
 
     ignored = []
     if kind == "pytest":
+        if len(values) > 1 and not {"--keep-duplicates", "--keepduplicates", "--pyargs"}.intersection(words):
+            from _pytest import main as runner
+
+            paths = [root / value.partition("::")[0] for value in values]
+            if all(path.exists() for path in paths):
+                if hasattr(runner, "normalize_collection_arguments"):
+                    args_in = [runner.resolve_collection_argument(root, value, i) for i, value in enumerate(values)]
+                    values = [values[item.original_index] for item in runner.normalize_collection_arguments(args_in)]
+                else:
+                    # Older pytest caches the ancestors on the way to each explicit child
+                    # and skips those already collected directories during discovery.
+                    ancestors = {parent for path in paths for parent in path.parents}
+                    values = [value for value, path in zip(values, paths, strict=True) if path not in ancestors]
         args = iter(words)
         for word in args:
             if word == "--":

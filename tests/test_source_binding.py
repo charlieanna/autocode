@@ -1169,6 +1169,35 @@ class SourceBindingTests(unittest.TestCase):
                 self.assertEqual(expected, seen, result)
                 (self.tree / name).unlink()
 
+    def test_overlapping_pytest_paths_follow_installed_runner_collection(self):
+        self.write(
+            self.tree,
+            {
+                "qa/test_live.py": "def test_live(): pass\n",
+                "qa/legacy/test_old.py": "def test_old(): pass\n",
+            },
+        )
+        for paths in (
+            ["qa", "qa/legacy/test_old.py"],
+            ["qa/legacy/test_old.py::test_old", "qa"],
+            ["qa/legacy/test_old.py"],
+            ["--keep-duplicates", "qa", "qa/legacy/test_old.py"],
+        ):
+            with self.subTest(paths=paths):
+                selectors = ["--ignore-glob=qa/leg*", *paths]
+                collected = subprocess.run(
+                    [sys.executable, "-m", "pytest", "--collect-only", "-q", *selectors],
+                    cwd=self.tree,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                )
+                files = {line.partition("::")[0] for line in collected.stdout.splitlines() if "::" in line}
+                self.assertTrue(files, collected.stdout)
+                targets, _, _ = source_probe._python_targets(selectors, "pytest", self.tree)
+                self.assertEqual(files, {path.relative_to(self.tree).as_posix() for _, path in targets})
+
     def test_pytest_directory_ignores_apply_only_during_traversal(self):
         self.write(self.tree, {"tests/one/test_a.py": "", "tests/two/test_b.py": "", "tests/test_c.py": ""})
         for flag in ("--ignore-glob=tests/tw?", "--ignore-glob=tests/two/*.py"):
