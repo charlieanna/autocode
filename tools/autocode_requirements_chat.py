@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_plan_chat as plan_chat
     from . import autocode_publish_turn as publish_turn
     from . import autocode_requirements_answer as requirements_answer
@@ -32,6 +33,7 @@ try:
     from . import autocode_task_input as task_input
     from . import autocode_workflows as workflows
 except ImportError:
+    import autocode_discussion_scope as discussion_scope
     import autocode_plan_chat as plan_chat
     import autocode_publish_turn as publish_turn
     import autocode_requirements_answer as requirements_answer
@@ -187,7 +189,7 @@ def answer_now(state: RunState, record: dict) -> bool:
     like any other change."""
     if "workflow" not in state:
         return False
-    report = (state.get("requirements_handoff") or {}).get("report") or {}
+    report = requirements_review.current_turn_handoff(state).get("report") or {}
     known = (state.get("workflow") or {}).get("kind")
     if known is None and publish_turn.named(report):
         # "Create a PR" after a finished task: nothing to plan; the runner opens it once the turn is saved.
@@ -195,7 +197,12 @@ def answer_now(state: RunState, record: dict) -> bool:
             return False
         publish_turn.finish(state, report, record)
         return True
-    if not requirements_answer.answers_itself(report, known_kind=known, answered=state.get("answers") or {}):
+    if not requirements_answer.answers_itself(
+        report,
+        known_kind=known,
+        answered=state.get("answers") or {},
+        user_texts=discussion_scope.user_texts(state),
+    ):
         return False
     if known is None:
         workflows.from_requirements(state, report, record)
