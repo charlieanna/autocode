@@ -48,16 +48,20 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_evidence_events as event_log
+    from . import autocode_package_scope as package_scope
     from . import autocode_receipt_auth as receipt_auth
     from . import autocode_reference_diagnostics as reference_diagnostics
     from . import autocode_run_base as run_base
+    from . import autocode_test_environment as test_environment
     from . import autocode_util as util
     from . import autocode_verification_commands as verification_commands
 except ImportError:
     import autocode_evidence_events as event_log
+    import autocode_package_scope as package_scope
     import autocode_receipt_auth as receipt_auth
     import autocode_reference_diagnostics as reference_diagnostics
     import autocode_run_base as run_base
+    import autocode_test_environment as test_environment
     import autocode_util as util
     import autocode_verification_commands as verification_commands
 
@@ -88,28 +92,83 @@ _NEGATION = re.compile(
 _IDENT = re.compile(r"[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.[A-Za-z0-9]+|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+")
 
 
-def _candidate_pythons(state: RunState) -> list[str]:
-    options = (state.get("settings") or {}).get("regression") or {}
-    found: list[str] = []
-    if isinstance(options.get("python"), str) and options["python"].strip():
-        found.append(options["python"].strip())
-    proof_python = ((state.get("regression_proof") or {}).get("framework") or {}).get("python")
-    if isinstance(proof_python, str) and proof_python.strip():
-        found.append(proof_python.strip())
-    for key in ("test_command", "regression_command"):
-        command = options.get(key)
-        if not isinstance(command, str) or not command.strip():
-            continue
-        try:
-            words = shlex.split(command)
-        except ValueError:
-            continue
-        index = 1 if words and Path(words[0]).name == "env" else 0
+def _command_executable(workspace, command: str) -> Path | None:
+    base = Path(workspace) if workspace else None
+    inner = command
+    if (entered := package_scope.entered(command)) is not None:
+        package, inner = entered
+        base = (base / package) if base is not None else Path(package)
+    try:
+        words = shlex.split(inner)
+    except ValueError:
+        return None
+    index = 0
+    if words and Path(words[0]).name == "env":
+        index = 1
+        while index < len(words):
+            word = words[index]
+            if word == "--":
+                index += 1
+                break
+            if word in ("-u", "--unset", "-C", "--chdir", "-S"):
+                index += 2
+                continue
+            if word.startswith("-"):
+                index += 1
+                continue
+            if "=" in word:
+                index += 1
+                continue
+            break
+    else:
         while index < len(words) and "=" in words[index] and not words[index].startswith("-"):
             index += 1
-        if index < len(words) and reference_diagnostics._PYTHON.fullmatch(Path(words[index]).name):
-            found.append(words[index])
-    return found
+    if index >= len(words):
+        return None
+    return reference_diagnostics._resolve_candidate(words[index], base)
+
+
+def _sphinx_probe_inputs(state: RunState, workspace) -> tuple[list[Path], list[str], list[Path]]:
+    settings = state.get("settings") or {}
+    options = settings.get("regression") or {}
+    project = state.get("project_workspace")
+    roots: list[Path] = []
+    for seed in (workspace, project):
+        if seed and Path(seed).is_dir():
+            roots.extend(test_environment.dependency_roots(seed))
+    pythons: list[str] = []
+    tool_dirs: list[Path] = []
+    for base in (workspace, project):
+        if not base or not Path(base).is_dir():
+            continue
+        if rec := test_environment.recorded_python(settings, base):
+            pythons.append(rec)
+    if resolved := test_environment.resolved_project_python(state, workspace):
+        pythons.append(resolved)
+    if isinstance(options.get("python"), str) and options["python"].strip():
+        pythons.append(options["python"].strip())
+    proof_python = ((state.get("regression_proof") or {}).get("framework") or {}).get("python")
+    if isinstance(proof_python, str) and proof_python.strip():
+        pythons.append(proof_python.strip())
+    protected = settings.get("protected_tests")
+    commands = [
+        options.get("test_command"),
+        options.get("regression_command"),
+        protected.get("command") if isinstance(protected, dict) else None,
+    ]
+    for command in commands:
+        if not isinstance(command, str) or not command.strip():
+            continue
+        for base in (workspace, project):
+            if base and Path(base).is_dir() and (py := test_environment.python_for_test_command(base, command)):
+                pythons.append(py)
+        exe = _command_executable(workspace or project, command)
+        if exe is not None and exe.is_file():
+            if reference_diagnostics._PYTHON.fullmatch(exe.name):
+                pythons.append(str(exe))
+            else:
+                tool_dirs.append(exe.parent)
+    return roots, pythons, tool_dirs
 
 
 def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[str, Any]:
@@ -122,9 +181,13 @@ def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[st
         if isinstance(row, dict) and row.get("id")
     }
     documents = reference_diagnostics.linked_sphinx_documents(workspace, criteria, state.get("changed_files"))
-    sphinx_ready = (
-        reference_diagnostics.sphinx_available(workspace, pythons=_candidate_pythons(state)) if documents else None
-    )
+    if documents:
+        roots, pythons, tool_dirs = _sphinx_probe_inputs(state, workspace)
+        sphinx_ready: bool | None = reference_diagnostics.sphinx_available(
+            workspace, roots=roots, pythons=pythons, tool_dirs=tool_dirs
+        )
+    else:
+        sphinx_ready = None
     run_dir = run_dir or state.get("run_dir")
     base = state.get("base_commit")
     if not base and workspace and (documents or any(reference_claim(text) for text in criteria.values())):

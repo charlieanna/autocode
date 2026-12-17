@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
 import re
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter, deque
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
@@ -100,51 +100,125 @@ def _has_cross_references(doc: Path) -> bool:
     return bool(_PYTHON_ROLE.search(text) or _SECTION_ROLE.search(text))
 
 
-def sphinx_available(workspace, *, pythons=()) -> bool:
+def _has_sphinx_binary(directory: Path) -> bool:
+    return any(
+        (directory / name).is_file() and os.access(directory / name, os.X_OK)
+        for name in ("sphinx-build", "sphinx-build.exe")
+    )
+
+
+def _is_real_venv(venv_dir: Path) -> bool:
+    return (venv_dir / "pyvenv.cfg").is_file()
+
+
+def _resolve_candidate(raw: str | Path, base: Path | None) -> Path | None:
+    text = str(raw).strip()
+    if not text:
+        return None
+    path = Path(text)
+    if path.is_absolute():
+        return Path(os.path.normpath(os.path.abspath(text)))
+    if "/" in text or os.sep in text:
+        if base is None:
+            return None
+        return Path(os.path.normpath(os.path.abspath(str(base / path))))
+    found = shutil.which(text)
+    return Path(os.path.normpath(os.path.abspath(found))) if found else None
+
+
+def sphinx_available(workspace, *, roots=(), pythons=(), tool_dirs=()) -> bool:
     """Whether ``sphinx-build`` or ``python -m sphinx`` is available without installing anything."""
     if shutil.which("sphinx-build") or shutil.which("sphinx-build.exe"):
         return True
+    base = Path(workspace) if workspace else None
+    search_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for seed in (workspace, *roots):
+        if not seed:
+            continue
+        root_path = Path(seed)
+        if not root_path.is_dir():
+            continue
+        resolved_root = root_path.resolve()
+        if resolved_root not in seen_roots:
+            seen_roots.add(resolved_root)
+            search_roots.append(root_path)
+
     candidates: list[Path] = []
+    for directory in tool_dirs:
+        if not directory:
+            continue
+        dir_path = Path(directory)
+        if not dir_path.is_dir():
+            continue
+        if _has_sphinx_binary(dir_path):
+            return True
+        for py_name in ("python", "python3", "python.exe"):
+            py_exe = dir_path / py_name
+            if py_exe.is_file() and os.access(py_exe, os.X_OK):
+                candidates.append(py_exe)
+
+    for root_path in search_roots:
+        for venv_name in (".venv", "venv"):
+            venv_dir = root_path / venv_name
+            if not _is_real_venv(venv_dir):
+                continue
+            for bin_sub in ("bin", "Scripts"):
+                bin_dir = venv_dir / bin_sub
+                if not bin_dir.is_dir():
+                    continue
+                if _has_sphinx_binary(bin_dir):
+                    return True
+                for py_name in ("python", "python3", "python.exe"):
+                    py_exe = bin_dir / py_name
+                    if py_exe.is_file() and os.access(py_exe, os.X_OK):
+                        candidates.append(py_exe)
+
     for raw in pythons:
-        if isinstance(raw, (str, Path)) and str(raw).strip():
-            path = Path(raw)
-            if not path.is_absolute():
-                resolved = shutil.which(str(raw))
-                if resolved:
-                    candidates.append(Path(resolved))
-            elif path.is_file():
-                candidates.append(path)
-    if workspace:
-        ws = Path(workspace)
-        for rel in (".venv/bin/python", ".venv/Scripts/python.exe", "venv/bin/python", "venv/Scripts/python.exe"):
-            candidate = ws / rel
-            if candidate.is_file():
-                candidates.append(candidate)
+        if isinstance(raw, (str, Path)):
+            resolved = _resolve_candidate(raw, base)
+            if resolved is not None:
+                candidates.append(resolved)
+
+    for bare in ("python3", "python"):
+        found = shutil.which(bare)
+        if found:
+            candidates.append(Path(found))
     if sys.executable:
         candidates.append(Path(sys.executable))
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    safe_cwd = tempfile.gettempdir()
     seen: set[str] = set()
-    current_python = os.path.normpath(os.path.abspath(sys.executable)) if sys.executable else None
     for exe in candidates:
         normalized = os.path.normpath(os.path.abspath(str(exe)))
-        if normalized in seen or not exe.is_file():
+        if normalized in seen:
             continue
         seen.add(normalized)
-        for tool_name in ("sphinx-build", "sphinx-build.exe"):
-            sibling = Path(normalized).parent / tool_name
-            if sibling.is_file() and os.access(sibling, os.X_OK):
-                return True
-        if current_python is not None and normalized == current_python:
-            if importlib.util.find_spec("sphinx") is not None:
-                return True
+        exe_path = Path(normalized)
+        if not exe_path.is_file() or not os.access(exe_path, os.X_OK):
             continue
+        # Never execute a repo-planted script under a workspace root unless it belongs to a real virtualenv.
+        try:
+            exe_resolved = exe_path.resolve(strict=True)
+        except OSError:
+            continue
+        inside_repo = any(exe_resolved.is_relative_to(r) for r in seen_roots)
+        if inside_repo and not _is_real_venv(exe_path.parent.parent):
+            continue
+        if _has_sphinx_binary(exe_path.parent):
+            return True
         try:
             probe = subprocess.run(
                 [
                     normalized,
+                    "-I",
                     "-B",
                     "-c",
                     "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sphinx') else 1)",
                 ],
+                cwd=safe_cwd,
+                env=clean_env,
                 capture_output=True,
                 timeout=10,
             )
@@ -338,8 +412,18 @@ def sensitivity_passed(receipt: dict, workspace: Path) -> bool:
         rows = proof["controls"]
         scope = sphinx_scope(receipt["command"], proof["documents"])
         control_root = Path(proof["control_root"])
-        allowed_scratch = (owned / "scratch", scratch_location.relocate(owned / "scratch"))
-        if not control_root.is_absolute() or not any(control_root.is_relative_to(base) for base in allowed_scratch):
+        raw_scratch = owned / "scratch"
+        if (
+            owned.is_symlink()
+            or raw_scratch.is_symlink()
+            or ".." in control_root.parts
+            or not control_root.is_absolute()
+        ):
+            return False
+        relocated_scratch = scratch_location.external_root(owned.parent) / ".autocode" / "scratch"
+        if not any(
+            control_root != base and control_root.is_relative_to(base) for base in (relocated_scratch, raw_scratch)
+        ):
             return False
         if not rows or {row["document"] for row in rows} != set(scope):
             return False

@@ -128,13 +128,19 @@ def compare(
     if base_log.exists() or base_log.is_symlink() or candidate_log.exists() or candidate_log.is_symlink():
         raise FileExistsError("diagnostic comparison logs already exist")
     deadline = time.monotonic() + COMPARISON_TIMEOUT
-    scratch = scratch_location.relocate(top / ".autocode" / "scratch")
+    raw_scratch = top / ".autocode" / "scratch"
+    scratch = scratch_location.relocate(raw_scratch, workspace=top)
     if reference_docs:
         # This opt-in uses separate pinned copies, never a caller's cached outputs.
         docs = reference_diagnostics.sphinx_scope(command, list(reference_docs))
         if cwd != top:
             raise ValueError("Reference comparison paths are relative to the repository root")
-        if scratch.resolve() != scratch:
+        if (
+            (top / ".autocode").is_symlink()
+            or raw_scratch.is_symlink()
+            or raw_scratch.resolve() != raw_scratch
+            or scratch.resolve() != scratch
+        ):
             raise ValueError("Reference comparison needs an ordinary project scratch directory")
         scratch.mkdir(parents=True, exist_ok=True)
         return _reference_comparison(

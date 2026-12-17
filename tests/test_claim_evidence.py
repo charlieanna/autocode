@@ -515,11 +515,11 @@ class ReportCheckClaimTests(unittest.TestCase):
                 self.assertEqual([], self.check("tester", report, self.state([("C3", C3)])))
 
     def test_delivered_sphinx_page_linked_from_toctree_needs_reference_check(self):
+        (self.root / ".venv/bin").mkdir(parents=True, exist_ok=True)
+        (self.root / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
         sphinx_bin = self.root / ".venv/bin/sphinx-build"
-        sphinx_bin.parent.mkdir(parents=True, exist_ok=True)
         sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
         sphinx_bin.chmod(0o755)
-        (self.root / ".venv/bin/python").symlink_to(sys.executable)
         page = "docs/usage/json.rst"
         source = self.root / page
         source.parent.mkdir(parents=True)
@@ -550,11 +550,11 @@ class ReportCheckClaimTests(unittest.TestCase):
         # resolve nor names the .rst path must still acquire the reference comparison when
         # the changed Sphinx page carries cross-references. On the original code this PASS
         # slips through unchecked.
+        (self.root / ".venv/bin").mkdir(parents=True, exist_ok=True)
+        (self.root / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
         sphinx_bin = self.root / ".venv/bin/sphinx-build"
-        sphinx_bin.parent.mkdir(parents=True, exist_ok=True)
         sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
         sphinx_bin.chmod(0o755)
-        (self.root / ".venv/bin/python").symlink_to(sys.executable)
         page = "docs/usage/json.rst"
         source = self.root / page
         source.parent.mkdir(parents=True)
@@ -616,16 +616,35 @@ class ReportCheckClaimTests(unittest.TestCase):
         source.parent.mkdir(parents=True)
         source.write_text("API\n===\n\n.. autofunction:: derangements\n.. autofunction:: subfactorial\n")
         (self.root / "docs/conf.py").write_text("project = 'Example'\n")
+        # Workspace-local sphinx.py and a planted .venv/bin/python without pyvenv.cfg must never fool or execute.
+        (self.root / "sphinx.py").write_text("VALUE = 1\n")
+        planted_marker = self.root / "planted-executed.txt"
+        planted_py = self.root / ".venv/bin/python"
+        planted_py.parent.mkdir(parents=True)
+        planted_py.write_text(f"#!/bin/sh\necho ran > {shlex.quote(str(planted_marker))}\nexit 0\n")
+        planted_py.chmod(0o755)
+
+        # Host-safe isolated python stub without sphinx-build beside it.
+        stub_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, stub_dir)
+        no_sphinx_py = stub_dir / "python3"
+        no_sphinx_py.write_text("#!/bin/sh\nexit 1\n")
+        no_sphinx_py.chmod(0o755)
+
         criterion = "docs/api.rst lists .. autofunction:: subfactorial directly after .. autofunction:: derangements."
         state = self.state([("AC8", criterion)], changed_files=[page])
-        report = tester_report("AC8", f"{sys.executable} -m pytest -q")
+        report = tester_report("AC8", f"{no_sphinx_py} -m pytest -q")
 
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.root)
         with (
-            mock.patch.dict(os.environ, {"PATH": ""}, clear=False),
-            mock.patch("importlib.util.find_spec", return_value=None),
+            mock.patch.dict(os.environ, {"PATH": "", "PYTHONPATH": str(self.root)}, clear=False),
+            mock.patch.object(claim_evidence.reference_diagnostics.sys, "executable", str(no_sphinx_py)),
         ):
             ctx = claim_evidence.context(state, self.root, self.run)
             self.assertFalse(ctx["sphinx_available"])
+            self.assertFalse(planted_marker.exists())
             problems, rows = claim_evidence.judge("tester", report, ctx)
             self.assertEqual([], problems)
             self.assertEqual(1, len(rows))
@@ -634,17 +653,20 @@ class ReportCheckClaimTests(unittest.TestCase):
             record = {}
             self.assertEqual([], claim_evidence.tester_problems(state, report, record))
             self.assertEqual("unverified", record["claim_checks"][0]["status"])
+            # Both report-check (tester) and review_checkpoint share the exact same fallback.
+            self.assertEqual([], self.check("tester", report, state))
+            checkpoint_report = {"validation": report, "decision": {"agreed_limitations": [], "deferred_backlog": []}}
+            cp_problems, cp_rows = claim_evidence.judge("review_checkpoint", checkpoint_report, ctx)
+            self.assertEqual([], cp_problems)
+            self.assertEqual(["unverified"], [row["status"] for row in cp_rows])
 
             # Control 1: an explicit "references resolve" criterion is still refused even without Sphinx.
             explicit_state = self.state([("C3", C3)], changed_files=[page])
-            explicit_errors = claim_evidence.judge(
-                "tester",
-                tester_report("C3", f"{sys.executable} -m pytest -q"),
-                claim_evidence.context(explicit_state, self.root, self.run),
-            )[0]
+            explicit_errors = self.check("tester", tester_report("C3", f"{no_sphinx_py} -m pytest -q"), explicit_state)
             self.assertEqual(1, len(explicit_errors), explicit_errors)
 
-            # Control 2: a cited comparison with new diagnostics is still refused even without Sphinx on PATH.
+            # Control 2: cited comparisons (new diagnostics, wrong base, cached env, or missing sensitivity proof)
+            # remain strictly refused even while Sphinx is absent from the current environment.
             write_comparison(self.root, "api-links.json", base=BASE, new_diagnostics=NEW_WARNINGS)
             compared_errors = self.check(
                 "tester",
@@ -654,16 +676,86 @@ class ReportCheckClaimTests(unittest.TestCase):
             self.assertEqual(1, len(compared_errors), compared_errors)
             self.assertIn(NEW_WARNINGS[0], compared_errors[0])
 
-            # Control 3: once sphinx-build exists in the project's .venv (even if symlinked to sys.executable),
-            # the strict refusal is enforced again.
-            (self.root / ".venv/bin").mkdir(parents=True)
-            (self.root / ".venv/bin/python").symlink_to(sys.executable)
-            sphinx_bin = self.root / ".venv/bin/sphinx-build"
-            sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
-            sphinx_bin.chmod(0o755)
-            ctx_with_sphinx = claim_evidence.context(state, self.root, self.run)
-            self.assertTrue(ctx_with_sphinx["sphinx_available"])
-            enforced = claim_evidence.judge("tester", report, ctx_with_sphinx)[0]
+            write_comparison(self.root, "api-other-base.json", base=OTHER_BASE, new_diagnostics=[])
+            other_base_errors = self.check(
+                "tester",
+                tester_report("AC8", COMPARED_BUILD, refs=[".autocode/evidence/api-other-base.json"]),
+                state,
+            )
+            self.assertEqual(1, len(other_base_errors), other_base_errors)
+            self.assertIn("not the run's base", other_base_errors[0])
+
+            write_comparison(
+                self.root,
+                "api-cached.json",
+                base=BASE,
+                new_diagnostics=[],
+                base_log="Running Sphinx v7.0\nloading pickled environment... done\nbuild succeeded.\n",
+                candidate_log="Running Sphinx v7.0\nbuild succeeded.\n",
+            )
+            cached_errors = self.check(
+                "tester",
+                tester_report("AC8", COMPARED_BUILD, refs=[".autocode/evidence/api-cached.json"]),
+                state,
+            )
+            self.assertEqual(1, len(cached_errors), cached_errors)
+            self.assertIn("reused a cached reference environment", cached_errors[0])
+
+            write_comparison(self.root, "api-clean.json", base=BASE, new_diagnostics=[])
+            no_control_errors = self.check(
+                "tester",
+                tester_report("AC8", COMPARED_BUILD, refs=[".autocode/evidence/api-clean.json"]),
+                state,
+            )
+            self.assertEqual(1, len(no_control_errors), no_control_errors)
+            self.assertIn("did not demonstrate a fresh checker", no_control_errors[0])
+
+            # Control 3: python -m sphinx subprocess probe detects an installed sphinx package in an external venv.
+            sphinx_venv = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, sphinx_venv)
+            (sphinx_venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+            (sphinx_venv / "bin").mkdir()
+            sphinx_py = sphinx_venv / "bin/python3"
+            sphinx_py.write_text("#!/bin/sh\nexit 0\n")
+            sphinx_py.chmod(0o755)
+            state_with_py = {**state, "settings": {"regression": {"python": str(sphinx_py)}}}
+            ctx_py = claim_evidence.context(state_with_py, self.root, self.run)
+            self.assertTrue(ctx_py["sphinx_available"])
+            self.assertEqual(1, len(claim_evidence.judge("tester", report, ctx_py)[0]))
+
+            # Control 4: relative test_command (when cwd != workspace), non-python tool dir (/bin/pytest),
+            # and linked worktree project_workspace/.venv all detect Sphinx and enforce the strict gate.
+            os.chdir(stub_dir)
+            rel_venv = self.root / ".custom-venv"
+            (rel_venv / "bin").mkdir(parents=True)
+            (rel_venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+            (rel_venv / "bin/python").symlink_to(no_sphinx_py)
+            rel_sphinx = rel_venv / "bin/sphinx-build"
+            rel_sphinx.write_text("#!/bin/sh\nexit 0\n")
+            rel_sphinx.chmod(0o755)
+            rel_state = {**state, "settings": {"regression": {"test_command": ".custom-venv/bin/python -m pytest"}}}
+            self.assertTrue(claim_evidence.context(rel_state, self.root, self.run)["sphinx_available"])
+
+            tool_bin = Path(tempfile.mkdtemp()) / "bin"
+            self.addCleanup(shutil.rmtree, tool_bin.parent)
+            tool_bin.mkdir()
+            (tool_bin / "pytest").write_text("#!/bin/sh\nexit 0\n")
+            (tool_bin / "pytest").chmod(0o755)
+            (tool_bin / "sphinx-build").write_text("#!/bin/sh\nexit 0\n")
+            (tool_bin / "sphinx-build").chmod(0o755)
+            pytest_state = {**state, "settings": {"regression": {"test_command": f"{tool_bin / 'pytest'} -q"}}}
+            self.assertTrue(claim_evidence.context(pytest_state, self.root, self.run)["sphinx_available"])
+
+            project_ws = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, project_ws)
+            (project_ws / ".venv/bin").mkdir(parents=True)
+            (project_ws / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
+            (project_ws / ".venv/bin/sphinx-build").write_text("#!/bin/sh\nexit 0\n")
+            (project_ws / ".venv/bin/sphinx-build").chmod(0o755)
+            worktree_state = {**state, "project_workspace": str(project_ws)}
+            ctx_wt = claim_evidence.context(worktree_state, self.root, self.run)
+            self.assertTrue(ctx_wt["sphinx_available"])
+            enforced = claim_evidence.judge("tester", report, ctx_wt)[0]
             self.assertEqual(1, len(enforced), enforced)
             self.assertIn("--reference-doc docs/api.rst", enforced[0])
 
@@ -1018,6 +1110,29 @@ class CompareBaseCaptureTests(unittest.TestCase):
         self.assertEqual([], receipt["new_diagnostics"])
         self.assertTrue(reference_diagnostics.sensitivity_passed(receipt, root))
         self.assertFalse((root / ".autocode/scratch").exists())
+        relocated = scratch_location.external_root(root) / ".autocode/scratch"
+        control_root = Path(receipt["sphinx_reference_control"]["control_root"])
+        self.assertTrue(control_root.is_relative_to(relocated))
+        self.assertFalse(control_root.exists())
+        self.assertFalse(scratch_location.external_root(root).exists())
+
+        # Custody boundaries: out-of-scratch, traversal (..), exact-base control_root, and symlinked scratch fail closed.
+        for bad_root in (
+            str(Path("/tmp/outside-control")),
+            str(relocated / ".." / "escape"),
+            str(relocated),
+        ):
+            tampered = copy.deepcopy(receipt)
+            tampered["sphinx_reference_control"]["control_root"] = bad_root
+            self.assertFalse(reference_diagnostics.sensitivity_passed(tampered, root), bad_root)
+
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other)
+        (other / ".autocode/scratch").mkdir(parents=True)
+        (root / ".autocode/scratch").symlink_to(other / ".autocode/scratch")
+        self.assertFalse(reference_diagnostics.sensitivity_passed(receipt, root))
+        with self.assertRaisesRegex(ValueError, "ordinary project scratch directory"):
+            comparison.compare(command, "HEAD", root, evidence / "symlinked.json", reference_docs=[doc])
 
     def test_timeout_retains_attempt_and_removes_base_copy_without_running_candidate(self):
         self.assertTrue(hasattr(comparison, "captured_process"), "comparison must own and bound its checker")
