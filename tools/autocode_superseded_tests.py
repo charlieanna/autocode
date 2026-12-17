@@ -118,29 +118,6 @@ def _names_the_test(name: str, test: str) -> bool:
     return name == test or any(name.endswith(mark + test) for mark in ("::", ".", "/", " ", "#"))
 
 
-def guard_targets_entry(entry: dict, guard_name: str) -> bool:
-    """Whether a guard declaration ``guard_name`` conflicts with superseded original test ``entry``.
-
-    An unqualified name (or class-only prefix) conflicts whenever it names ``entry['test']``. When
-    ``guard_name`` explicitly names a file or Go package via ``::``, it conflicts only when it matches
-    ``entry``, so a guard pinned to a test's new file or package does not conflict with retiring the old one.
-    """
-    test = str(entry.get("test") or "").strip()
-    name = project_kinds.strip_test_parameters(str(guard_name or "").strip())
-    if not test or not name or not _names_the_test(name, test):
-        return False
-    if "::" in name:
-        container = name.split("::", 1)[0].strip()
-        entry_file = str(entry.get("file") or "")
-        if (
-            "/" in container
-            or PurePosixPath(container).suffix in project_kinds.CODE_SUFFIXES
-            or (entry_file.endswith(".go") and bool(container))
-        ):
-            return matches(entry, name)
-    return True
-
-
 def kept_and_replaced(criteria) -> str | None:
     """The first original test one criterion replaces (``supersedes``) while a ``guard:`` keeps it (#4363).
 
@@ -163,7 +140,7 @@ def kept_and_replaced(criteria) -> str | None:
                 continue
             test = str(entry.get("test") or "").strip()
             for guard, name in guards:
-                if test and guard_targets_entry(entry, str(name)):
+                if test and _names_the_test(str(name), test):
                     return (
                         f"Criterion {row.get('id')} supersedes {entry.get('file')}::{test}, but guard {guard} keeps it "
                         f"passing unchanged; a test the plan keeps is not replaced: drop it from {row.get('id')}'s "
