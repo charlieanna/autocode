@@ -11,8 +11,9 @@ Which reports Requirements answers itself is ``answers_itself``, read by the cha
 the acceptance gate that first holds such a report to findings that answer the request
 (autocode_discussion_answer, #4237): a reply that only restated the request used to complete the turn.
 
-Pure over the state dict; imports only autocode_run_status and autocode_discussion_answer, so the
-Requirements chat policy can use it without importing the discuss job's probe machinery.
+Pure over the state dict; imports only lower-level helpers (discussion_answer, discussion_scope,
+run_status, stage_gate), so the Requirements chat policy can use it without importing the discuss
+job's probe machinery.
 """
 
 from __future__ import annotations
@@ -39,34 +40,37 @@ except ImportError:
 STAGE = "requirements_gather"
 
 
-def conversational(report: dict) -> bool:
+def conversational(report: dict, *, user_texts: list[str] | tuple[str, ...] = ()) -> bool:
     """Whether a Requirements report asks only to discuss: the discuss job with nothing to write.
 
-    A discussion whose answer is to be written into a file describes that file in required_behaviors
-    and acceptance_tests (the Requirements prompt says so), and is planned, built and verified like
-    any other change. With neither — or when structured findings already answer a read-only
-    discussion whose behaviors/tests request no repository file write (#4240) — Requirements' own
-    reply answers it (answer_from_requirements)."""
+    A discussion whose answer is to be written into a file — whether declared in the person's
+    current-turn texts or in the report's required_behaviors/acceptance_tests
+    (``discussion_scope.discussion_requests_write``) — is planned, built and verified like any
+    other change, even if the report left required_behaviors and acceptance_tests empty. With
+    neither — or when structured findings already answer a read-only discussion (#4240) —
+    Requirements' own reply answers it (answer_from_requirements)."""
     if (report or {}).get("job") != "discuss":
+        return False
+    if discussion_scope.discussion_requests_write(report, user_texts=user_texts):
         return False
     behaviors = [str(item).strip() for item in (report.get("required_behaviors") or []) if str(item).strip()]
     tests = [str(item).strip() for item in (report.get("acceptance_tests") or []) if str(item).strip()]
     if not behaviors and not tests:
         return True
-    findings = discussion_answer.rows(report)
-    if not findings:
-        return False
-    return not discussion_scope.requests_workspace_write([*behaviors, *tests])
+    return bool(discussion_answer.rows(report))
 
 
-def answers_itself(report: dict, *, known_kind, answered) -> bool:
+def answers_itself(report: dict, *, known_kind, answered, user_texts: list[str] | tuple[str, ...] = ()) -> bool:
     """Whether Requirements answers this report's discussion itself once it is accepted.
 
     The run's job is still open or is ``discuss`` (``known_kind``), the report is ``conversational`` under
     that job, and every open question it asks is among ``answered`` (the person's answer ids). The chat
     policy answers exactly these (autocode_requirements_chat.answer_now), and acceptance holds exactly these
     to findings that answer the request (autocode_discussion_answer)."""
-    if known_kind not in (None, "discuss") or not conversational({**report, "job": known_kind or report.get("job")}):
+    if known_kind not in (None, "discuss") or not conversational(
+        {**report, "job": known_kind or report.get("job")},
+        user_texts=user_texts,
+    ):
         return False
     return all(row.get("id") in answered for row in report.get("open_questions") or [])
 

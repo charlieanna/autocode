@@ -30,12 +30,16 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_code_citations as code_citations
+    from . import autocode_conversation as conversation
     from . import autocode_discussion_answer as discussion_answer
+    from . import autocode_requirements_review as requirements_review
     from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
 except ImportError:
     import autocode_code_citations as code_citations
+    import autocode_conversation as conversation
     import autocode_discussion_answer as discussion_answer
+    import autocode_requirements_review as requirements_review
     import autocode_run_status as run_status
     import autocode_source_scope as source_scope
 
@@ -132,18 +136,67 @@ def requests_workspace_write(texts: list[str] | tuple[str, ...]) -> bool:
     return False
 
 
-def _user_texts(state: RunState) -> list[str]:
-    texts: list[str] = []
-    task = state.get("task")
-    if isinstance(task, str) and task.strip():
-        texts.append(task)
-    for answer in (state.get("answers") or {}).values():
-        if isinstance(answer, dict) and isinstance(answer.get("text"), str) and answer["text"].strip():
-            texts.append(answer["text"])
-    for event in state.get("brief_feedback") or []:
-        if isinstance(event, dict) and isinstance(event.get("text"), str) and event["text"].strip():
-            texts.append(event["text"])
-    return texts
+_NON_USER_ANSWER_KINDS = frozenset({"delegated", "permission", "checkpoint_answer"})
+
+
+def user_texts(state: RunState) -> list[str]:
+    """Current-turn user-authored texts: the task or latest follow-up plus this turn's feedback and answers."""
+    turns = state.get("turns") or []
+    turn = turns[-1] if turns and isinstance(turns[-1], dict) else None
+    feedback = [row for row in (state.get("brief_feedback") or []) if isinstance(row, dict)]
+    answers = [
+        row
+        for row in (state.get("answers") or {}).values()
+        if isinstance(row, dict) and row.get("kind") not in _NON_USER_ANSWER_KINDS
+    ]
+    if turn and isinstance(turn.get("say"), str) and turn["say"].strip():
+        texts = [turn["say"].strip()]
+        event_id = turn.get("event_id")
+        if event_id:
+            fb_start = next((i for i, row in enumerate(feedback) if row.get("id") == event_id), None)
+            feedback = feedback[fb_start:] if fb_start is not None else []
+            events = state.get("user_events") or []
+            ev_start = next(
+                (i for i, row in enumerate(events) if isinstance(row, dict) and row.get("id") == event_id),
+                None,
+            )
+            if ev_start is not None:
+                turn_events = events[ev_start:]
+                answers = [row for row in answers if row in turn_events]
+            else:
+                answers = []
+        else:
+            feedback = []
+            answers = []
+    else:
+        texts = []
+        task = state.get("task")
+        if isinstance(task, str) and task.strip():
+            human = conversation.task_user_texts(task)
+            if human is not None:
+                texts.extend(text.strip() for text in human if isinstance(text, str) and text.strip())
+            else:
+                texts.append(task.strip())
+    for event in feedback:
+        text = event.get("text")
+        if isinstance(text, str) and text.strip():
+            texts.append(text.strip())
+    for answer in answers:
+        text = answer.get("text")
+        if isinstance(text, str) and text.strip():
+            texts.append(text.strip())
+    return list(dict.fromkeys(texts))
+
+
+def discussion_requests_write(report: dict[str, Any] | None, *, user_texts: list[str] | tuple[str, ...] = ()) -> bool:
+    """One shared predicate: True when current-turn user texts or report behaviors/tests ask to write files."""
+    texts = [str(item).strip() for item in user_texts if str(item).strip()]
+    if isinstance(report, dict):
+        for key in ("required_behaviors", "acceptance_tests"):
+            for item in report.get(key) or []:
+                if isinstance(item, str) and item.strip():
+                    texts.append(item.strip())
+    return requests_workspace_write(texts)
 
 
 def is_read_only_discussion(state: RunState) -> bool:
@@ -151,14 +204,8 @@ def is_read_only_discussion(state: RunState) -> bool:
     workflow = state.get("workflow") or {}
     if workflow.get("kind") != "discuss":
         return False
-    handoff = (state.get("requirements_handoff") or {}).get("report") or {}
-    texts = _user_texts(state)
-    if isinstance(handoff, dict):
-        for key in ("required_behaviors", "acceptance_tests"):
-            for item in handoff.get(key) or []:
-                if isinstance(item, str) and item.strip():
-                    texts.append(item)
-    return not requests_workspace_write(texts)
+    handoff = requirements_review.current_turn_handoff(state).get("report") or {}
+    return not discussion_requests_write(handoff if isinstance(handoff, dict) else None, user_texts=user_texts(state))
 
 
 def instruction(state: RunState) -> str:
@@ -272,7 +319,7 @@ def complete_evidenced_draft(
 
     workspace = str(state.get("workspace") or "")
     report = _load_report(record)
-    handoff = (state.get("requirements_handoff") or {}).get("report") or {}
+    handoff = requirements_review.current_turn_handoff(state).get("report") or {}
     if not isinstance(handoff, dict):
         handoff = {}
     asked = {"task", *(state.get("answers") or {})}

@@ -33,6 +33,7 @@ try:
     from . import autocode_assumption_ledger as assumption_ledger
     from . import autocode_code_citations as code_citations
     from . import autocode_discussion_answer as discussion_answer
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_requirement_cues as requirement_cues
     from . import autocode_requirement_quotes as requirement_quotes
     from . import autocode_requirements_answer as requirements_answer
@@ -43,6 +44,7 @@ except ImportError:
     import autocode_assumption_ledger as assumption_ledger
     import autocode_code_citations as code_citations
     import autocode_discussion_answer as discussion_answer
+    import autocode_discussion_scope as discussion_scope
     import autocode_requirement_cues as requirement_cues
     import autocode_requirement_quotes as requirement_quotes
     import autocode_requirements_answer as requirements_answer
@@ -88,6 +90,7 @@ def discussion_context(state: RunState) -> dict:
     would let Requirements answer the discussion itself (its job and the person's answer ids)."""
     return {
         "source_texts": [str(text) for text in requirement_cues.source_texts(state) if str(text)],
+        "user_texts": discussion_scope.user_texts(state),
         "input_refs": sorted(input_refs(state)),
         "has_workflow": "workflow" in state,
         "workflow_kind": (state.get("workflow") or {}).get("kind"),
@@ -120,7 +123,10 @@ def discussion_faults(report: dict, ctx: dict) -> list[str]:
     if "answered" not in ctx or not ctx.get("has_workflow"):
         return []
     if not requirements_answer.answers_itself(
-        report, known_kind=ctx.get("workflow_kind"), answered=set(ctx["answered"])
+        report,
+        known_kind=ctx.get("workflow_kind"),
+        answered=set(ctx["answered"]),
+        user_texts=ctx.get("user_texts") or (),
     ):
         return []
     return discussion_answer.problems(

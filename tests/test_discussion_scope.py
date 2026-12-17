@@ -7,12 +7,18 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import autocode_conversation as conversation
 import autocode_discussion_scope as discussion_scope
+import autocode_follow_up as follow_up
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as goals
 import autocode_report_check as report_check
 import autocode_requirements_answer as requirements_answer
+import autocode_requirements_chat as requirements_chat
+import autocode_requirements_faults as requirements_faults
+import autocode_requirements_handoff as requirements_handoff
 import autocode_source_scope as source_scope
 import goal_fixtures
 
@@ -331,6 +337,348 @@ class ReadOnlyDiscussionScopeTests(unittest.TestCase):
             "required_behaviors": ["Write docs/decisions/metadata-cache.json with the recommendation"],
         }
         self.assertFalse(requirements_answer.answers_itself(file_writing_report, known_kind="discuss", answered={}))
+
+    def test_file_writing_discuss_never_short_circuits_when_behaviors_and_tests_are_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "app").mkdir()
+            (workspace / "app" / "metadata.py").write_text("CACHE = {}\n")
+            task = (
+                "Should the metadata cache in app/metadata.py stay in-process, or move to a shared file-backed "
+                "cache on the host? I want the analysis, not code: look at how the service actually runs and what "
+                "the upstream allows, ask me only for facts you cannot find in the repository and that would "
+                "change the answer, and write docs/decisions/metadata-cache.json as JSON."
+            )
+            q5 = {"id": "Q5", "question": "What staleness tolerance is acceptable?", "why": "Sets refresh interval."}
+            q5_answer = {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": "2026-12-17T08:54:25Z",
+                "question_id": "Q5",
+                "question": q5,
+                "text": "One host serving about 40 TLDs.",
+            }
+            for findings in (
+                [],
+                [
+                    {
+                        "requirement_ids": ["R1"],
+                        "kind": "finding",
+                        "statement": "app/metadata.py uses an in-process dict.",
+                        "evidence": ["app/metadata.py:1"],
+                        "would_settle": "",
+                    }
+                ],
+            ):
+                for behaviors in ([], ["Analyze app/metadata.py cache behavior with citations"]):
+                    with self.subTest(has_findings=bool(findings), has_behaviors=bool(behaviors)):
+                        state = _base_state(workspace, kind=None, task=task)
+                        state["workflow"] = {"kind": None, "then": "draft_plan"}
+                        state["answers"] = {"Q5": q5_answer}
+                        state["user_events"].append(q5_answer)
+                        report = {
+                            "summary": "Write docs/decisions/metadata-cache.json with the cache analysis.",
+                            "intended_outcome": "Create docs/decisions/metadata-cache.json recommending a cache option.",
+                            "required_behaviors": behaviors,
+                            "constraints": ["Analysis only; no application code changes."],
+                            "acceptance_tests": [],
+                            "source_refs": ["app/metadata.py:1", "task"],
+                            "proposed_assumptions": [],
+                            "open_questions": [q5],
+                            "requirements": [
+                                {
+                                    "id": "R1",
+                                    "text": "Analyze the service without changing code and write docs/decisions/metadata-cache.json as JSON.",
+                                    "source_quote": (
+                                        "I want the analysis, not code: look at how the service actually runs and what "
+                                        "the upstream allows, ask me only for facts you cannot find in the repository "
+                                        "and that would change the answer, and write docs/decisions/metadata-cache.json "
+                                        "as JSON."
+                                    ),
+                                }
+                            ],
+                            "ignored_statements": [],
+                            "conflicts": [],
+                            "proposed_reframes": [],
+                            "job": "discuss",
+                            "assistant_reply": "Summary of analysis.",
+                            "findings": findings,
+                        }
+                        # Both report-check and admission must agree: no read-only findings demand.
+                        spec = report_check.build_spec(
+                            stage="requirements_gather",
+                            workspace=workspace,
+                            schema={"type": "object"},
+                            state=state,
+                        )
+                        self.assertEqual(
+                            [], requirements_faults.discussion_faults(report, spec[requirements_faults.SPEC_KEY])
+                        )
+                        self.assertEqual([], report_check.check_report(json.dumps(report), spec=spec))
+
+                        requirements_handoff.accept(
+                            state,
+                            copy.deepcopy(report),
+                            {"output": str(workspace / "req.json")},
+                            check_code_refs=mock.Mock(),
+                            queue=mock.Mock(),
+                        )
+                        self.assertEqual("RUNNING", state["status"])
+                        self.assertEqual("PLANNING", state["phase"])
+                        self.assertEqual("draft_plan", state["next_stage"])
+                        self.assertEqual("discuss", state["workflow"]["kind"])
+                        self.assertNotIn("answer", state)
+                        self.assertFalse(discussion_scope.is_read_only_discussion(state))
+
+    def test_file_writing_request_in_answer_or_feedback_prevents_requirements_short_circuit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "app").mkdir()
+            (workspace / "app" / "metadata.py").write_text("CACHE = {}\n")
+            for channel in ("answer", "brief_feedback"):
+                with self.subTest(channel=channel):
+                    state = _base_state(workspace, kind="discuss", task="Analyze app/metadata.py cache behavior.")
+                    if channel == "answer":
+                        ans = {"kind": "answer", "question_id": "Q1", "text": "Save the analysis to docs/notes.json."}
+                        state["answers"] = {"Q1": ans}
+                        state["user_events"].append(ans)
+                    else:
+                        fb = {
+                            "kind": "brief_feedback",
+                            "id": "feedback-1",
+                            "actor": "user_cli",
+                            "text": "Save the analysis to docs/notes.json.",
+                        }
+                        state["brief_feedback"] = [fb]
+                        state["user_events"].append(fb)
+                    report = {
+                        "job": "discuss",
+                        "summary": "Analyzed cache.",
+                        "intended_outcome": "Save analysis to docs/notes.json.",
+                        "required_behaviors": [],
+                        "constraints": [],
+                        "acceptance_tests": [],
+                        "source_refs": ["app/metadata.py:1", "task"],
+                        "proposed_assumptions": [],
+                        "open_questions": [],
+                        "requirements": [
+                            {
+                                "id": "R1",
+                                "text": "Analyze app/metadata.py cache behavior.",
+                                "source_quote": "Analyze app/metadata.py cache behavior.",
+                            }
+                        ],
+                        "ignored_statements": [],
+                        "conflicts": [],
+                        "proposed_reframes": [],
+                        "findings": [],
+                    }
+                    spec = report_check.build_spec(
+                        stage="requirements_gather", workspace=workspace, schema={"type": "object"}, state=state
+                    )
+                    self.assertEqual(
+                        [], requirements_faults.discussion_faults(report, spec[requirements_faults.SPEC_KEY])
+                    )
+                    self.assertEqual([], report_check.check_report(json.dumps(report), spec=spec))
+                    state["requirements_handoff"] = {
+                        "report": {
+                            **report,
+                            "findings": [
+                                {
+                                    "requirement_ids": ["R1"],
+                                    "kind": "finding",
+                                    "statement": "app/metadata.py stores CACHE in-process.",
+                                    "evidence": ["app/metadata.py:1"],
+                                    "would_settle": "",
+                                }
+                            ],
+                        },
+                        "output": str(workspace / "req.json"),
+                    }
+                    self.assertFalse(requirements_chat.answer_now(state, {"output": str(workspace / "req.json")}))
+                    self.assertNotEqual("TASK_COMPLETE", state["status"])
+                    self.assertFalse(discussion_scope.is_read_only_discussion(state))
+
+    def test_follow_up_turn_scopes_workspace_write_detection_to_current_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "app").mkdir()
+            (workspace / "app" / "metadata.py").write_text("CACHE = {}\n")
+            # Turn 1 wrote a decision file via task, answer, brief_feedback, and handoff, then completed.
+            state = _base_state(
+                workspace,
+                kind="discuss",
+                task="Analyze app/metadata.py and write docs/decisions/metadata-cache.json.",
+            )
+            state["settings"]["roles"] = {"requirements": {}}
+            turn1_answer = {"kind": "answer", "question_id": "Q1", "text": "Also write docs/extra.md."}
+            turn1_feedback = {
+                "kind": "brief_feedback",
+                "id": "feedback-turn1",
+                "actor": "user_cli",
+                "text": "Persist findings to docs/turn1-notes.md.",
+            }
+            state["answers"] = {"Q1": turn1_answer}
+            state["brief_feedback"] = [turn1_feedback]
+            state["user_events"].extend([turn1_answer, turn1_feedback])
+            state["requirements_handoff"] = {
+                "output": str(workspace / "req-turn1.json"),
+                "report": {
+                    "job": "discuss",
+                    "required_behaviors": ["Write docs/decisions/metadata-cache.json"],
+                    "acceptance_tests": ["docs/decisions/metadata-cache.json is valid JSON"],
+                },
+            }
+            state["status"] = "TASK_COMPLETE"
+            state["completed_at"] = "2026-12-17T08:55:00Z"
+
+            # Turn 2 follow-up asks a pure read-only question; follow_up.accept embeds Turn 1's task as context.
+            follow_up.accept(state, "Why does app/metadata.py stay in-process?", workspace, "2026-12-17T09:00:00Z")
+            self.assertIn("write docs/decisions/metadata-cache.json", state["task"])
+            self.assertEqual(["Why does app/metadata.py stay in-process?"], discussion_scope.user_texts(state))
+            # Stale Turn 1 handoff must not trigger answer_now before Turn 2 has its own handoff.
+            self.assertFalse(requirements_chat.answer_now(state, {"output": str(workspace / "req-turn1.json")}))
+
+            # Turn 2 read-only discussion still enforces #4237 (rejects empty findings) and completes once evidenced.
+            turn2_report = {
+                "summary": "app/metadata.py keeps CACHE in-process.",
+                "intended_outcome": "Explain why app/metadata.py keeps CACHE in-process.",
+                "required_behaviors": [],
+                "constraints": [],
+                "acceptance_tests": [],
+                "source_refs": ["app/metadata.py:1", "task"],
+                "proposed_assumptions": [],
+                "open_questions": [],
+                "requirements": [
+                    {
+                        "id": "R1",
+                        "text": "Explain why app/metadata.py stays in-process.",
+                        "source_quote": "Why does app/metadata.py stay in-process?",
+                    }
+                ],
+                "ignored_statements": [],
+                "conflicts": [],
+                "proposed_reframes": [],
+                "job": "discuss",
+                "assistant_reply": "app/metadata.py defines a module-level CACHE dict.",
+                "findings": [],
+            }
+            self.assertTrue(
+                requirements_faults.discussion_faults(turn2_report, requirements_faults.discussion_context(state))
+            )
+            evidenced_turn2 = {
+                **turn2_report,
+                "findings": [
+                    {
+                        "requirement_ids": ["R1"],
+                        "kind": "finding",
+                        "statement": "app/metadata.py declares a module-level CACHE dict on line 1.",
+                        "evidence": ["app/metadata.py:1"],
+                        "would_settle": "",
+                    }
+                ],
+            }
+            requirements_handoff.accept(
+                state,
+                copy.deepcopy(evidenced_turn2),
+                {"output": str(workspace / "req-turn2.json")},
+                check_code_refs=mock.Mock(),
+                queue=mock.Mock(),
+            )
+            self.assertEqual("TASK_COMPLETE", state["status"])
+            self.assertIn("answer", state)
+            self.assertTrue(discussion_scope.is_read_only_discussion(state))
+
+            # Turn 3 follow-up starts read-only, then Turn 3's own answer and feedback are retained and prevent short-circuit.
+            follow_up.accept(state, "Explain app/metadata.py cache lifetime.", workspace, "2026-12-17T09:05:00Z")
+            self.assertEqual(["Explain app/metadata.py cache lifetime."], discussion_scope.user_texts(state))
+            turn3_answer = {"kind": "answer", "question_id": "Q3", "text": "Write docs/turn3-answer.md."}
+            turn3_fb = {
+                "kind": "brief_feedback",
+                "id": "feedback-turn3",
+                "actor": "user_cli",
+                "text": "Save notes to docs/turn3-fb.md.",
+            }
+            state["answers"]["Q3"] = turn3_answer
+            state["brief_feedback"].append(turn3_fb)
+            state["user_events"].extend([turn3_answer, turn3_fb])
+            self.assertEqual(
+                [
+                    "Explain app/metadata.py cache lifetime.",
+                    "Save notes to docs/turn3-fb.md.",
+                    "Write docs/turn3-answer.md.",
+                ],
+                discussion_scope.user_texts(state),
+            )
+            state["workflow"]["kind"] = "discuss"
+            self.assertFalse(discussion_scope.is_read_only_discussion(state))
+
+    def test_delegated_answers_and_assistant_conversation_turns_do_not_trigger_workspace_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            stamp = "2026-12-17T09:00:00Z"
+            document = {
+                "id": "b" * 32,
+                "title": "Cache Discussion",
+                "created_at": stamp,
+                "messages": [
+                    {
+                        "id": "u1",
+                        "role": "user",
+                        "speaker": "You",
+                        "text": "Why does app/cache.py stay in-process?",
+                        "created_at": stamp,
+                        "status": "saved",
+                        "client_request_id": "req1",
+                        "logical_turn_id": "turn1",
+                        "in_reply_to": None,
+                    },
+                    {
+                        "id": "a1",
+                        "role": "assistant",
+                        "speaker": "Planner",
+                        "text": "It uses a dict. I can write docs/decisions/cache.json for you.",
+                        "created_at": stamp,
+                        "status": "saved",
+                        "client_request_id": None,
+                        "logical_turn_id": "reply1",
+                        "in_reply_to": "turn1",
+                    },
+                    {
+                        "id": "u2",
+                        "role": "user",
+                        "speaker": "You",
+                        "text": "No thanks, just explain the tradeoffs.",
+                        "created_at": stamp,
+                        "status": "saved",
+                        "client_request_id": "req2",
+                        "logical_turn_id": "turn2",
+                        "in_reply_to": "reply1",
+                    },
+                ],
+                "drafts": [],
+                "requirements": {"revisions": [], "provenance": []},
+                "configured_routes": {
+                    "requirements_gatherer": {
+                        "engine": "codex",
+                        "provider": "codex",
+                        "model": "fixture",
+                        "reasoning_effort": "high",
+                    }
+                },
+            }
+            task = conversation.task_text(conversation.handoff_from_document(document))
+            state = _base_state(workspace, kind="discuss", task=task)
+            state["answers"] = {
+                "Q1": {"kind": "delegated", "question_id": "Q1", "text": "Write docs/decisions/cache.json."},
+                "Q2": {"kind": "permission", "question_id": "Q2", "text": "Write docs/other.json."},
+                "Q3": {"kind": "checkpoint_answer", "question_id": "Q3", "text": "Create docs/third.json."},
+            }
+            self.assertEqual(
+                ["Why does app/cache.py stay in-process?", "No thanks, just explain the tradeoffs."],
+                discussion_scope.user_texts(state),
+            )
+            self.assertTrue(discussion_scope.is_read_only_discussion(state))
 
 
 if __name__ == "__main__":
