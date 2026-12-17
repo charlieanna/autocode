@@ -194,13 +194,20 @@ def parse(command):
     return Invocation(tuple(words[:offset]), tail[0], tuple(tail[2:]), command)
 
 
+_CRASH_HEADER = re.compile(r"^(?:panic:|fatal error:)")
+_KILLED_OUTPUT = ("panic: test timed out after ", "*** Test killed", "*** Test I/O incomplete")
+_GOROUTINE_HEADER = re.compile(r"^goroutine \d+ \[")
+
+
 def results(text):
     """Per-test results from `go test -json` events (one JSON object per line; other lines, such as
     compiler errors, are ignored). A test is ``package::Name`` (a subtest ``package::Name/sub``). A
     package that fails without running any test (it did not build, so its tests could not run, like
     a Python module that fails to import) is a collection error named ``package::[build failed]``.
     None when there are no events at all."""
-    outcome, running, ran_in, package_fail, test_fail, seen = {}, set(), set(), set(), set(), False
+    outcome, running, paused, ran_in, package_fail, test_fail, seen = {}, set(), set(), set(), set(), set(), False
+    crash_headers, crash_stacks, crashed_test_fail = set(), set(), set()
+    killed_packages, normal_pkg_fail = set(), set()
     for line in text.splitlines():
         if not line.startswith("{"):
             continue
@@ -212,24 +219,72 @@ def results(text):
             continue
         seen = True
         package, test, action = event.get("Package") or "", event.get("Test"), event["Action"]
+        if action == "output":
+            out = str(event.get("Output") or "")
+            if out.startswith(_KILLED_OUTPUT):
+                killed_packages.add(package)
+            elif not test and out == "FAIL\n":
+                # Standalone "FAIL\n" comes from normal testing.M.Run() exit, never from an abrupt crash.
+                normal_pkg_fail.add(package)
+            elif _CRASH_HEADER.match(out):
+                crash_headers.add(package)
+            elif package in crash_headers and _GOROUTINE_HEADER.match(out):
+                crash_stacks.add(package)
         if test:
             key = f"{package}::{test}"
             if action == "run":
                 outcome.setdefault(key, None)
                 running.add(key)
+                paused.discard(key)
                 ran_in.add(package)
+                # The test binary is still alive and starting another test: clear earlier logged panic text.
+                crash_headers.discard(package)
+                crash_stacks.discard(package)
+            elif action == "pause":
+                paused.add(key)
+            elif action == "cont":
+                paused.discard(key)
             elif action in ("pass", "fail", "skip"):
                 # -count can repeat an identity; a later pass cannot erase a failure.
                 if outcome.get(key) != "fail":
                     outcome[key] = action
                 running.discard(key)
+                paused.discard(key)
                 ran_in.add(package)
                 if action == "fail":
                     test_fail.add(package)
+                    if package in crash_headers and package in crash_stacks:
+                        crashed_test_fail.add(package)
+                else:
+                    crash_headers.discard(package)
+                    crash_stacks.discard(package)
         elif action == "fail":
             package_fail.add(package)
     if not seen:
         return None
+    # A Go panic in a spawned goroutine or a fatal runtime error (e.g. unlocking an unlocked mutex)
+    # aborts the test binary before testing.tRunner can emit Action="fail" for the active test.
+    # Attribute it only when the package failed with a non-timeout runtime crash stack, no test in
+    # that package already emitted a crash Action="fail" (whose remaining running tests are innocent
+    # parallel/paused peers), and the unfinished tests form a single active (non-paused) test/subtest chain.
+    crashed_packages = (package_fail & crash_headers & crash_stacks) - killed_packages - normal_pkg_fail
+    stopped_crash_packages = set()
+    for package in crashed_packages:
+        prefix = f"{package}::"
+        pkg_running = [key for key in running if key.startswith(prefix)]
+        if package in crashed_test_fail:
+            # Main-goroutine panic ([recovered, repanicked]): doPanic already emitted Action="fail".
+            # Any remaining pkg_running entry is an innocent parallel/paused peer; leave it unfinished.
+            if not pkg_running:
+                stopped_crash_packages.add(package)
+        elif pkg_running and not any(key in paused for key in pkg_running):
+            deepest = max(pkg_running, key=len)
+            if all(key == deepest or deepest.startswith(key + "/") for key in pkg_running):
+                for key in pkg_running:
+                    outcome[key] = "fail"
+                    running.discard(key)
+                test_fail.add(package)
+                stopped_crash_packages.add(package)
     passed = {key for key, action in outcome.items() if action == "pass"}
     skipped = {key for key, action in outcome.items() if action == "skip"}
     failed = {key for key, action in outcome.items() if action == "fail"}
@@ -238,9 +293,9 @@ def results(text):
     # panic outside a test) is still a failure: the package line is all that names it (#1113).
     package_failed = {f"{package}::[package failed]" for package in package_fail if package in ran_in - test_fail}
     failed |= collection | package_failed
-    # A test that started but never ended (the binary panicked or timed out) is not attributed.
+    # A test that started but never ended (timed out, truncated stream, or ambiguous parallel crash) is not attributed.
     complete = not running and all(action is not None for action in outcome.values())
-    return {
+    result = {
         "passed": sorted(passed),
         "failed": sorted(failed),
         "skipped": sorted(skipped),
@@ -249,6 +304,9 @@ def results(text):
         "total": len(outcome) + len(collection) + len(package_failed),
         "complete": complete,
     }
+    if complete and stopped_crash_packages:
+        result["crashed_packages"] = sorted(stopped_crash_packages)
+    return result
 
 
 _TEST_FUNCTION = re.compile(r"^func\s+((?:Test|Example|Fuzz)\w*)\s*\(", re.M)
