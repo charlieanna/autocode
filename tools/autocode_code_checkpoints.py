@@ -61,6 +61,18 @@ def content_files(snapshot):
     return {name: value for name, value in snapshot["files"].items() if value != "deleted"}
 
 
+def delivery_files(workspace, parent, files, local_only):
+    """Use the parent entry (or absence) for local reports in both the commit and its test copy."""
+    if not local_only:
+        return files
+    parent_files = tree_files(workspace, parent)
+    delivered = {name: value for name, value in files.items() if name not in local_only}
+    for name in local_only:
+        if name in parent_files and not util.inventory_excluded(name):
+            delivered[name] = parent_files[name]
+    return delivered
+
+
 def _read_blob_identity(output, oid, mode):
     """Read one length-framed batch reply without retaining a whole regular blob."""
     header = output.readline(256)

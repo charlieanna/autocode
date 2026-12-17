@@ -9,9 +9,11 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import autocode_check_replay as check_replay
 import autocode_code_checkpoints as trees
 import autocode_completion as completion
 import autocode_completion_result as result
@@ -21,8 +23,12 @@ import autocode_git_delivery as delivery
 import autocode_git_reconcile as reconcile
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as goals
+import autocode_regression as regression
+import autocode_runner_files as runner_files
+import autocode_scratch_preparation as preparation
 import autocode_source_scope as scope
 import autocode_util as util
+import autocode_verify as verify
 from goal_fixtures import body
 
 
@@ -1041,6 +1047,123 @@ class AtomicDeliveryTests(unittest.TestCase):
         (self.root / "app.py").write_text("fixed\n")
         (self.root / "test_app.py").write_text("regression tests\n")
 
+    def test_local_only_for_proof_requires_approved_delivery_and_unchanged_provenance(self):
+        report, original = self._complete_first_turn_review("reports/findings.txt")
+        self._start_second_turn_fix()
+        self.assertEqual(["reports/findings.txt"], runner_files.verification_excludes(self.state, self.root))
+        report.write_bytes(original + b"changed")
+        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+        report.write_bytes(original)
+        self.revised(git_delivery=None)
+        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+        self.state["goal_contract"]["body"] = "invalid"
+        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+
+    def test_delivery_inventory_excludes_only_the_local_overlays(self):
+        old = (self.root / "app.py").read_bytes()
+        projected = trees.delivery_files(
+            self.root, self.parent, {"app.py": "new", "extra": "local", "other": "keep"}, {"app.py", "extra"}
+        )
+        self.assertEqual({"app.py": hashlib.sha256(b"old\n").hexdigest(), "other": "keep"}, projected)
+        self.assertEqual(old, (self.root / "app.py").read_bytes())
+
+    def test_worker_envelope_keeps_the_delivery_projection(self):
+        parameters = preparation.source_parameters({}, "rev", None, local_only=["review/untracked.md"])
+        self.assertEqual(["review/untracked.md"], parameters["local_only"])
+        self.assertEqual("rev", parameters["expected_source_revision"])
+
+    def test_step_probe_uses_the_same_local_report_policy_as_final_replay(self):
+        self._complete_first_turn_review()
+        self._start_second_turn_fix()
+        self.assertIsNotNone(
+            check_replay.probe(
+                "test -f review/findings.json", self.root, self.run / "probe", verify.scratch_run, state=self.state
+            )
+        )
+
+    def test_review_must_refresh_proof_collected_with_a_different_report_selection(self):
+        self._complete_first_turn_review()
+        self._start_second_turn_fix()
+        self.state["regression_proof"] = {
+            "source_revision": scope.snapshot(self.root, self.state)["revision"],
+            "verdict": "PASS",
+            "execution_context": {
+                "test_role_policy": regression.role_policy.VERSION,
+                "contract_identity": util.digest(self.state["goal_contract"]),
+                "cases_identity": util.digest(regression.cases(self.state)),
+                "preserve_only": regression.preserve_only(self.state),
+            },
+        }
+        self.assertTrue(regression._review_needs_proof(self.state, self.root))
+
+    def test_completion_refuses_a_pass_from_before_local_report_filtering(self):
+        self._complete_first_turn_review()
+        self._start_second_turn_fix()
+        revision = scope.snapshot(self.root, self.state)["revision"]
+        path = self.run / "proof.json"
+        util.atomic_json(path, {"verdict": "PASS", "checks": {"suite": {}}})
+        self.state["regression_proof"] = {
+            "path": str(path),
+            "receipt_sha256": util.file_hash(path),
+            "source_revision": revision,
+            "verdict": "PASS",
+            "execution_context": {"test_role_policy": regression.role_policy.VERSION},
+        }
+        with patch.object(regression.schedule, "proof_intact", return_value=True):
+            self.assertFalse(regression.complete(self.state, revision, require_changed_code=False))
+            self.state["regression_proof"]["execution_context"]["local_only"] = ["review/findings.json"]
+            self.assertTrue(regression.complete(self.state, revision, require_changed_code=False))
+            self.state["regression_proof"]["execution_context"] = "invalid"
+            self.assertFalse(regression.complete(self.state, revision, require_changed_code=False))
+
+    def _replay_delivery(self, command):
+        revision = scope.snapshot(self.root, self.state)["revision"]
+        return check_replay.replay(
+            [{"command": command, "exit_code": 0, "evidence_ref": "event:test"}],
+            self.root,
+            self.run,
+            {"stage": "tester", "source_revision": revision},
+            partial(verify.scratch_run, expected_source_revision=revision),
+            approved_state=self.state,
+        )
+
+    def test_clean_replay_cannot_pass_by_reading_an_undelivered_report(self):
+        report, original = self._complete_first_turn_review()
+        self._start_second_turn_fix()
+        (self.root / "test_app.py").write_text(
+            "from pathlib import Path\nassert Path('review/findings.json').is_file()\n"
+        )
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertNotIn("review/findings.json", self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines())
+        with self.assertRaisesRegex(check_replay.ReportedCheckFailure, "exited 1"):
+            self._replay_delivery("python3 test_app.py")
+        self.assertEqual("PASS", self._replay_delivery("test -f app.py && test ! -e review/findings.json")["verdict"])
+        self.assertEqual(original, report.read_bytes())
+
+    def test_replay_preserves_approved_report_and_unrelated_untracked_source(self):
+        report, original = self._complete_first_turn_review("notes/audit.txt")
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py", "notes"))
+        (self.root / "other.txt").write_text("still source\n")
+        self.assertEqual("PASS", self._replay_delivery("test -s notes/audit.txt && test -f other.txt")["verdict"])
+        self.assertEqual(original, report.read_bytes())
+
+    def test_regression_proof_checks_the_deliverable_before_committing(self):
+        report, original = self._complete_first_turn_review("notes/audit.txt")
+        self._start_second_turn_fix()
+        (self.root / "app.py").write_text(
+            "from pathlib import Path\ndef fixed():\n    return Path('notes/audit.txt').exists()\n"
+        )
+        (self.root / "test_app.py").write_text(
+            "import unittest\nimport app\nclass Fix(unittest.TestCase):\n"
+            "    def test_fix(self):\n        self.assertTrue(app.fixed())\n"
+        )
+        self.state["settings"]["regression"] = {"test_command": "python3 -m unittest discover"}
+        self.state["next_stage"] = "tester"
+        proof = regression.prove(self.state, self.root, self.run, all_due=True)
+        self.assertEqual(1, proof["checks"]["suite_on_candidate"]["exit_code"], proof["checks"])
+        self.assertNotIn("notes/audit.txt", proof["source_files"])
+        self.assertEqual(original, report.read_bytes())
+
     def test_two_turn_review_then_fix_keeps_authenticated_report_local_through_final_delivery(self):
         report, report_bytes = self._complete_first_turn_review()
         expected_mode = stat.S_IMODE(report.lstat().st_mode)
@@ -1361,6 +1484,7 @@ class AtomicDeliveryTests(unittest.TestCase):
             ["git", "-C", str(self.root), "show", "HEAD:review/findings.json"], capture_output=True, check=True
         ).stdout
         self.assertEqual(old_bytes, committed_blob)
+        self.assertEqual("PASS", self._replay_delivery("git diff --exit-code HEAD -- review/findings.json")["verdict"])
         self.assertEqual(new_bytes, report.read_bytes())
         self.assertEqual("", self.git("diff", "--cached", "--name-only"))
         self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
