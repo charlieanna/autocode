@@ -515,6 +515,11 @@ class ReportCheckClaimTests(unittest.TestCase):
                 self.assertEqual([], self.check("tester", report, self.state([("C3", C3)])))
 
     def test_delivered_sphinx_page_linked_from_toctree_needs_reference_check(self):
+        sphinx_bin = self.root / ".venv/bin/sphinx-build"
+        sphinx_bin.parent.mkdir(parents=True, exist_ok=True)
+        sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
+        sphinx_bin.chmod(0o755)
+        (self.root / ".venv/bin/python").symlink_to(sys.executable)
         page = "docs/usage/json.rst"
         source = self.root / page
         source.parent.mkdir(parents=True)
@@ -545,6 +550,11 @@ class ReportCheckClaimTests(unittest.TestCase):
         # resolve nor names the .rst path must still acquire the reference comparison when
         # the changed Sphinx page carries cross-references. On the original code this PASS
         # slips through unchecked.
+        sphinx_bin = self.root / ".venv/bin/sphinx-build"
+        sphinx_bin.parent.mkdir(parents=True, exist_ok=True)
+        sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
+        sphinx_bin.chmod(0o755)
+        (self.root / ".venv/bin/python").symlink_to(sys.executable)
         page = "docs/usage/json.rst"
         source = self.root / page
         source.parent.mkdir(parents=True)
@@ -596,6 +606,66 @@ class ReportCheckClaimTests(unittest.TestCase):
         source.write_text("JSON usage\n==========\n\nSee :func:`semver.dumps_version`.\n")
         code_state = self.state([("C1", "The CLI prints the version as JSON.")], changed_files=[page])
         self.assertEqual([], self.check("tester", tester_report("C1", "python -m pytest -q"), code_state))
+
+    def test_inferred_sphinx_check_falls_back_to_unverified_when_sphinx_is_not_installed(self):
+        # Live more-itertools-subfactorial (2026-12-16): docs/api.rst added `.. autofunction:: subfactorial`
+        # under a criterion that did not claim references resolve, in an environment with no sphinx-build
+        # or sphinx package installed. Refusing the PASS trapped the run in an impossible loop.
+        page = "docs/api.rst"
+        source = self.root / page
+        source.parent.mkdir(parents=True)
+        source.write_text("API\n===\n\n.. autofunction:: derangements\n.. autofunction:: subfactorial\n")
+        (self.root / "docs/conf.py").write_text("project = 'Example'\n")
+        criterion = "docs/api.rst lists .. autofunction:: subfactorial directly after .. autofunction:: derangements."
+        state = self.state([("AC8", criterion)], changed_files=[page])
+        report = tester_report("AC8", f"{sys.executable} -m pytest -q")
+
+        with (
+            mock.patch.dict(os.environ, {"PATH": ""}, clear=False),
+            mock.patch("importlib.util.find_spec", return_value=None),
+        ):
+            ctx = claim_evidence.context(state, self.root, self.run)
+            self.assertFalse(ctx["sphinx_available"])
+            problems, rows = claim_evidence.judge("tester", report, ctx)
+            self.assertEqual([], problems)
+            self.assertEqual(1, len(rows))
+            self.assertEqual("unverified", rows[0]["status"])
+            self.assertIn("not installed", rows[0]["reason"])
+            record = {}
+            self.assertEqual([], claim_evidence.tester_problems(state, report, record))
+            self.assertEqual("unverified", record["claim_checks"][0]["status"])
+
+            # Control 1: an explicit "references resolve" criterion is still refused even without Sphinx.
+            explicit_state = self.state([("C3", C3)], changed_files=[page])
+            explicit_errors = claim_evidence.judge(
+                "tester",
+                tester_report("C3", f"{sys.executable} -m pytest -q"),
+                claim_evidence.context(explicit_state, self.root, self.run),
+            )[0]
+            self.assertEqual(1, len(explicit_errors), explicit_errors)
+
+            # Control 2: a cited comparison with new diagnostics is still refused even without Sphinx on PATH.
+            write_comparison(self.root, "api-links.json", base=BASE, new_diagnostics=NEW_WARNINGS)
+            compared_errors = self.check(
+                "tester",
+                tester_report("AC8", COMPARED_BUILD, refs=[".autocode/evidence/api-links.json"]),
+                state,
+            )
+            self.assertEqual(1, len(compared_errors), compared_errors)
+            self.assertIn(NEW_WARNINGS[0], compared_errors[0])
+
+            # Control 3: once sphinx-build exists in the project's .venv (even if symlinked to sys.executable),
+            # the strict refusal is enforced again.
+            (self.root / ".venv/bin").mkdir(parents=True)
+            (self.root / ".venv/bin/python").symlink_to(sys.executable)
+            sphinx_bin = self.root / ".venv/bin/sphinx-build"
+            sphinx_bin.write_text("#!/bin/sh\nexit 0\n")
+            sphinx_bin.chmod(0o755)
+            ctx_with_sphinx = claim_evidence.context(state, self.root, self.run)
+            self.assertTrue(ctx_with_sphinx["sphinx_available"])
+            enforced = claim_evidence.judge("tester", report, ctx_with_sphinx)[0]
+            self.assertEqual(1, len(enforced), enforced)
+            self.assertIn("--reference-doc docs/api.rst", enforced[0])
 
     def proof_state(self, criterion, suite_exit):
         """A run whose current PASS proof recorded the suite command and its exit code on the candidate."""
@@ -894,6 +964,60 @@ class CompareBaseCaptureTests(unittest.TestCase):
             text=True,
             timeout=120,
         )
+
+    def test_scoped_sphinx_reference_comparison_uses_relocated_scratch_directory(self):
+        # _reference_comparison previously passed dir=top/.autocode/scratch instead of the relocated
+        # scratch directory created by scratch_location.relocate, failing with FileNotFoundError whenever
+        # workspace/.autocode/scratch did not pre-exist.
+        import autocode_reference_diagnostics as reference_diagnostics
+
+        self.checker = ""
+        root = self.repository("base\n", "base\n")
+        (root / "docs").mkdir()
+        (root / "docs/conf.py").write_text("project = 'Fixture'\n")
+        doc = "docs/usage.rst"
+        (root / doc).write_text("Title\n=====\n\n:py:func:`pkg.current`\n")
+        git(root, "add", "docs")
+        git(root, "commit", "-qm", "documentation")
+        evidence = root / ".autocode/evidence"
+        evidence.mkdir(parents=True)
+        self.assertFalse((root / ".autocode/scratch").exists())
+        executable_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, executable_dir)
+        executable = executable_dir / "sphinx-build"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, re, sys\n"
+            "path = pathlib.Path('docs/usage.rst').resolve()\n"
+            "out = pathlib.Path(sys.argv[-1])\n"
+            "out.mkdir(parents=True)\n"
+            "targets = re.findall(r':py:func:`([^`]+)`', path.read_text())\n"
+            "out.joinpath('usage.html').write_text('<a href=\"api.html\"><code class=\"xref py py-func\">pkg.current</code></a>')\n"
+            "print('Running Sphinx v7.0.1')\n"
+            "bad = [item for item in targets if item != 'pkg.current']\n"
+            "for item in bad:\n"
+            "    print(f'{path}:5: WARNING: py:func reference target not found: {item}')\n"
+            "print(f'build finished with problems, {len(bad)} warnings.' if bad else 'build succeeded.')\n"
+            "raise SystemExit(bool(bad))\n"
+        )
+        executable.chmod(0o755)
+        command = [
+            str(executable),
+            "-E",
+            "-a",
+            "-n",
+            "-W",
+            "--keep-going",
+            "-b",
+            "html",
+            "docs",
+            ".autocode/scratch/out",
+        ]
+        receipt = comparison.compare(command, "HEAD", root, evidence / "relocated.json", reference_docs=[doc])
+        self.assertEqual(0, receipt["candidate_exit_code"])
+        self.assertEqual([], receipt["new_diagnostics"])
+        self.assertTrue(reference_diagnostics.sensitivity_passed(receipt, root))
+        self.assertFalse((root / ".autocode/scratch").exists())
 
     def test_timeout_retains_attempt_and_removes_base_copy_without_running_candidate(self):
         self.assertTrue(hasattr(comparison, "captured_process"), "comparison must own and bound its checker")

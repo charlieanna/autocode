@@ -22,7 +22,6 @@ import io
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -139,7 +138,7 @@ def compare(
             raise ValueError("Reference comparison needs an ordinary project scratch directory")
         scratch.mkdir(parents=True, exist_ok=True)
         return _reference_comparison(
-            command, top, base_revision, base_log, candidate_log, docs, deadline, expected_source
+            command, top, base_revision, base_log, candidate_log, docs, deadline, expected_source, scratch=scratch
         )
     scratch.mkdir(parents=True, exist_ok=True)
     copy = Path(tempfile.mkdtemp(prefix="compare-base-", dir=scratch))
@@ -210,7 +209,7 @@ def _reference_copy(workspace, tree, source, inventory):
         raise ValueError("Reference comparison copy differs from its pinned source")
 
 
-def _reference_comparison(command, top, base, base_log, candidate_log, docs, deadline, expected_source):
+def _reference_comparison(command, top, base, base_log, candidate_log, docs, deadline, expected_source, *, scratch):
     control_log = candidate_log.with_suffix(".control.log")
     if control_log.exists() or control_log.is_symlink():
         raise FileExistsError("Reference control log already exists")
@@ -227,7 +226,7 @@ def _reference_comparison(command, top, base, base_log, candidate_log, docs, dea
         raise ValueError(str(error)) from error
     if source_snapshot.unbound_symlinks(top, inventory, lambda: _git(top, "ls-files", "-z").split("\0")):
         raise ValueError("Reference comparison source has an unbound link")
-    root = Path(tempfile.mkdtemp(prefix="compare-references-", dir=top / ".autocode/scratch"))
+    root = Path(tempfile.mkdtemp(prefix="compare-references-", dir=scratch))
     base_tree = root / "base"
     base_tree.mkdir()
     candidate, control = root / "candidate", root / "control"
@@ -265,4 +264,4 @@ def _reference_comparison(command, top, base, base_log, candidate_log, docs, dea
         raise
     finally:
         if not uncertain:
-            shutil.rmtree(root)
+            scratch_location.remove_dir(root, ignore_errors=True)

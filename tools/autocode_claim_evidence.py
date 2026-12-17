@@ -88,6 +88,30 @@ _NEGATION = re.compile(
 _IDENT = re.compile(r"[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.[A-Za-z0-9]+|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+")
 
 
+def _candidate_pythons(state: RunState) -> list[str]:
+    options = (state.get("settings") or {}).get("regression") or {}
+    found: list[str] = []
+    if isinstance(options.get("python"), str) and options["python"].strip():
+        found.append(options["python"].strip())
+    proof_python = ((state.get("regression_proof") or {}).get("framework") or {}).get("python")
+    if isinstance(proof_python, str) and proof_python.strip():
+        found.append(proof_python.strip())
+    for key in ("test_command", "regression_command"):
+        command = options.get(key)
+        if not isinstance(command, str) or not command.strip():
+            continue
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            continue
+        index = 1 if words and Path(words[0]).name == "env" else 0
+        while index < len(words) and "=" in words[index] and not words[index].startswith("-"):
+            index += 1
+        if index < len(words) and reference_diagnostics._PYTHON.fullmatch(Path(words[index]).name):
+            found.append(words[index])
+    return found
+
+
 def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[str, Any]:
     """What the judge reads from a run: approved criterion texts, the run's base and evidence folders."""
     contract = (state.get("goal_contract") or {}).get("body") or {}
@@ -98,6 +122,9 @@ def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[st
         if isinstance(row, dict) and row.get("id")
     }
     documents = reference_diagnostics.linked_sphinx_documents(workspace, criteria, state.get("changed_files"))
+    sphinx_ready = (
+        reference_diagnostics.sphinx_available(workspace, pythons=_candidate_pythons(state)) if documents else None
+    )
     run_dir = run_dir or state.get("run_dir")
     base = state.get("base_commit")
     if not base and workspace and (documents or any(reference_claim(text) for text in criteria.values())):
@@ -109,6 +136,7 @@ def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[st
         "workspace": str(workspace or ""),
         "criteria": criteria,
         "linked_sphinx_documents": documents,
+        **({"sphinx_available": sphinx_ready} if sphinx_ready is not None else {}),
         "base_commit": base or "",
         "source_revision": record.get("source_revision") if isinstance(record, dict) else None,
         "evidence_dirs": evidence_dirs(workspace, run_dir),
@@ -511,6 +539,22 @@ def reference_claims(report: dict, claim_context: dict) -> tuple[list[str], list
             check = "sphinx-build -E -a -n -W --keep-going -b html SOURCE .autocode/scratch/REFERENCE-HTML"
         comparisons, single = _cited_observations(result.get("evidence_refs") or [], checks, claim_context)
         if not comparisons:
+            if linked and not reference_claim(text) and claim_context.get("sphinx_available") is False:
+                rows.append(
+                    {
+                        "source": "criterion_results",
+                        "id": cid,
+                        "claim": text,
+                        "observation": "",
+                        "status": UNVERIFIED,
+                        "reason": (
+                            f"{subject}, but Sphinx (`sphinx-build` or `python -m sphinx`) is not installed in this "
+                            "environment, so AutoCode could not run the base-versus-candidate reference comparison; "
+                            "reference resolution remains unverified."
+                        ),
+                    }
+                )
+                continue
             cited = ", ".join(f"`{item}`" for item in dict.fromkeys(single)) or "no observation"
             problems.append(
                 f"{subject}, but a single run cannot show what the change added. Its PASS cites {cited}. "

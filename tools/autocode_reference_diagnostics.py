@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import os
 import re
 import secrets
+import shutil
+import subprocess
+import sys
 from collections import Counter, deque
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
+
+try:
+    from . import autocode_scratch_location as scratch_location
+except ImportError:
+    import autocode_scratch_location as scratch_location
 
 _PYTHON = re.compile(r"python(?:[23](?:\.\d+)?)?(?:\.exe)?", re.IGNORECASE)
 _ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -88,6 +98,61 @@ def _has_cross_references(doc: Path) -> bool:
     except (OSError, ValueError):
         return False
     return bool(_PYTHON_ROLE.search(text) or _SECTION_ROLE.search(text))
+
+
+def sphinx_available(workspace, *, pythons=()) -> bool:
+    """Whether ``sphinx-build`` or ``python -m sphinx`` is available without installing anything."""
+    if shutil.which("sphinx-build") or shutil.which("sphinx-build.exe"):
+        return True
+    candidates: list[Path] = []
+    for raw in pythons:
+        if isinstance(raw, (str, Path)) and str(raw).strip():
+            path = Path(raw)
+            if not path.is_absolute():
+                resolved = shutil.which(str(raw))
+                if resolved:
+                    candidates.append(Path(resolved))
+            elif path.is_file():
+                candidates.append(path)
+    if workspace:
+        ws = Path(workspace)
+        for rel in (".venv/bin/python", ".venv/Scripts/python.exe", "venv/bin/python", "venv/Scripts/python.exe"):
+            candidate = ws / rel
+            if candidate.is_file():
+                candidates.append(candidate)
+    if sys.executable:
+        candidates.append(Path(sys.executable))
+    seen: set[str] = set()
+    current_python = os.path.normpath(os.path.abspath(sys.executable)) if sys.executable else None
+    for exe in candidates:
+        normalized = os.path.normpath(os.path.abspath(str(exe)))
+        if normalized in seen or not exe.is_file():
+            continue
+        seen.add(normalized)
+        for tool_name in ("sphinx-build", "sphinx-build.exe"):
+            sibling = Path(normalized).parent / tool_name
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return True
+        if current_python is not None and normalized == current_python:
+            if importlib.util.find_spec("sphinx") is not None:
+                return True
+            continue
+        try:
+            probe = subprocess.run(
+                [
+                    normalized,
+                    "-B",
+                    "-c",
+                    "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sphinx') else 1)",
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
+            return True
+    return False
 
 
 def _sphinx(command: object) -> bool:
@@ -273,7 +338,8 @@ def sensitivity_passed(receipt: dict, workspace: Path) -> bool:
         rows = proof["controls"]
         scope = sphinx_scope(receipt["command"], proof["documents"])
         control_root = Path(proof["control_root"])
-        if not control_root.is_absolute() or not control_root.is_relative_to(owned / "scratch"):
+        allowed_scratch = (owned / "scratch", scratch_location.relocate(owned / "scratch"))
+        if not control_root.is_absolute() or not any(control_root.is_relative_to(base) for base in allowed_scratch):
             return False
         if not rows or {row["document"] for row in rows} != set(scope):
             return False
