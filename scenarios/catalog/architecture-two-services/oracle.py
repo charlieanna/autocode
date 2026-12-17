@@ -497,6 +497,29 @@ def check(project, scenario):
         wiring_errors.append(msg)
     else:
         for cid in ("link-service", "analytics-service"):
+            # Analytics may call the link API, never its internals. Redirects cannot depend on analytics.
+            forbidden = (
+                r"analytics\b"
+                if cid == "link-service"
+                else r"link(?:[- ]service)?(?:'s)?\s+(?:internal\s+)?(?:database|db|tables?|internals?)\b"
+            )
+            description = by_id[cid].get("description")
+            if isinstance(description, str):
+                text = description.casefold().replace("’", "'")
+                for clause in re.split(r"[,;.]|\b(?:but|however)\b", text):
+                    action = re.search(
+                        r"\b(?:call|contact|wait|read|writ|quer|access|import|depend)\w*\s+"
+                        r"(?:(?:to|on|from|for|the|directly)\s+)*" + forbidden,
+                        clause,
+                    )
+                    if not action or re.search(
+                        r"(?:\b(?:no|never|not|cannot|without)|n't)\b", clause[: action.start()]
+                    ):
+                        continue
+                    if not re.search(
+                        r"\b(?:is|are) (?:forbidden|prohibited|disallowed|not allowed)\b", clause[action.end() :]
+                    ):
+                        wiring_errors.append(f"{cid}: description violates service isolation: {clause.strip()}")
             rt = by_id[cid].get("runtime")
             if not isinstance(rt, dict):
                 msg = f"{cid}: missing runtime object"

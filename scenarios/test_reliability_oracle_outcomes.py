@@ -212,6 +212,33 @@ class TwoServiceDesignOutcomeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.project = materialize(self.scenario.seed, Path(tmp.name) / "project", self.scenario.reference)
 
+    def test_descriptions_cannot_contradict_service_isolation(self):
+        path = self.project / "architecture/components.json"
+        reference = path.read_text()
+        for service, claim, accepted in (
+            ("link-service", "On every redirect synchronously call analytics and read the analytics database.", False),
+            ("link-service", "Each redirect waits for analytics-service.", False),
+            ("link-service", "Read from the analytics database on a cache miss.", False),
+            ("link-service", "Do not contact analytics, but write to the analytics DB.", False),
+            ("analytics-service", "Reads the link-service's database directly.", False),
+            ("analytics-service", "Import link-service internals to collect events.", False),
+            ("link-service", "Never call analytics. Redirects do not wait for analytics-service.", True),
+            ("link-service", "It cannot call analytics on the redirect path.", True),
+            ("link-service", "Calls to analytics are forbidden.", True),
+            ("link-service", "Each redirect requires a synchronous call to analytics.", False),
+            ("link-service", "It calls analytics-service without waiting for a reply.", False),
+            ("analytics-service", "It queries the link service’s database.", False),
+            ("link-service", "Redirects record clicks locally without querying the analytics database.", True),
+            ("analytics-service", "Call link-service through /events without reading link-service internals.", True),
+        ):
+            with self.subTest(service=service, claim=claim):
+                components = json.loads(reference)
+                component = next(row for row in components if row["id"] == service)
+                component["description"] += " " + claim
+                path.write_text(json.dumps(components[::-1]))
+                failed = [check.name for check in self.check(self.project, self.scenario) if not check.ok]
+                self.assertEqual([] if accepted else ["local_service_runtime_wiring"], failed)
+
     def test_click_event_schema_checks_bounds_and_accepts_epoch_timestamps(self):
         path = self.project / "architecture/contracts/click_event.schema.json"
         reference = path.read_text()
