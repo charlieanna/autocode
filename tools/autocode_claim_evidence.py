@@ -48,16 +48,20 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_evidence_events as event_log
+    from . import autocode_package_scope as package_scope
     from . import autocode_receipt_auth as receipt_auth
     from . import autocode_reference_diagnostics as reference_diagnostics
     from . import autocode_run_base as run_base
+    from . import autocode_test_environment as test_environment
     from . import autocode_util as util
     from . import autocode_verification_commands as verification_commands
 except ImportError:
     import autocode_evidence_events as event_log
+    import autocode_package_scope as package_scope
     import autocode_receipt_auth as receipt_auth
     import autocode_reference_diagnostics as reference_diagnostics
     import autocode_run_base as run_base
+    import autocode_test_environment as test_environment
     import autocode_util as util
     import autocode_verification_commands as verification_commands
 
@@ -88,6 +92,85 @@ _NEGATION = re.compile(
 _IDENT = re.compile(r"[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.[A-Za-z0-9]+|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+")
 
 
+def _command_executable(workspace, command: str) -> Path | None:
+    base = Path(workspace) if workspace else None
+    inner = command
+    if (entered := package_scope.entered(command)) is not None:
+        package, inner = entered
+        base = (base / package) if base is not None else Path(package)
+    try:
+        words = shlex.split(inner)
+    except ValueError:
+        return None
+    index = 0
+    if words and Path(words[0]).name == "env":
+        index = 1
+        while index < len(words):
+            word = words[index]
+            if word == "--":
+                index += 1
+                break
+            if word in ("-u", "--unset", "-C", "--chdir", "-S"):
+                index += 2
+                continue
+            if word.startswith("-"):
+                index += 1
+                continue
+            if "=" in word:
+                index += 1
+                continue
+            break
+    else:
+        while index < len(words) and "=" in words[index] and not words[index].startswith("-"):
+            index += 1
+    if index >= len(words):
+        return None
+    return reference_diagnostics._resolve_candidate(words[index], base)
+
+
+def _sphinx_probe_inputs(state: RunState, workspace) -> tuple[list[Path], list[str], list[Path]]:
+    settings = state.get("settings") or {}
+    options = settings.get("regression") or {}
+    project = state.get("project_workspace")
+    bases: list[Path] = []
+    for seed in (workspace, project):
+        if seed and Path(seed).is_dir():
+            path = Path(seed)
+            if path not in bases:
+                bases.append(path)
+    roots: list[Path] = []
+    pythons: list[str] = []
+    tool_dirs: list[Path] = []
+    for base in bases:
+        roots.extend(test_environment.dependency_roots(base))
+        if rec := test_environment.recorded_python(settings, base):
+            pythons.append(rec)
+    if isinstance(options.get("python"), str) and options["python"].strip():
+        pythons.append(options["python"].strip())
+    proof_python = ((state.get("regression_proof") or {}).get("framework") or {}).get("python")
+    if isinstance(proof_python, str) and proof_python.strip():
+        pythons.append(proof_python.strip())
+    protected = settings.get("protected_tests")
+    commands = [
+        options.get("test_command"),
+        options.get("regression_command"),
+        protected.get("command") if isinstance(protected, dict) else None,
+    ]
+    for command in commands:
+        if not isinstance(command, str) or not command.strip():
+            continue
+        for base in bases:
+            if py := test_environment.python_for_test_command(base, command):
+                pythons.append(py)
+            exe = _command_executable(base, command)
+            if exe is not None and exe.is_file():
+                if reference_diagnostics._PYTHON.fullmatch(exe.name):
+                    pythons.append(str(exe))
+                else:
+                    tool_dirs.append(exe.parent)
+    return roots, pythons, tool_dirs
+
+
 def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[str, Any]:
     """What the judge reads from a run: approved criterion texts, the run's base and evidence folders."""
     contract = (state.get("goal_contract") or {}).get("body") or {}
@@ -98,6 +181,13 @@ def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[st
         if isinstance(row, dict) and row.get("id")
     }
     documents = reference_diagnostics.linked_sphinx_documents(workspace, criteria, state.get("changed_files"))
+    if documents:
+        roots, pythons, tool_dirs = _sphinx_probe_inputs(state, workspace)
+        sphinx_ready: bool | None = reference_diagnostics.sphinx_available(
+            workspace, roots=roots, pythons=pythons, tool_dirs=tool_dirs
+        )
+    else:
+        sphinx_ready = None
     run_dir = run_dir or state.get("run_dir")
     base = state.get("base_commit")
     if not base and workspace and (documents or any(reference_claim(text) for text in criteria.values())):
@@ -109,6 +199,7 @@ def context(state: RunState, workspace, run_dir=None, *, record=None) -> dict[st
         "workspace": str(workspace or ""),
         "criteria": criteria,
         "linked_sphinx_documents": documents,
+        **({"sphinx_available": sphinx_ready} if sphinx_ready is not None else {}),
         "base_commit": base or "",
         "source_revision": record.get("source_revision") if isinstance(record, dict) else None,
         "evidence_dirs": evidence_dirs(workspace, run_dir),
@@ -511,6 +602,22 @@ def reference_claims(report: dict, claim_context: dict) -> tuple[list[str], list
             check = "sphinx-build -E -a -n -W --keep-going -b html SOURCE .autocode/scratch/REFERENCE-HTML"
         comparisons, single = _cited_observations(result.get("evidence_refs") or [], checks, claim_context)
         if not comparisons:
+            if linked and not reference_claim(text) and claim_context.get("sphinx_available") is False:
+                rows.append(
+                    {
+                        "source": "criterion_results",
+                        "id": cid,
+                        "claim": text,
+                        "observation": "",
+                        "status": UNVERIFIED,
+                        "reason": (
+                            f"{subject}, but Sphinx (`sphinx-build` or `python -m sphinx`) is not installed in this "
+                            "environment, so AutoCode could not run the base-versus-candidate reference comparison; "
+                            "reference resolution remains unverified."
+                        ),
+                    }
+                )
+                continue
             cited = ", ".join(f"`{item}`" for item in dict.fromkeys(single)) or "no observation"
             problems.append(
                 f"{subject}, but a single run cannot show what the change added. Its PASS cites {cited}. "
