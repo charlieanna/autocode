@@ -216,6 +216,54 @@ class ToolShellTests(unittest.TestCase):
                 shell.environment(runtime, scratch, "control", {"PATH": "/bin"}, None, aliases=[group])
             self.assertFalse(any(scratch.iterdir()))
 
+    def test_rustup_fallback_settings_accepts_regular_file_and_rejects_unsafe_paths(self):
+        etc = self.root / "etc/rustup"
+        etc.mkdir(parents=True)
+        fallback = etc / "settings.toml"
+        fallback.write_text('default_toolchain = "stable"\n')
+        wrong_name = etc / "other.toml"
+        wrong_name.write_text('default_toolchain = "stable"\n')
+        sym_dir = self.root / "sym-dir"
+        sym_dir.mkdir()
+        sym = sym_dir / "settings.toml"
+        sym.symlink_to(fallback)
+        hard_dir = self.root / "hard-dir"
+        hard_dir.mkdir()
+        hard_src = self.root / "secret.toml"
+        hard_src.write_text("secret\n")
+        hard = hard_dir / "settings.toml"
+        os.link(hard_src, hard)
+        huge_dir = self.root / "huge-dir"
+        huge_dir.mkdir()
+        huge = huge_dir / "settings.toml"
+        huge.write_bytes(b"x" * (1024 * 1024 + 1))
+        runtime = {"path": str(self.binary), "alias": str(self.root / "shell-bin/bash")}
+        scratch = self.root / "scratch-ok"
+        scratch.mkdir()
+        safe = shell.environment(
+            runtime, scratch, "control", {}, None, {"RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS": str(fallback)}
+        )
+        self.assertEqual(str(fallback), safe["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"])
+        bad_paths = (
+            "settings.toml",
+            str(self.root / "missing/settings.toml"),
+            str(wrong_name),
+            str(sym),
+            str(hard),
+            str(huge),
+            f"{etc}/../rustup/settings.toml",
+            f"{fallback}\nEXTRA=1",
+            f"{fallback}\0bad",
+        )
+        for index, bad in enumerate(bad_paths):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "rustup settings"):
+                s = self.root / f"scratch-bad-{index}"
+                s.mkdir()
+                try:
+                    shell.environment(runtime, s, "control", {}, None, {"RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS": bad})
+                finally:
+                    self.assertFalse(any(s.iterdir()))
+
     def test_selecting_bash_preserves_every_other_tools_path_precedence(self):
         selected = self.root / "selected/bin"
         selected.mkdir(parents=True)

@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -167,6 +168,114 @@ def _python_executable(tool):
     return executable
 
 
+_RUSTUP_WRAPPER_SHEBANGS = ("#!/bin/bash", "#!/bin/sh")
+_RUSTUP_WRAPPER_WORD = r'(?:"[^"$`\\\x00-\x1f]+"|\'[^\'\x00-\x1f]+\'|[A-Za-z0-9_./:@+-]+)'
+_RUSTUP_WRAPPER_LINE = re.compile(
+    rf"^(?:RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=(?P<settings>{_RUSTUP_WRAPPER_WORD})[ \t]+)?"
+    rf'exec[ \t]+(?P<target>{_RUSTUP_WRAPPER_WORD})[ \t]+"\$@"$',
+    re.ASCII,
+)
+
+
+def _unquote_wrapper_word(word: str) -> str:
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in ('"', "'"):
+        return word[1:-1]
+    return word
+
+
+def _path_touches_root(path: Path, root: Path) -> bool:
+    """True when ``path``, any of its symlink hops, or its nearest existing ancestor touches ``root``."""
+    if not path.is_absolute() or any(part in (".", "..") for part in path.parts):
+        return True
+    if path.is_relative_to(root):
+        return True
+    try:
+        hops = _symlink_hops(path)
+    except (OSError, RuntimeError):
+        return True
+    for link, target in hops:
+        link_path = Path(link)
+        if link_path.is_relative_to(root):
+            return True
+        step = (link_path.parent / target) if not Path(target).is_absolute() else Path(target)
+        norm_step = Path(os.path.normpath(str(step)))
+        if norm_step.is_relative_to(root):
+            return True
+        anc = norm_step
+        while not anc.exists() and anc != anc.parent:
+            anc = anc.parent
+        try:
+            if anc.resolve(strict=True).is_relative_to(root):
+                return True
+        except OSError:
+            return True
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    try:
+        return cur.resolve(strict=True).is_relative_to(root)
+    except OSError:
+        return True
+
+
+def _rustup_exec_wrapper(tool: Path, root: Path) -> tuple[Path, Path, tuple[Path, Path] | None] | None:
+    """Statically resolve a Homebrew-style rustup exec wrapper without running it.
+
+    Homebrew's rustup package installs 2-line ``#!/bin/bash`` wrappers in ``bin/`` that set
+    ``RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS`` and ``exec`` the native rustup proxy in
+    ``libexec/bin/``. Never trust a workspace-local wrapper or any shell command beyond that exact form.
+    """
+    if tool.is_relative_to(root):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tool, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_size > 4096:
+                return None
+            raw = stream.read(4097)
+    except OSError:
+        return None
+    if len(raw) > 4096 or not raw.startswith(b"#!") or any(b < 0x20 and b not in (0x09, 0x0A) for b in raw):
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = [line for line in text.split("\n") if line != ""]
+    if len(lines) != 2 or lines[0] not in _RUSTUP_WRAPPER_SHEBANGS:
+        return None
+    match = _RUSTUP_WRAPPER_LINE.fullmatch(lines[1])
+    if match is None:
+        return None
+    target_path = Path(_unquote_wrapper_word(match.group("target")))
+    if target_path.name != tool.name or _path_touches_root(target_path, root):
+        return None
+    try:
+        proxy = target_path.resolve(strict=True)
+    except OSError:
+        return None
+    if proxy.is_relative_to(root) or not proxy.is_file() or not _rustup_proxy(proxy):
+        return None
+    fallback: tuple[Path, Path] | None = None
+    raw_settings = match.group("settings")
+    if raw_settings:
+        settings_path = Path(_unquote_wrapper_word(raw_settings))
+        if settings_path.name != "settings.toml" or _path_touches_root(settings_path, root):
+            return None
+        if settings_path.exists() or settings_path.is_symlink():
+            try:
+                tool_shell.read_rustup_settings_file(settings_path, allow_missing=False)
+                resolved_settings = settings_path.resolve(strict=True)
+            except (OSError, ValueError):
+                return None
+            if resolved_settings.is_relative_to(root):
+                return None
+            fallback = (settings_path, resolved_settings)
+    return target_path, proxy, fallback
+
+
 def _rustup_proxy(tool):
     """Whether this cargo is rustup's proxy: a link to rustup (macOS Homebrew) or a hard link of it (Linux)."""
     if tool.name.startswith("rustup"):
@@ -178,8 +287,8 @@ def _rustup_proxy(tool):
         return False
 
 
-def _rustup_aliases(original, proxy, search_path, original_path):
-    """Observe only same-inode proxy names, without granting their mutable paths."""
+def _rustup_aliases(original, proxy, search_path, original_path, *, root=None):
+    """Observe only same-inode proxy names (or wrappers targeting the same proxy), without granting mutable paths."""
     indexes = [index for index, item in enumerate(search_path.split(os.pathsep)) if Path(item) == original.parent]
     if not indexes:
         return []  # An absolute cargo outside PATH must not change PATH precedence.
@@ -190,9 +299,20 @@ def _rustup_aliases(original, proxy, search_path, original_path):
                 if count > 4096:
                     raise RuntimeError("Rustup proxy directory is too large to qualify safely")
                 try:
-                    if entry.is_file() and os.path.samefile(entry.path, proxy):
+                    if not entry.is_file():
+                        continue
+                    if os.path.samefile(entry.path, proxy):
                         names.append(entry.name)
-                except FileNotFoundError:
+                    elif root is not None:
+                        resolved_entry = Path(entry.path).resolve(strict=True)
+                        wrapped = _rustup_exec_wrapper(resolved_entry, root)
+                        if (
+                            wrapped is not None
+                            and os.path.samefile(wrapped[1], proxy)
+                            and entry.name == resolved_entry.name
+                        ):
+                            names.append(entry.name)
+                except OSError:
                     continue
     except OSError as error:
         raise RuntimeError("Cannot inspect selected rustup proxy aliases") from error
@@ -267,9 +387,22 @@ def discover(workspace, commands, environment):
                 probes.append(shlex.join([str(original), "--version"]))
                 continue
             if family == "cargo":
-                paths.update(_binary_dependencies(tool))
-                install = tool.parent.parent
-                if not (install / "lib/rustlib").is_dir() and _rustup_proxy(tool):
+                wrapped = _rustup_exec_wrapper(tool, root)
+                if wrapped is not None:
+                    target_link, proxy, fallback_pair = wrapped
+                    paths.update(_binary_dependencies(proxy))
+                    paths.add(tool)
+                    links.extend(hop for hop in _symlink_hops(target_link) if hop not in links)
+                    if fallback_pair is not None:
+                        fallback_path, resolved_fallback = fallback_pair
+                        paths.add(resolved_fallback)
+                        links.extend(hop for hop in _symlink_hops(fallback_path) if hop not in links)
+                        tool_environment["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"] = str(resolved_fallback)
+                else:
+                    proxy = tool
+                    paths.update(_binary_dependencies(tool))
+                install = proxy.parent.parent
+                if not (install / "lib/rustlib").is_dir() and _rustup_proxy(proxy):
                     # rustup's proxy runs a toolchain from RUSTUP_HOME. The contained HOME is the stage's scratch, so
                     # the proxy is told where the installed toolchains are, read-only; CARGO_HOME stays in that
                     # scratch, so no registry credential of the person's ~/.cargo is readable (#4017).
@@ -285,7 +418,9 @@ def discover(workspace, commands, environment):
                     tool_environment["RUSTUP_HOME"] = str(rustup_home)  # one of tool_shell.TOOL_VARIABLES
                     if "RUSTUP_TOOLCHAIN" in environment:
                         tool_environment["RUSTUP_TOOLCHAIN"] = environment["RUSTUP_TOOLCHAIN"]
-                    for group in _rustup_aliases(original, tool, search_path, original_path):
+                    for group in _rustup_aliases(
+                        original, proxy, search_path, original_path, root=root if wrapped is not None else None
+                    ):
                         if group not in aliases:
                             aliases.append(group)
                 else:

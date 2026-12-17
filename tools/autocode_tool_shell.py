@@ -77,18 +77,28 @@ def search_path(runtime: dict, path: str) -> str:
 
 # The selected toolchain may pass nonsecret Rustup or JDK selections; Rustup's home is
 # replaced with owned scratch metadata and read-only selected toolchains.
-TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "JAVA_HOME")
+TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS", "JAVA_HOME")
 
 
-def _rustup_settings(source):
-    """Read only a bounded regular settings file; never follow its final symlink."""
+def read_rustup_settings_file(path: Path, *, allow_missing: bool = False) -> bytes | None:
+    """Read only a bounded regular ``settings.toml`` file without following its final symlink."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         raise ValueError("Platform cannot safely read rustup settings")
+    raw = str(path)
+    if (
+        not path.is_absolute()
+        or path.name != "settings.toml"
+        or any(ord(ch) < 0x20 for ch in raw)
+        or any(part in (".", "..") for part in path.parts)
+    ):
+        raise ValueError("Selected rustup settings path is not a bounded regular settings.toml file")
     try:
-        descriptor = os.open(source / "settings.toml", os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        descriptor = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        return None
+        if allow_missing:
+            return None
+        raise ValueError("Selected rustup settings file is missing") from None
     except OSError as error:
         raise ValueError("Selected rustup settings cannot be read safely") from error
     with os.fdopen(descriptor, "rb") as stream:
@@ -99,6 +109,11 @@ def _rustup_settings(source):
     if len(data) > 1024 * 1024:
         raise ValueError("Selected rustup settings are not a bounded regular file")
     return data
+
+
+def _rustup_settings(source):
+    """Read only a bounded regular settings file; never follow its final symlink."""
+    return read_rustup_settings_file(source / "settings.toml", allow_missing=True)
 
 
 def _rustup_home(scratch, selected):
@@ -190,6 +205,8 @@ def environment(runtime, scratch, control_name, original, verification, tools=No
     for name, value in (tools or {}).items():
         if name not in TOOL_VARIABLES or not isinstance(value, str):
             raise ValueError(f"Unsupported toolchain variable for tool containment: {name}")
+        if name == "RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS":
+            read_rustup_settings_file(Path(value), allow_missing=False)
         safe[name] = _rustup_home(scratch, value) if name == "RUSTUP_HOME" else value
     if verification:
         safe["AUTOCODE_VERIFICATION_COPY"] = verification["manifest"]
