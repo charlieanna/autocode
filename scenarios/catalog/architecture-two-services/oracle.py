@@ -16,7 +16,7 @@ EXPECTED_PORTS = {"link-service": 8000, "analytics-service": 8001}
 EXPECTED_RUNTIME_DEPS = {"link-service": [], "analytics-service": ["link-service"]}
 EXPECTED_SERVICES = frozenset(EXPECTED_PORTS)
 EXPECTED_EDGES = frozenset({("analytics-service", "link-service")})
-CLICK_EVENT_FIELDS = ("code", "destination", "timestamp")
+CLICK_EVENT_FIELDS = {"code": ("string",), "destination": ("string",), "timestamp": ("string", "integer", "number")}
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 VAR_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -238,6 +238,17 @@ def _validate_contract_schema(path, name: str) -> tuple[bool, str]:
     bad_props = [f"{k!r} ({_json_type(v)})" for k, v in props.items() if not isinstance(v, dict)]
     if bad_props:
         return False, "contract schema properties must map field names to JSON Schema objects: " + ", ".join(bad_props)
+    for field, spec in [("contract", schema), *props.items()]:
+        if "additionalProperties" in spec and not isinstance(spec["additionalProperties"], (bool, dict)):
+            return False, f"{field}.additionalProperties must be a boolean or a schema"
+        for unit in ("Length", "Items", "Properties"):
+            lower, upper = "min" + unit, "max" + unit
+            for key in (lower, upper):
+                bound = spec.get(key, 0)
+                if not (type(bound) is int or isinstance(bound, float) and bound.is_integer()) or bound < 0:
+                    return False, f"{field}.{key} must be a nonnegative integer"
+            if lower in spec and upper in spec and spec[lower] > spec[upper]:
+                return False, f"{field}.{lower} exceeds {upper}"
     req, err = _str_list(schema.get("required"), "required", allow_empty=False)
     if err:
         return False, err
@@ -250,12 +261,12 @@ def _validate_contract_schema(path, name: str) -> tuple[bool, str]:
         if missing_props:
             return False, f"click_event schema missing properties: {missing_props}"
         bad_types = [
-            f"{field} (got {props[field].get('type')!r})"
-            for field in CLICK_EVENT_FIELDS
-            if props[field].get("type") != "string"
+            f"{field} must be {' or '.join(types)} (got {props[field].get('type')!r})"
+            for field, types in CLICK_EVENT_FIELDS.items()
+            if props[field].get("type") not in types
         ]
         if bad_types:
-            return False, "click_event fields must have type 'string': " + ", ".join(bad_types)
+            return False, "click_event: " + ", ".join(bad_types)
         missing_req = [field for field in CLICK_EVENT_FIELDS if field not in req]
         if missing_req:
             return False, f"click_event schema required must include: {missing_req}"
