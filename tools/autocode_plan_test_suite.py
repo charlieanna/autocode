@@ -947,6 +947,12 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
         or options.get("python")
         or test_environment.run_python(state, ws_path)
     )
+    plan_body = (
+        body
+        if isinstance(body, dict)
+        else ((state.get("goal_contract") or {}).get("body") if isinstance(state.get("goal_contract"), dict) else None)
+    )
+    extra_frameworks: list[Any] = []
     if framework is None and not command:
         detection: dict[str, Any] = {"base": base}
         if "package" in settings:
@@ -954,11 +960,62 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
         if options.get("test_root"):
             detection["test_root"] = options["test_root"]
         framework = verify.detect_framework(ws_path, python=python, **detection)
-        if framework is None and isinstance(body, dict) and not options.get("test_root"):
-            tests = planned_tests(body)
+        if (
+            not package_scope.of(settings)
+            and not options.get("test_root")
+            and not regression_command
+            and isinstance(plan_body, dict)
+        ):
+            detect = lambda directory: verify.detect_framework(directory, python=python)  # noqa: E731
+
+            def _runs_test(found, path: str) -> bool:
+                if found is None:
+                    return False
+                directory = getattr(found, "directory", None)
+                if directory and not package_scope.contains(directory, path):
+                    return False
+                if found.targeted([path]):
+                    return True
+                file_kind = kind(path)
+                return file_kind is not None and file_kind == RUNNER_KIND.get(found.name)
+
+            tests = suite_tests(plan_body)
             if tests:
-                detect = lambda directory: verify.detect_framework(directory, python=python)  # noqa: E731
-                framework = package_scope.enclosing(ws_path, tests, detect)
+                root_framework = framework
+                runs_any = lambda found, items=tests: any(_runs_test(found, path) for path in items)  # noqa: E731
+                chosen = (
+                    package_scope.for_tests(ws_path, root_framework, tests, detect, runs=runs_any) or root_framework
+                )
+                held = [path for path in tests if _runs_test(chosen, path)]
+                stray = [path for path in tests if not _runs_test(chosen, path)]
+                if stray:
+                    grouped: dict[str, list[str]] = {}
+                    for path in stray:
+                        projects = package_scope.projects_around(ws_path, str(PurePosixPath(path).parent))
+                        grouped.setdefault(projects[0] if projects else "", []).append(path)
+                    companions = []
+                    for project, group in sorted(grouped.items()):
+                        companion_fw = root_framework if not project else package_scope.detect(ws_path, project, detect)
+                        if companion_fw is not None and any(_runs_test(companion_fw, path) for path in group):
+                            companions.append(companion_fw)
+                    if held:
+                        runs_held = lambda found, items=held: any(_runs_test(found, path) for path in items)  # noqa: E731
+                        chosen = (
+                            package_scope.for_tests(ws_path, root_framework, held, detect, runs=runs_held)
+                            or root_framework
+                        )
+                    elif companions:
+                        chosen = companions.pop(0)
+                    own = getattr(chosen, "directory", None) or ""
+                    extra_frameworks = [fw for fw in companions if (getattr(fw, "directory", None) or "") != own]
+                framework = chosen
+            elif framework is None or not package_scope.is_project(ws_path):
+                paths = _planned(plan_body)
+                code_paths = [path for path in paths if test_results.is_code_path(path)] or paths
+                if code_paths:
+                    nested = package_scope.enclosing(ws_path, code_paths, detect, runs=bool)
+                    if nested is not None:
+                        framework = nested
     if framework is not None and not command:
         contract = (
             {"body": body, "approval_status": "approved"} if isinstance(body, dict) else state.get("goal_contract")
@@ -966,12 +1023,23 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
         env_vars, _ = plan_environment.declared(contract, framework)
         if env_vars:
             framework = plan_environment.apply(framework, env_vars)
+        applied_extras: list[Any] = []
+        for extra_fw in extra_frameworks:
+            extra_env, _ = plan_environment.declared(contract, extra_fw)
+            applied_extras.append(plan_environment.apply(extra_fw, extra_env) if extra_env else extra_fw)
+        extra_frameworks = applied_extras
     suite = command or (framework.suite if framework is not None else None)
     dependencies = state.get("project_workspace") or str(ws_path)
     candidates: list[tuple[str, Any]] = []
+    seen_commands: set[str] = set()
     if suite:
         candidates.append((suite, framework))
-    if regression_command and regression_command != suite:
+        seen_commands.add(suite)
+    for extra_fw in extra_frameworks:
+        if extra_fw.suite and extra_fw.suite not in seen_commands:
+            candidates.append((extra_fw.suite, extra_fw))
+            seen_commands.add(extra_fw.suite)
+    if regression_command and regression_command not in seen_commands:
         reg_fw = verify.command_framework(
             regression_command, test_report=options.get("test_report")
         ) or package_scope.recognize(regression_command, verify.command_framework)

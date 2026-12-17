@@ -723,3 +723,144 @@ class SuiteEnvironmentPrerequisiteTests(unittest.TestCase):
             "fake_freezegun_4624",
             {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(valid_state)},
         )
+
+    def test_environment_prerequisites_scopes_into_nested_project_like_regression_proof(self):
+        # Manifest-less monorepo (Docutils layout): docutils/ has its own pyproject.toml and conftest.py
+        # beside unrelated broken sandbox/ scripts; root pytest would fail collecting sandbox/.
+        monorepo = Project(
+            {
+                "docutils/pyproject.toml": '[project]\nname = "docutils"\nversion = "0.1"\n',
+                "docutils/docutils/__init__.py": "",
+                "docutils/docutils/misc.py": "def start(n):\n    return n\n",
+                "docutils/test/conftest.py": "",
+                "docutils/test/test_inc.py": "from docutils.misc import start\n\ndef test_start():\n    assert start(0) == 0\n",
+                "sandbox/test_legacy.py": "import fake_legacy_py2_4663\n\ndef test_old():\n    assert True\n",
+            }
+        )
+        self.addCleanup(monorepo.close)
+        base = self._git_head(monorepo.root)
+        state = {
+            "task": "Fix number-lines 0 in docutils",
+            "task_id": "task-docutils-nested",
+            "version": 3,
+            "workspace": str(monorepo.root),
+            "base_commit": base,
+            "status": "RUNNING",
+            "settings": {"regression": {"python": sys.executable}},
+            "answers": {},
+            "user_events": [],
+            "brief_feedback": [],
+        }
+
+        # Planned test files inside docutils/ scope prerequisites into docutils/ (ignoring sandbox/).
+        bugfix_body = self._plan_body(affected=("docutils/docutils/misc.py", "docutils/test/test_inc.py"))
+        self.assertEqual([], plan_test_suite.environment_prerequisites(state, bugfix_body))
+
+        # Calling with body=None uses state["goal_contract"]["body"] consistently.
+        state_with_contract = {**state, "goal_contract": {"body": bugfix_body}}
+        self.assertEqual([], plan_test_suite.environment_prerequisites(state_with_contract))
+
+        # Product-only refactor plans inside docutils/ (even beside a root non-code file) also scope into docutils/.
+        refactor_body = self._plan_body(affected=("docutils/docutils/misc.py", "HISTORY.txt"))
+        refactor_body["acceptance_criteria"][0]["verification_method"] = "guard: test_start"
+        self.assertEqual([], plan_test_suite.environment_prerequisites(state, refactor_body))
+
+        # Mixed-kind planned tests in a manifest-less monorepo (docutils/ Python + web/ Node beside broken sandbox/)
+        # split like companion_suites.test_suites() without crawling sandbox/.
+        mixed_mono = Project(
+            {
+                "docutils/pyproject.toml": '[project]\nname = "docutils"\nversion = "0.1"\n',
+                "docutils/docutils/__init__.py": "",
+                "docutils/docutils/misc.py": "def start(n):\n    return n\n",
+                "docutils/test/conftest.py": "",
+                "docutils/test/test_inc.py": "from docutils.misc import start\n\ndef test_start():\n    assert start(0) == 0\n",
+                "web/package.json": '{"name": "web", "scripts": {"test": "node --test"}}\n',
+                "web/test/existing.test.js": "import test from 'node:test';\ntest('ok', () => {});\n",
+                "sandbox/test_legacy.py": "import fake_legacy_py2_4663\n\ndef test_old():\n    assert True\n",
+            }
+        )
+        self.addCleanup(mixed_mono.close)
+        mixed_state = {**state, "workspace": str(mixed_mono.root), "base_commit": self._git_head(mixed_mono.root)}
+        mixed_body = self._plan_body(affected=("docutils/test/test_inc.py", "web/test/new.test.js"))
+        self.assertEqual([], plan_test_suite.environment_prerequisites(mixed_state, mixed_body))
+
+        # A genuinely missing dependency inside docutils/ itself is still caught.
+        monorepo_missing = Project(
+            {
+                "docutils/pyproject.toml": '[project]\nname = "docutils"\nversion = "0.1"\n',
+                "docutils/docutils/__init__.py": "",
+                "docutils/docutils/misc.py": "def start(n):\n    return n\n",
+                "docutils/test/conftest.py": "",
+                "docutils/test/test_inc.py": "import fake_docutils_dep_4663\n\ndef test_start():\n    assert True\n",
+                "sandbox/test_legacy.py": "import fake_legacy_py2_4663\n\ndef test_old():\n    assert True\n",
+            }
+        )
+        self.addCleanup(monorepo_missing.close)
+        dep_state = {
+            **state,
+            "workspace": str(monorepo_missing.root),
+            "base_commit": self._git_head(monorepo_missing.root),
+        }
+        self.assertIn(
+            "fake_docutils_dep_4663",
+            {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(dep_state, bugfix_body)},
+        )
+
+        # Polyglot repo with a root Python manifest (broken root dep) and a nested Node sub-project:
+        # a plan adding a new node:test file under web/ scopes into web/ instead of failing on root Python,
+        # UNLESS an explicit --regression-command keeps the root suite active (matching prove()).
+        polyglot = Project(
+            {
+                "pyproject.toml": '[project]\nname = "rootpy"\nversion = "0.1"\n[tool.pytest.ini_options]\n',
+                "tests/test_py.py": "import fake_root_py_4663\n\ndef test_py():\n    assert True\n",
+                "web/package.json": '{"name": "web", "scripts": {"test": "node --test"}}\n',
+                "web/index.js": "export const ok = () => true;\n",
+                "web/test/existing.test.js": "import test from 'node:test';\ntest('ok', () => {});\n",
+            }
+        )
+        self.addCleanup(polyglot.close)
+        poly_state = {
+            "task": "Add web test",
+            "workspace": str(polyglot.root),
+            "base_commit": self._git_head(polyglot.root),
+            "settings": {"regression": {"python": sys.executable}},
+        }
+        web_body = self._plan_body(affected=("web/index.js", "web/test/new.test.js"))
+        self.assertEqual([], plan_test_suite.environment_prerequisites(poly_state, web_body))
+
+        poly_with_reg = {
+            **poly_state,
+            "settings": {
+                "regression": {
+                    "python": sys.executable,
+                    "regression_command": "cd web && node --test test/existing.test.js",
+                }
+            },
+        }
+        self.assertIn(
+            "fake_root_py_4663",
+            {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(poly_with_reg, web_body)},
+        )
+
+        # Node-root polyglot repo with a companion Python backend that has a missing dep:
+        # mixed planned tests must probe the companion backend suite and catch its missing dep.
+        node_root = Project(
+            {
+                "package.json": '{"name": "site", "scripts": {"test": "node --test"}}\n',
+                "frontend/app.test.js": "import test from 'node:test';\ntest('ok', () => {});\n",
+                "backend/pyproject.toml": '[project]\nname = "backend"\nversion = "0.1"\n[tool.pytest.ini_options]\n',
+                "backend/tests/test_api.py": "import fake_backend_dep_4663\n\ndef test_api():\n    assert True\n",
+            }
+        )
+        self.addCleanup(node_root.close)
+        node_state = {
+            "task": "Update frontend and backend",
+            "workspace": str(node_root.root),
+            "base_commit": self._git_head(node_root.root),
+            "settings": {"regression": {"python": sys.executable}},
+        }
+        node_body = self._plan_body(affected=("frontend/app.test.js", "backend/tests/test_api.py"))
+        self.assertIn(
+            "fake_backend_dep_4663",
+            {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(node_state, node_body)},
+        )
