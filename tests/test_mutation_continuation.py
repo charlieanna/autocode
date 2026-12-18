@@ -4,6 +4,7 @@ import contextlib
 import copy
 import json
 import os
+import shutil
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +15,7 @@ import autocode_changed_code_measurement as measurement
 import autocode_changed_code_proof as changed_code
 import autocode_command_receipt as command_receipt
 import autocode_mutation_check as mutation
+import autocode_mutation_checkpoint as checkpoint
 import autocode_regression as regression
 import autocode_util as util
 import autocode_verify as verify
@@ -78,6 +80,60 @@ class CollectorTests(unittest.TestCase):
                 final = self.collect(fixtures.Clock(), calls, previous=first)
                 self.assertEqual(["unmutated", "mutant-04", "mutant-05", "mutant-06"], calls)
                 self.assertEqual(first["files"][0]["mutants"][:3], final["files"][0]["mutants"][:3])
+
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_continuation_keeps_observations_across_early_and_late_build_failures(self):
+        # Dropping the call leaves m unused. Replacing return n with return nil fails later.
+        (self.tree / "go.mod").write_text("module example.com/p\n\ngo 1.21\n")
+        source = "package p\nfunc f(n int) int {\n m:=n\n println(m)\n if n > 4 {\n return n\n }\n return 1\n}\n"
+        (self.tree / "app.go").write_text(source)
+        (self.tree / "app_test.go").write_text(
+            'package p\nimport "testing"\nfunc TestF(t *testing.T) { if f(5) != 5 { t.Fatal("wrong value") } }\n'
+        )
+        framework = verify.Framework("go", "go test ./...")
+        calls, receipts, clock = [], [], fixtures.Clock()
+
+        def run(command, label, timeout):
+            calls.append(label)
+            clock.now += 300
+            receipt = verify.run_suite(framework, command, self.tree, self.evidence, label, timeout=timeout)
+            receipts.append(receipt)
+            return receipt
+
+        def collect(previous=None):
+            return mutation.collect_selected_tests(
+                "go",
+                "go test ./...",
+                ["example.com/p::TestF"],
+                self.tree,
+                self.evidence,
+                [("app.go", "modified")],
+                lambda files: "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1,0 +3,4 @@\n",
+                run,
+                clock=clock,
+                enforcement=True,
+                previous=previous,
+            )
+
+        first = collect()
+        self.assertTrue(first["collected"], first["note"])
+        self.assertEqual(["unmutated", "mutant-01", "mutant-02"], calls)
+        self.assertEqual(2, continuation.pending({"mutation_check": first}))
+        calls.clear()
+        final = collect(first)
+        self.assertEqual(["unmutated", "mutant-03", "mutant-04"], calls)
+        self.assertIsNone(checkpoint.replacement_error(first, final))
+        self.assertEqual(0, continuation.pending({"mutation_check": final}))
+        self.assertEqual(first["files"][0]["mutants"][0], final["files"][0]["mutants"][0])
+        self.assertEqual(2, len(final["files"][0]["notes"]))
+        envelope = measurement.mutation_envelope(
+            final, source_revision="source", proof_context="proof", receipts=receipts, root=self.evidence
+        )
+        self.assertEqual(
+            [(5, "killed"), (5, "survived")],
+            [(m["line"], m["outcome"]) for m in envelope["files"][0]["mutants"]],
+        )
+        self.assertEqual(source, (self.tree / "app.go").read_text())
 
     def test_a_continuations_reference_does_not_spend_its_mutants_budget(self):
         first = self.collect(fixtures.Clock(), [])

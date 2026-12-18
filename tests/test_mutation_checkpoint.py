@@ -27,6 +27,37 @@ def study():
 
 
 class MutationCheckpointTests(unittest.TestCase):
+    def test_first_build_rejection_preserves_the_site_and_is_itself_immutable(self):
+        previous = study()
+        candidate = copy.deepcopy(previous)
+        file = candidate["files"][0]
+        rejected = file["mutants"].pop()
+        rejected.pop("outcome")
+        rejected.update(note="did not build", evidence=["build.log"])
+        file["excluded_sites"] = [rejected]
+        self.assertIsNone(checkpoint.replacement_error(previous, candidate))
+        for edit in (
+            {"site_id": "wrong"},
+            {"source_sha256": "2" * 64},
+            {"evidence": []},
+            {"outcome": "killed"},
+        ):
+            with self.subTest(edit=edit):
+                changed = copy.deepcopy(candidate)
+                changed["files"][0]["excluded_sites"][0].update(edit)
+                self.assertTrue(checkpoint.replacement_error(previous, changed))
+        for change in ("drop", "rewrite", "duplicate"):
+            with self.subTest(change=change):
+                changed = copy.deepcopy(candidate)
+                sites = changed["files"][0]["excluded_sites"]
+                if change == "drop":
+                    sites.clear()
+                elif change == "rewrite":
+                    sites[0]["evidence"] = ["another.log"]
+                else:
+                    sites.append(rejected)
+                self.assertTrue(checkpoint.replacement_error(candidate, changed))
+
     def test_only_untouched_sites_can_change_in_a_replacement(self):
         previous = study()
         candidate = copy.deepcopy(previous)

@@ -496,7 +496,7 @@ def _collect(
             rows,
             no_sites=bool(rows),
         )
-    retained = {}
+    retained, excluded = {}, {}
     if previous is not None:
         # The caller authenticates source, command, runtime and capture custody. A different selected-test
         # set or execution policy never transfers any outcome: the whole study is refused before a run.
@@ -524,8 +524,18 @@ def _collect(
             if prior_file.get("sha256") != row["sha256"]:
                 continue
             prior_mutants = prior_file.get("mutants", [])
-            if [item.get("site_id") for item in prior_mutants] != planned_ids.get(id(row), []):
+            # The plan includes edits the compiler rejected. They have no mutation outcome, but
+            # dropping their IDs here would invalidate every other observation in the file.
+            rejected = prior_file.get("excluded_sites", [])
+            rejected_ids = {item["site_id"] for item in rejected}
+            ids = planned_ids.get(id(row), [])
+            if (
+                [item.get("site_id") for item in prior_mutants] != [site for site in ids if site not in rejected_ids]
+                or [item["site_id"] for item in rejected] != [site for site in ids if site in rejected_ids]
+                or any(item["source_sha256"] != row["sha256"] for item in rejected)
+            ):
                 continue
+            excluded.update((item["site_id"], item) for item in rejected)
             for item in prior_mutants:
                 retained[item["site_id"]] = item
         # A study whose own files differ from the prior one's measured another candidate, whatever the
@@ -659,6 +669,11 @@ def _collect(
     unrun = 0
     for index, (row, target, source, times, mutant) in order:
         number = index + 1
+        # A different candidate may build even when this particular file did not change.
+        if not confirm_kills and mutant.id in excluded:
+            row.setdefault("excluded_sites", []).append(copy.deepcopy(excluded[mutant.id]))
+            row["notes"].append(excluded[mutant.id]["note"])
+            continue
         entry = {"line": mutant.line, "operator": mutant.operator, "before": mutant.before, "after": mutant.after}
         site_selection = selection_by_site.get((row["path"], mutant.line)) if enforcement else None
         mutant_tests = site_selection["tests"] if site_selection is not None else tests
@@ -729,7 +744,8 @@ def _collect(
                     ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns - number * 1_000_000_000),
                 )
                 if parse_check:
-                    unparsed = _did_not_parse(run(_parse_command(command, row["path"]), f"parse-{number:02d}", limit))
+                    receipt = run(_parse_command(command, row["path"]), f"parse-{number:02d}", limit)
+                    unparsed = _did_not_parse(receipt)
                 if not unparsed:
                     receipt = run(prepare(active_command), label, limit)
             except command_receipt.OwnershipUncertain:
@@ -740,14 +756,7 @@ def _collect(
                     target.write_bytes(source)
                     # A forward-time runner's next build must see the restored source as newer than the mutant's.
                     os.utime(target, ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns))
-            if unparsed:
-                # Ruby refused the mutant's syntax, so no test could load it: not a mutation of the product, as a Go
-                # mutant that does not build is not (#3817).
-                row["notes"].append(
-                    f"{row['path']}:{mutant.line}: the {mutant.operator} mutant did not parse; not a site"
-                )
-                break
-            if reasons := source_binding.reasons({"mutant": receipt}):
+            if not unparsed and (reasons := source_binding.reasons({"mutant": receipt})):
                 unrun += 1
                 row["mutants"].append({**entry, "outcome": "not_run", "survived_tests": []})
                 row["notes"].append(
@@ -755,12 +764,21 @@ def _collect(
                     + "; ".join(reasons)
                 )
                 break
-            if not python and (_did_not_build(receipt) or (observe and _wrote_no_report(receipt))):
-                # The text mutator's edit was not a program (Go's "declared and not used" when a dropped call
-                # was a name's only use): no test ran, so the site is not a mutation of the product (#3817).
-                row["notes"].append(
-                    f"{row['path']}:{mutant.line}: the {mutant.operator} mutant did not build; not a site"
-                )
+            if unparsed or (not python and (_did_not_build(receipt) or (observe and _wrote_no_report(receipt)))):
+                # No test ran on this edit. Keep its identity for continuation only, outside the
+                # mutants that supply changed-line evidence.
+                reason = "parse" if unparsed else "build"
+                note = f"{row['path']}:{mutant.line}: the {mutant.operator} mutant did not {reason}; not a site"
+                row["notes"].append(note)
+                if enforcement:
+                    row.setdefault("excluded_sites", []).append(
+                        {
+                            "site_id": mutant.id,
+                            "source_sha256": mutant.source_sha256,
+                            "note": note,
+                            "evidence": [receipt["output"]],
+                        }
+                    )
                 break
             expected_tests = (mutant_tests if confirming is None else confirming[0]) if enforcement else passed
             judged = mutation_results.for_command(receipt, expected_tests)

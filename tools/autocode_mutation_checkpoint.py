@@ -18,7 +18,14 @@ def _sites(report):
     for file in report["files"]:
         if not isinstance(file, dict) or not isinstance(file.get("mutants"), list):
             return None
-        for mutant in file["mutants"]:
+        # An untouched edit can fail its first build or syntax check. Its capture then belongs
+        # to the same immutable inventory, without ever becoming a mutation outcome.
+        excluded = file.get("excluded_sites", [])
+        if not isinstance(excluded, list) or any(
+            not isinstance(item, dict) or "outcome" in item or not item.get("evidence") for item in excluded
+        ):
+            return None
+        for mutant in [*file["mutants"], *excluded]:
             if not isinstance(mutant, dict):
                 return None
             key = (file.get("path"), file.get("sha256"), mutant.get("site_id"), mutant.get("source_sha256"))
