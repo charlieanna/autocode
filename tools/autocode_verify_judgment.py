@@ -262,6 +262,7 @@ def judge_regression(
     absent_first_go=False,
     absent_junit_base=False,
     seam_names=None,
+    ruby_imports=None,
     changed_tests=None,
     base_suite_passed=None,
     reloaded=None,
@@ -473,15 +474,13 @@ def judge_regression(
         # The base run's own output must name the missing name, the change's source must add it and the tests
         # must use it (proof_seam.used); any other load failure (a syntax error, a missing dependency, a
         # module the base itself cannot import) is not evidence.
-        added = (
-            set(seam_names(on_base))
-            if new_behavior
-            and not preserve_only
-            and seam_names
-            and (base["collection_errors"] or setup_errors)
-            and clean_candidate
-            else set()
-        )
+        added, importing_files = set(), {}
+        if new_behavior and not preserve_only and clean_candidate and (base["collection_errors"] or setup_errors):
+            if compiled_framework in ("rspec", "minitest") and ruby_imports:
+                importing_files = ruby_imports(on_base)
+                added = set(importing_files.values())
+            elif seam_names:
+                added = set(seam_names(on_base))
         # A skipped test is no evidence either way: only tests that pass with the change are counted below, so
         # one the host cannot run (a database variant) does not cancel the proof the others give.
         # A test whose own body could not import what the change adds (test_setup.not_evidence) is one of them.
@@ -520,6 +519,9 @@ def judge_regression(
         if added:
             observed = set(base["passed"]) | set(base["failed"]) | set(base.get("skipped") or ())
             uncollected = passed - observed if base["collection_errors"] else set()
+            # RSpec stops all examples on a load error, including unrelated files.
+            if importing_files:
+                uncollected = {name for name in uncollected if name.partition("::")[0] in importing_files}
             # A test the pristine base suite passed (an existing test in a file the change edits) is
             # preserved behavior, not proof that the feature was absent.
             before = python_test_aliases(base_suite_passed() if base_suite_passed else ())

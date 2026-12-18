@@ -8,15 +8,20 @@ unchanged one that passed in the original suite (autocode_verify_judgment.judge_
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 try:
     from . import autocode_cargo_tests as cargo_tests
     from . import autocode_go_tests as go_tests
+    from . import autocode_package_scope as package_scope
     from . import autocode_rust_inline_tests as rust_inline_tests
     from . import autocode_test_parts as test_parts
     from . import autocode_test_support as test_support
 except ImportError:
     import autocode_cargo_tests as cargo_tests
     import autocode_go_tests as go_tests
+    import autocode_package_scope as package_scope
     import autocode_rust_inline_tests as rust_inline_tests
     import autocode_test_parts as test_parts
     import autocode_test_support as test_support
@@ -60,6 +65,39 @@ def seam_words(path: str, before: str, after: str, proof_seam) -> tuple[set[str]
         test_text = rust_inline_tests.inline_test_text(after.encode())
         return proof_seam.added_names(path, before_prod, after_prod), proof_seam.words(test_text)
     return proof_seam.added_names(path, before, after), set()
+
+
+def ruby_imports(run, receipt, read) -> dict[str, str]:
+    """Map each uncollected Ruby test file to the added source its own require_relative could not load."""
+    if not receipt.get("execution_root") or not receipt.get("output"):
+        return {}
+    root = Path(receipt["execution_root"])
+    output = read(receipt["output"])
+    package = package_scope.entered(receipt.get("command"))
+    cwd = root / package[0] if package else root
+    # RSpec prints the first frame after the LoadError. Ruby itself prints it on the same line.
+    frame = r"(.+?\.rb):\d+:in [`'](?:Kernel#)?require_relative'"
+    missing = r"cannot load such file -- (/[^\n]+)"
+    errors = re.findall(r"^LoadError:\n +" + missing + r"\n# " + frame, output, re.M)
+    errors.extend(
+        (file, caller) for caller, file in re.findall("^" + frame + ": " + missing + r" \(LoadError\)$", output, re.M)
+    )
+    found = {}
+    for file, caller in errors:
+        source = Path(file if file.endswith(".rb") else file + ".rb")
+        test = cwd / caller
+        if not source.is_relative_to(root) or not test.is_relative_to(cwd):
+            continue
+        path, name = source.relative_to(root).as_posix(), test.relative_to(cwd).as_posix()
+        if (
+            name + "::[collection]" in receipt["results"]["collection_errors"]
+            and test.relative_to(root).as_posix() in run.runnable_tests
+            and run.changes.get(path) == "added"
+            and run.roles.is_product(path)
+            and not (run.workspace / path).is_symlink()
+        ):
+            found[name] = path
+    return found
 
 
 def changed_filter(run, git, *, first_go=None):
