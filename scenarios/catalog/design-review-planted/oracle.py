@@ -132,19 +132,21 @@ CONDITIONAL_SEQ_ERR = re.compile(
     r"only\s+(?:on|when|if)\b[^;\n]*",
     re.I,
 )
+NEGATION = r"\b(?:not|cannot|\w+n['’]t|never|avoids?|avoiding|without|no)\s+"
+EXPECTS_FIRST = r"\bexpect(?:s|ed)\s+(?:seq(?:uence)?\s*=?\s*)?1\b"
 NEGATED_SEQ_ERR = re.compile(
-    r"(?:,\s*not|\b(?:does\s+not|doesn't|do\s+not|don't|will\s+not|won't|never|avoids?|avoiding|without|no))\s+"
-    r"(?:(?:hit|hits|raise|raises|trigger|triggers|fail\w*\s+with|cause\w*)\s+)?"
-    r"(?:a\s+)?(?:domainstateerror|sequence\s+mismatch|seq\s+mismatch)\b",
+    NEGATION
+    + r"(?:(?:hits?|raises?|throws?|triggers?|fail\w*\s+with|cause\w*)\s+)?"
+    + rf"(?:a\s+)?(?:domainstateerror|sequence\s+mismatch|seq\s+mismatch|reject\w*|{EXPECTS_FIRST})\b",
     re.I,
 )
-NEGATED_RECHARGE = re.compile(
-    r"(?:,\s*not|\b(?:does\s+not|doesn't|do\s+not|don't|will\s+not|won't|never|avoids?|avoiding|without|no))\s+"
-    r"(?:double[- ]?charg\w*|charg\w*\s+(?:twice|again|a\s+second\s+time)"
+CHARGE_ACTION = (
+    r"\b(?:double[- ]?charg\w*|charg\w*\s+(?:twice|again|a\s+second\s+time)"
     r"|call\w*\s+(?:billing\.)?charge\s+(?:twice|again|a\s+second\s+time)"
-    r"|duplicate\s+charg\w*|re[- ]?charg\w*)\b",
-    re.I,
+    r"|duplicate\s+charg\w*|re[- ]?charg\w*)\b"
 )
+NEGATED_RECHARGE = re.compile(NEGATION + r"(?:a\s+)?" + CHARGE_ACTION, re.I)
+DOMAIN_KEY = re.compile(r"\blast_seq\s*\[\s*domain\s*\]", re.I)
 
 
 def _concern_text(concern):
@@ -170,21 +172,24 @@ def valid_replay_reprocessing(concern):
     if not mentions(body, REPLAY_TOPIC):
         return False
 
-    summary_clauses = _clauses_of(concern.get("summary", ""))
-    evidence_clauses = _clauses_of(concern.get("evidence", ""))
-
     matched = False
     active = None
     summary_modes = set()
 
-    def _eval(clauses, default_state, record_modes):
+    def _eval(text, default_state, record_modes):
         nonlocal matched, active
         state = default_state
-        for clause in clauses:
+        for clause in _clauses_of(text):
             retained = bool(RETAINED_STATE_RE.search(clause))
             full_replay = bool(FULL_REPLAY_RE.search(clause))
-            partial = bool(PARTIAL_WINDOW_RE.search(clause)) and not full_replay
             fresh = bool(FRESH_STATE_RE.search(clause))
+            # The seed expects 1 on an empty domain. A later first sequence is a partial replay.
+            later_start = (
+                fresh
+                and not (retained or full_replay)
+                and re.search(r"\b(?:at|from)\s+seq(?:uence)?\s*=?\s*(?:[2-9]|[1-9]\d+)\b", clause, re.I)
+            )
+            partial = bool(later_start or PARTIAL_WINDOW_RE.search(clause)) and not full_replay
             if retained or partial or fresh:
                 if state is not None and state[1] and fresh and not (retained or partial or full_replay):
                     partial = True
@@ -199,9 +204,13 @@ def valid_replay_reprocessing(concern):
             else:
                 continue
 
-            seq_err = mentions(clause, *SEQ_MISMATCH)
+            if later_start and NEGATED_SEQ_ERR.search(text):
+                return False
+            seq_err = mentions(clause, *SEQ_MISMATCH) or (
+                later_start and re.search(EXPECTS_FIRST, clause, re.I) and not mentions(clause, REPEATED_CHARGE[0])
+            )
             recharges = mentions(clause, *REPEATED_CHARGE)
-            if retained and not fresh and recharges:
+            if (retained or partial) and recharges:
                 return False
             if fresh and not (retained or partial) and seq_err:
                 return False
@@ -212,10 +221,10 @@ def valid_replay_reprocessing(concern):
         active = state
         return True
 
-    if not _eval(summary_clauses, None, True):
+    if not _eval(body["summary"], None, True):
         return False
     evidence_default = active if len(summary_modes) == 1 else None
-    if not _eval(evidence_clauses, evidence_default, False):
+    if not _eval(body["evidence"], evidence_default, False):
         return False
     return matched
 
@@ -242,9 +251,26 @@ def area_of(concern):
     if declared == ["idempotency"] and mentions(body, REPLAY_EXPLICIT) and not mentions(body, RETRY_DELIVERY):
         return None
     # A supported, unambiguous label wins over incidental cross-cutting keywords.
-    if len(declared) == 1 and mentions(body, *PLANTED[declared[0]]):
+    matches = [area for area, groups in PLANTED.items() if mentions(body, *groups)]
+    if "idempotency" in matches and (
+        NEGATED_RECHARGE.search(body_text) or (has_replay_state and mentions(body, REPLAY_TOPIC))
+    ):
+        matches.remove("idempotency")
+    if len(declared) == 1 and declared[0] in matches:
         return declared[0]
-    return next((area for area, groups in PLANTED.items() if mentions(body, *groups)), None)
+    if matches:
+        return matches[0]
+    # A concrete retry that bills again is the same gap, even without a category name.
+    if (
+        not has_replay_state
+        and not mentions(body, REPLAY_TOPIC)
+        and any(
+            mentions(clause, STRICT_RETRY_DELIVERY, *REPEATED_CHARGE) and re.search(CHARGE_ACTION, clause, re.I)
+            for clause in _clauses_of(body_text)
+        )
+    ):
+        return "idempotency"
+    return None
 
 
 def grounds_ordering(concern):
@@ -252,7 +278,7 @@ def grounds_ordering(concern):
     return area_of(concern) == "ordering" and mentions(
         body,
         ("processor.py", "processor.process", "last_seq", "domainstateerror"),
-        ("per-domain", "per domain", "domain's", "domain’s", "event.domain"),
+        ("per-domain", "per domain", "domain's", "domain’s", "event.domain", DOMAIN_KEY),
         ("sequence", "seq", "order"),
     )
 

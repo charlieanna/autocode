@@ -45,6 +45,67 @@ class DesignReviewPlantedTests(unittest.TestCase):
         self.report["concerns"][2].update(concern)
         self.assertEqual(set(), self.failed_checks(self.report))
 
+    def test_ordering_can_be_grounded_by_the_domain_key_in_the_processor_expression(self):
+        grounded = self.check.__globals__["grounds_ordering"]
+        for key, expected in (("domain", True), (" DOMAIN ", True), ("partition", False), ("domain_id", False)):
+            with self.subTest(key=key):
+                concern = {
+                    "summary": "Renewals can arrive out of sequence across partitions.",
+                    "evidence": f"Processor.process requires last_seq[{key}] + 1 before charging.",
+                }
+                self.assertEqual(expected, grounded(concern))
+
+    def test_retry_and_repeated_charge_must_be_an_affirmative_claim(self):
+        for summary in (
+            "If notify fails after billing, retrying the renewal calls charge again.",
+            "Redelivery after a timeout calls billing.charge a second time.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertEqual("idempotency", self.area_of({"area": "Effects", "summary": summary}))
+        for summary in (
+            "Retries repeat side effects.",
+            "Calls charge again.",
+            "Retrying the renewal does not call charge again.",
+            "There is no duplicate charge after a failed send.",
+            "A retry never calls billing.charge a second time.",
+            "A retry cannot call billing.charge again.",
+            "A retry charges the second event.",
+            "Retrying after a second timeout could charge once.",
+            "There is no duplicate charge because billing is idempotent.",
+            "A retry does not result in a second charge.",
+            "Retry delivery is unspecified. A different event calls charge again.",
+            "Retrying with retained state on replay calls charge again.",
+            "Redelivery following replay with retained state charges twice.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertIsNone(self.area_of({"area": "Effects", "summary": summary}))
+
+    def test_replay_with_concrete_sequence_numbers_distinguishes_partial_from_full(self):
+        valid = self.check.__globals__["valid_replay_reprocessing"]
+        for summary in (
+            "A fresh processor resuming at seq 41 expects 1, not 41.",
+            "An empty consumer expects sequence 1 when starting from sequence 2.",
+            "A restarted processor starting at SEQ=100 expects seq=1.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertTrue(valid({"area": "Restart and replay position", "summary": summary}))
+        for summary in (
+            "A fresh processor resuming at seq 1 expects 1.",
+            "A fresh processor resuming at seq 41 expects 41.",
+            "A fresh processor resuming at seq 41 does not expect 1.",
+            "A fresh processor resuming at seq 41 never expects 1.",
+            "A fresh processor resuming at seq 41 charges again.",
+            "A fresh processor resuming at seq 41 expects 1 and charges again.",
+            "A fresh processor resuming at seq 41 expects 1 and charges once.",
+            "A fresh processor at seq 41 expects 1 and does not reject 41.",
+            "A fresh processor at seq 41 expects 1 but never throws DomainStateError.",
+            "A full replay on a fresh processor at seq 41 expects 1.",
+            "A consumer with retained state resuming at seq 41 expects 1.",
+            "A fresh processor expects 1. A different consumer resumes at seq 41.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertFalse(valid({"area": "Restart and replay position", "summary": summary}))
+
     def test_supported_labels_disambiguate_each_category(self):
         for label, expected in (
             ("Per-domain ordering", "ordering"),
