@@ -417,6 +417,7 @@ class HumanResponseCLITests(unittest.TestCase):
             next_stage="review_completion",
         )
         self.assertEqual("reject", human.evaluate(state))
+        state["runner"]["commit"] = "older"  # The archived checkpoint predates this settlement.
         save_legacy_checkpoint(state, directory)
         run = TaskRun(self.project, directory, command=self.entry, env=self.env, cwd=self.root, timeout=60)
         view = run.advance_until_input(max_calls=1)
