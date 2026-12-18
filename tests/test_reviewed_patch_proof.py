@@ -56,6 +56,9 @@ FIXED = {
     "        self.assertEqual(1, attempts('de'))\n",
 }
 DE_TEST = "test_rates.RateTests.test_de_is_never_retried"
+BASELINE = (
+    "Before implementation, confirm that the runner uses the seed with change.patch applied as its proof baseline."
+)
 
 
 def git(cwd, *args):
@@ -115,11 +118,14 @@ class ReviewedPatchProofTests(unittest.TestCase):
         *,
         task="Review change.patch before I merge it.",
         quote=None,
+        source_id="task:0",
         guard=True,
         say="Fix them.",
         cite=True,
         paths=None,
         clean=False,
+        approach=BASELINE,
+        exclusions=(),
     ):
         git(self.root, "checkout", "-q", "--", ".")
         self.evidence.mkdir()
@@ -154,6 +160,8 @@ class ReviewedPatchProofTests(unittest.TestCase):
                 "revision": revision,
                 "body": {
                     "task_kind": "build" if revision == 1 else "bugfix",
+                    "technical_approach": [approach] if revision == 2 else [],
+                    "scope_exclusions": list(exclusions) if revision == 2 else [],
                     "acceptance_criteria": criteria,
                     "open_blocking_questions": [],
                     "milestones": [
@@ -173,7 +181,7 @@ class ReviewedPatchProofTests(unittest.TestCase):
                     "id": "AC1",
                     "criterion": "Report the reviewed changes and blocking findings in review/findings.json",
                     "verification_method": "inspect",
-                    "sources": [{"source_id": "task:0", "quote": quote or task}],
+                    "sources": [{"source_id": source_id, "quote": quote or task}],
                 }
             ],
             [report],
@@ -372,22 +380,22 @@ class ReviewedPatchProofTests(unittest.TestCase):
             regression.reviewed_patch(state, self.root)
 
     def test_unrelated_follow_up_does_not_adopt_or_require_the_earlier_patch(self):
-        state = self.reviewed(say="Update the project documentation.", paths=["README.md"])
+        state = self.reviewed(say="Update the project documentation.", paths=["README.md"], approach="Write a guide.")
         self.assertIsNone(follow_up.review_findings(state))
         self.assertIsNone(regression.reviewed_patch(state, self.root))
         (self.root / "change.patch").unlink()
         self.assertIsNone(regression.reviewed_patch(state, self.root))
 
     def test_approval_scope_decides_which_review_a_follow_up_acts_on(self):
-        state = self.reviewed(say="Fix them.", paths=["docs/notes.md"])
+        state = self.reviewed(say="Fix them.", paths=["docs/notes.md"], approach="Correct today's notes.")
         self.assertIsNone(regression.reviewed_patch(state, self.root))
 
     def test_an_unrelated_plan_needs_no_review_citation(self):
-        state = self.reviewed(say="Write a README.", paths=["README.md"], cite=False)
+        state = self.reviewed(say="Write a README.", paths=["README.md"], cite=False, approach="Write a guide.")
         self.assertIsNone(regression.reviewed_patch(state, self.root))
 
     def test_a_clean_patch_review_does_not_block_a_later_unrelated_build(self):
-        state = self.reviewed(say="Write a README.", paths=["README.md"], clean=True)
+        state = self.reviewed(say="Write a README.", paths=["README.md"], clean=True, approach="Write a guide.")
         self.assertIsNone(regression.reviewed_patch(state, self.root))
 
     def test_prior_review_and_accepted_follow_up_allow_unseen_phrasings(self):
@@ -405,6 +413,78 @@ class ReviewedPatchProofTests(unittest.TestCase):
     def test_the_cited_report_binds_a_follow_up_without_a_pronoun(self):
         state = self.reviewed(say="Land the PR with every blocking finding in review/findings.json fixed.")
         self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_independent_change_in_the_same_file_stays_on_master(self):
+        state = self.reviewed(
+            say="Do not apply change.patch. Separately ensure rates.py on master still allows just one .de attempt.",
+            guard=False,
+            approach="Use the unmodified master revision as the reference.",
+        )
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+        self.assertEqual("passes", self.reference(state)["verdicts"]["AC2"])
+
+    def test_same_file_and_report_mention_cannot_supply_a_missing_approved_baseline(self):
+        state = self.reviewed(say="Fix all blockers in review/findings.json.", approach="Inspect review/findings.json.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_report_mentioned_only_as_documentation_is_not_the_proof_reference(self):
+        state = self.reviewed(say="Document review/findings.json.", paths=["README.md"], approach="Link the report.")
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+
+    def test_a_comparison_to_the_original_reference_does_not_select_the_patch(self):
+        state = self.reviewed(
+            say="Fix all blockers in review/findings.json.",
+            approach="Compare change.patch to the original proof baseline on master.",
+        )
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_conflicting_approved_reference_never_overrides_an_explicit_exclusion(self):
+        state = self.reviewed(say="Do not apply change.patch. Work on rates.py independently.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_approved_scope_exclusion_prevents_using_the_reviewed_change(self):
+        state = self.reviewed(exclusions=["Applying change.patch"])
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_an_ambiguous_proof_reference_is_unverified(self):
+        state = self.reviewed(approach="Use change.patch or other.diff as proof baseline.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_review_source_survives_a_framed_agent_request_with_more_than_one_message(self):
+        brief = "Review change.patch"
+        task = f"{brief}\n\n{sources.PERSON_HEADER}\n\nPerson: Check all registries."
+        state = self.reviewed(task=task, quote=brief)
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+        state["source_log"][1]["text"] = "Something else"
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_an_approved_quote_can_point_to_the_second_framed_source(self):
+        task = f"Review the changes.\n\n{sources.PERSON_HEADER}\n\nPerson: Check change.patch."
+        state = self.reviewed(task=task, quote="Check change.patch.", source_id="task:1")
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_a_patch_quote_assigned_to_the_wrong_framed_source_is_refused(self):
+        task = f"Review the changes.\n\n{sources.PERSON_HEADER}\n\nPerson: Check change.patch."
+        state = self.reviewed(task=task, quote="Check change.patch.", source_id="task:0")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_source_quote_must_name_the_whole_reviewed_path(self):
+        state = self.reviewed(quote="ange.patch")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_second_patch_in_another_framed_source_is_ambiguous(self):
+        task = f"Review change.patch.\n\n{sources.PERSON_HEADER}\n\nPerson: Check other.diff too."
+        state = self.reviewed(task=task, quote="Review change.patch.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
 
     def test_missing_source_and_contract_cannot_restore_an_unpatched_reference(self):
         state = self.reviewed()

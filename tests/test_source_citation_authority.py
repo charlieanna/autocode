@@ -69,6 +69,12 @@ class SourceCitationAuthorityTests(unittest.TestCase):
                 )
                 self.ready(body, records)
 
+    def test_scripted_follow_up_declares_the_reviewed_patch_as_its_reference(self):
+        self.fake["CONFIG"].update(reference=str(self.workspace), brief="Fix them.")
+        self.fake["DATA"]["review_findings"] = {"change_patch": "review/changes.diff", "patch_sha256": "a" * 64}
+        approach = " ".join(self.fake["approach"]())
+        self.assertIn("review/changes.diff applied as the proof baseline", approach)
+
     def test_fake_keeps_explicit_supporting_quotes_and_adds_primary_authority(self):
         for kind in ("design document", "linked issue"):
             with self.subTest(kind=kind):

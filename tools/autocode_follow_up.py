@@ -493,17 +493,16 @@ def _patch_review(state, previous, workspace):
     turn = state["turns"][-1]
     # The Planner can read the approved review before a new plan archives it.
     prior = provenance.prior_contract({"contract_history": [], **state})
-    records = [row for row in source_log.records(state) or [] if row["id"] == "task:0"]
-    task = records[0]["text"] if records else ""
+    records = [row for row in source_log.records(state) or [] if row["id"].startswith("task:")]
+    tasks = {row["id"]: row["text"] for row in records}
     quotes = [
-        citation["quote"]
+        (citation["source_id"], citation["quote"])
         for row in (prior["body"]["acceptance_criteria"] if prior else [])
         for citation in row.get("sources", [])
-        if citation.get("source_id") == "task:0"
+        if citation["source_id"].startswith("task:") and PATCH.search(citation["quote"])
     ]
-    targets = set(PATCH.findall(task))
-    cited = {name for quote in quotes for name in PATCH.findall(quote)}
-    if not targets and not cited:
+    targets = {name for task in tasks.values() for name in PATCH.findall(task)}
+    if not targets and not quotes:
         if not prior and PATCH.search(previous.get("task", "")):
             raise ValueError("the completed patch review lost its request and approval")
         return None
@@ -516,9 +515,13 @@ def _patch_review(state, previous, workspace):
         raise ValueError("the completed review request or approval cannot be verified")
     if (
         len(targets) != 1
-        or targets != cited
-        or any(quote not in task for quote in quotes if PATCH.search(quote))
-        or any(discussion_scope._is_negated(task[: m.start()], task[m.end() :]) for m in PATCH.finditer(task))
+        or targets != {path for _, quote in quotes for path in PATCH.findall(quote)}
+        or any(quote not in tasks[source] for source, quote in quotes)
+        or any(
+            discussion_scope._is_negated(task[: m.start()], task[m.end() :])
+            for task in tasks.values()
+            for m in PATCH.finditer(task)
+        )
     ):
         raise ValueError("the request and approved plan do not identify one reviewed patch")
     root = Path(state["workspace"])
@@ -562,13 +565,30 @@ def _patch_review(state, previous, workspace):
             or (workspace is not None and Path(workspace).resolve() != root.resolve())
         ):
             raise ValueError("the review follow-up has no matching approved plan and workspace")
+        # Working in the same file does not make the review the proof reference.
+        body = plan["body"]
+        clauses = discussion_scope._CLAUSE_SPLIT.split("\n".join(body.get("technical_approach", [])))
+        baselines = [clause for clause in clauses if re.search(r"\b(?:baseline|reference)\b", clause, re.I)]
+        selected = {p for clause in baselines for p in PATCH.findall(clause)}
+        linked = any(path in quote for quote in references)
         affected = source_scope.paths(state)
-        if not any(path in quote for quote in references) and not any(
-            runner_files._in_scope(f["file"], affected) for f in blocking
-        ):
+        overlaps = any(runner_files._in_scope(f["file"], affected) for f in blocking)
+        if not selected and not (linked and overlaps):
             return None
-        if not references:
-            raise ValueError("the approved plan does not cite the review follow-up")
+        # A comparison *to* a baseline doesn't designate the patch as that baseline.
+        designation = re.compile(r"^[`'\"]?\s+(?:applied\s+)?as\s+[^,;]*\b(?:baseline|reference)\b", re.I)
+        if (
+            not references
+            or not (linked or overlaps)
+            or selected != {name}
+            or not any(designation.search(clause.partition(name)[2]) for clause in baselines)
+            or name in PATCH.findall("\n".join(body.get("scope_exclusions", [])))
+            or any(
+                name in PATCH.findall(clause) and discussion_scope._CLAUSE_NEGATION.search(clause)
+                for clause in [*clauses, *discussion_scope._CLAUSE_SPLIT.split(turn["say"])]
+            )
+        ):
+            raise ValueError("the approved follow-up does not establish the reviewed patch as its proof reference")
     if not blocking or data.get("verdict") != "request_changes":
         raise ValueError("the review report does not identify blocking changes")
     run = Path(state["run_dir"])
