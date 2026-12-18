@@ -249,12 +249,10 @@ def snapshot_commit(workspace, directory, *, source_paths=()):
         if source:
             git(
                 workspace,
-                "--literal-pathspecs",
-                "add",
-                "-f",
-                "-A",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
+                "update-index",
+                "--add",
+                "-z",
+                "--stdin",
                 env=env,
                 data=b"".join(os.fsencode(name) + b"\0" for name in sorted(source)),
             )

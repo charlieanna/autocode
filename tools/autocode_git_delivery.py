@@ -276,13 +276,14 @@ def commit(workspace, current, spec, path, intent):
             git(workspace, "read-tree", "--empty", env=environment)
             from_worktree = [name for name in commit_files if name not in local_kept]
             if from_worktree:
+                # The verified inventory already names exact files. Git pathspec matching
+                # takes too long when given a separate pathspec for each file.
                 git(
                     workspace,
-                    "--literal-pathspecs",
-                    "add",
-                    "-f",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
+                    "update-index",
+                    "--add",
+                    "-z",
+                    "--stdin",
                     env=environment,
                     data=b"\0".join(os.fsencode(name) for name in from_worktree) + b"\0",
                 )
