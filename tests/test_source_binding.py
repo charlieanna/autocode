@@ -1104,6 +1104,109 @@ class SourceBindingTests(unittest.TestCase):
                 self.assertEqual(source_binding.UNOBSERVED, result["status"], result)
                 self.assertIn("import", result["reason"])
 
+    def test_python_file_selection_does_not_probe_excluded_modules(self):
+        self.write(
+            self.tree,
+            {
+                "tests/test_cache.py": (
+                    "import unittest\nclass Cache(unittest.TestCase):\n"
+                    "    def test_cache(self): self.assertEqual(1 + 1, 2)\n"
+                ),
+                "tests/test_other.py": (
+                    "import sys\nsys.meta_path.append(object())\nraise AssertionError('not selected')\n"
+                ),
+            },
+        )
+        for framework, flags in (
+            ("pytest", "--ignore-glob=tests/test_other.py"),
+            ("pytest", "--ignore-glob tests/test_oth*.py tests"),
+            ("pytest", "-o python_files=test_cache.py tests"),
+            ("pytest", "--override-ini=python_files=tests/test_c*.py tests"),
+            ("unittest", "discover -s tests -p test_c*.py"),
+            ("unittest", "discover tests test_cache.py"),
+        ):
+            with self.subTest(framework=framework, flags=flags):
+                command = f"{sys.executable} -m {framework} {flags}"
+                result = self.probe(framework, command)
+                self.assertEqual("established", result["status"], result)
+                seen = {Path(row["path"]).name for row in result["observations"] if row["kind"] == "python_test"}
+                self.assertEqual({"test_cache.py"}, seen)
+        for flags in ("--ignore-glob=tests/test_oth*.py tests/test_other.py", "-o python_files=test_other.py tests"):
+            with self.subTest(explicit=flags):
+                result = self.probe("pytest", f"{sys.executable} -m pytest {flags}")
+                self.assertEqual("unobserved", result["status"], result)
+                self.assertIn("test_other.py", result["reason"])
+
+    def test_pytest_setup_applies_overrides_when_runner_returns_only_file_settings(self):
+        # pytest 8.4 returns three values and applies overrides separately in Config.
+        def determine_setup(*, inifile, args, rootdir_cmd_arg, invocation_dir):
+            self.assertEqual(["tests"], args)
+            return invocation_dir, None, {"python_files": "test_*.py", "pythonpath": "src"}
+
+        with mock.patch("_pytest.config.findpaths.determine_setup", determine_setup):
+            root, configured, errors = source_probe._pytest_setup(
+                ["-o", "python_files=other.py", "--override-ini=python_files=check_*.py", "tests"], self.tree
+            )
+            self.assertEqual([], errors)
+            self.assertEqual(self.tree, root)
+            self.assertEqual("check_*.py", configured("python_files"))
+            self.assertEqual("src", configured("pythonpath"))
+            self.assertTrue(source_probe._pytest_setup(["-o", "invalid", "tests"], self.tree)[2])
+
+    def test_pytest_file_patterns_keep_quoted_names_and_explicit_empty_selection(self):
+        self.write(self.tree, {"my test.py": "def test_one(): pass\n", "test_other.py": "def test_two(): pass\n"})
+        for config, expected in (
+            ("[pytest]\npython_files = 'my test.py'\n", {"my test.py"}),
+            ('[tool.pytest.ini_options]\npython_files = ["my test.py"]\n', {"my test.py"}),
+            ("[pytest]\npython_files =\n", set()),
+            ("[tool.pytest.ini_options]\npython_files = []\n", set()),
+        ):
+            with self.subTest(config=config):
+                name = "pytest.ini" if config.startswith("[pytest]") else "pyproject.toml"
+                self.write(self.tree, {name: config})
+                result = self.probe("pytest", f"{sys.executable} -m pytest -c {name} .")
+                seen = {Path(row["path"]).name for row in result["observations"] if row["kind"] == "python_test"}
+                self.assertEqual(expected, seen, result)
+                (self.tree / name).unlink()
+
+    def test_overlapping_pytest_paths_follow_installed_runner_collection(self):
+        self.write(
+            self.tree,
+            {
+                "qa/test_live.py": "def test_live(): pass\n",
+                "qa/legacy/test_old.py": "def test_old(): pass\n",
+            },
+        )
+        for paths in (
+            ["qa", "qa/legacy/test_old.py"],
+            ["qa/legacy/test_old.py::test_old", "qa"],
+            ["qa/legacy/test_old.py"],
+            ["--keep-duplicates", "qa", "qa/legacy/test_old.py"],
+        ):
+            with self.subTest(paths=paths):
+                selectors = ["--ignore-glob=qa/leg*", *paths]
+                collected = subprocess.run(
+                    [sys.executable, "-m", "pytest", "--collect-only", "-q", *selectors],
+                    cwd=self.tree,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                )
+                files = {line.partition("::")[0] for line in collected.stdout.splitlines() if "::" in line}
+                self.assertTrue(files, collected.stdout)
+                targets, _, _ = source_probe._python_targets(selectors, "pytest", self.tree)
+                self.assertEqual(files, {path.relative_to(self.tree).as_posix() for _, path in targets})
+
+    def test_pytest_directory_ignores_apply_only_during_traversal(self):
+        self.write(self.tree, {"tests/one/test_a.py": "", "tests/two/test_b.py": "", "tests/test_c.py": ""})
+        for flag in ("--ignore-glob=tests/tw?", "--ignore-glob=tests/two/*.py"):
+            with self.subTest(flag=flag):
+                found, _, _ = source_probe._python_targets([flag, "tests"], "pytest", self.tree)
+                self.assertEqual({"test_a", "test_c"}, {module for module, path in found})
+        explicit, _, _ = source_probe._python_targets(["--ignore-glob=tests/tw?", "tests/two"], "pytest", self.tree)
+        self.assertEqual(["test_b"], [module for module, path in explicit])
+
     def test_python_directory_node_id_and_discover_selectors_scope_observation(self):
         # Live django-filteredrelation-join-lifecycle (2026-12-16): `pytest tests/filtered_relation tests/queries`
         # fell through to scanning all 3,134 repo test files and timed out at 90s because _python_targets did not
