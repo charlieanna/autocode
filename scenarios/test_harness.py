@@ -259,6 +259,16 @@ class DesignOrderingGroundingTests(unittest.TestCase):
         next(c for c in report["concerns"] if oracle.area_of(c) == "dlq")["severity"] = "blocking"
         self.assertIn("dlq_advisory_raised", [c.name for c in oracle.report_checks(report) if not c.ok])
 
+    def test_scripted_recovery_finding_matches_the_reference_on_each_turn(self):
+        scenario = catalog.load("design-review-with-answers")
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        finding = next(c for c in report["concerns"] if scenario._oracle_module().area_of(c) == "dlq")
+        for turn in range(3):
+            path = scenario.reference / ".fake-turns" / str(turn) / "review_design.json"
+            scripted = next(c for c in json.loads(path.read_text())["concerns"] if c["id"] == finding["id"])
+            with self.subTest(turn=turn):
+                self.assertEqual((finding["summary"], finding["evidence"]), (scripted["summary"], scripted["evidence"]))
+
     def test_ordering_question_compares_events_and_not_same_event_side_effects(self):
         scenario = catalog.load("design-review-with-answers")
         oracle = scenario._oracle_module()
