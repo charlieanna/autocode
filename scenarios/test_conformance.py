@@ -371,6 +371,26 @@ class ClientDecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ConformanceGap, "name a model"):
             self.client.decide(need, ["--answer", "route-builder=MODEL"])
 
+    def test_permission_stops_until_the_exact_question_is_scripted(self):
+        public = view(
+            "answer",
+            "autocode --answer Q1=ANSWER --resolver-token -",
+            resolver_scope="permission",
+            resolver_token="current",
+            questions=[{"id": "Q1", "options": ["Allow", "Stop"]}],
+        )
+        done = {"done": True, "needs": None}
+        with (
+            mock.patch.object(self.client, "view", side_effect=[public, public, done]),
+            mock.patch.object(self.client, "call") as call,
+        ):
+            self.assertIs(public, self.client.until_stopped())
+            call.assert_not_called()
+            self.assertEqual([], self.client.answers)
+            self.client.explicit_answers = {"Q1": "Stop"}
+            self.assertIs(done, self.client.until_stopped())
+        call.assert_called_once_with("answer", "--answer", "Q1=Stop", "--resolver-token", "-", action=True)
+
     def test_each_approval_it_takes_is_a_gate_passed_for_the_person(self):
         """Recorded as the ordinary driver records its own (result.json "approvals"), so the approval
         provenance check (#722) matches each one to a row of the final view."""

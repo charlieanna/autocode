@@ -12,13 +12,25 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from harness.driver import DriveError, Driver, _question_answer, questions_answerable
+from harness.driver import (
+    DriveError,
+    Driver,
+    _question_answer,
+    leaves_for_person,
+    permission_request,
+    questions_answerable,
+)
 from harness.processes import run_cli
 
 REPO = Path(__file__).resolve().parents[1]
 
 
 class QuestionAnswerabilityTests(unittest.TestCase):
+    def test_permission_is_visible_even_before_a_resolver_token_is_issued(self):
+        self.assertTrue(permission_request({"kind": "answer", "request_kind": "permission"}))
+        self.assertTrue(permission_request({"kind": "answer", "resolver_scope": "permission"}))
+        self.assertFalse(permission_request({"kind": "answer", "resolver_scope": "clarification"}))
+
     def test_freeform_questions_and_placeholder_options_require_a_person(self):
         for default in (None, "", "  ", "No default; reporter evidence is required."):
             question = {
@@ -72,6 +84,56 @@ class HumanQuestionStopTests(unittest.TestCase):
 
     def view(self, need):
         return {"done": need is None, "needs": need, "status": "WAITING_FOR_USER" if need else "TASK_COMPLETE"}
+
+    PERMISSION = {
+        "kind": "answer",
+        "resolver_scope": "permission",
+        "resolver_token": "request-token",
+        "questions": [{"id": "Q1", "options": ["Apply the exemption", "Stop"]}],
+    }
+
+    def test_an_exact_permission_answer_without_a_resolver_token_cannot_be_submitted(self):
+        self.driver.explicit_answers = {"Q1": "Stop"}
+        self.assertTrue(self.driver.answered_explicitly(self.PERMISSION))
+        self.assertFalse(self.driver.answered_explicitly({**self.PERMISSION, "resolver_token": None}))
+
+    def test_permission_needs_an_exact_answer_for_every_id_and_the_current_token(self):
+        self.driver.explicit_answers = {"Q2": "Stop"}
+        for change in (
+            {},
+            {"questions": [{"id": "Q1", "proposed_default": "Allow"}]},
+            {"questions": [*self.PERMISSION["questions"], {"id": "Q2"}]},
+            {"questions": [{"id": "Q2"}], "resolver_token": None},
+            {"request_kind": "permission", "resolver_scope": None, "resolver_token": None},
+        ):
+            need = {**self.PERMISSION, **change}
+            stopped = self.view(need)
+            with (
+                self.subTest(change=change),
+                patch.object(self.driver, "view", side_effect=[stopped, self.view(None)]),
+                patch.object(self.driver, "call") as call,
+            ):
+                self.assertTrue(leaves_for_person(need))
+                self.assertIs(stopped, self.driver.until_stopped())
+                call.assert_not_called()
+                self.assertEqual([], self.driver.answers)
+
+    def test_direct_permission_gate_never_delegates_to_the_person_model(self):
+        self.driver.person_spec = "Answer ordinary questions from this specification."
+        with (
+            patch(
+                "harness.person_model.answer", return_value={"answer": "Allow", "basis": "spec", "cost_usd": 0}
+            ) as ask,
+            patch.object(self.driver, "call") as call,
+        ):
+            with self.assertRaises(DriveError):
+                self.driver.serve(self.PERMISSION)
+            self.assertEqual([], self.driver.answers)
+            self.driver.explicit_answers = {"Q1": "Stop"}
+            self.driver.serve(self.PERMISSION)
+        ask.assert_not_called()
+        call.assert_called_once_with("answer", "--answer", "Q1=Stop", "--resolver-token", "request-token", action=True)
+        self.assertTrue(self.driver.answers[0]["explicit"])
 
     def test_mixed_unanswerable_batch_returns_the_public_view_without_partial_replies(self):
         need = {
