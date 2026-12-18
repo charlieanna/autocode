@@ -201,9 +201,9 @@ class CustodyTests(unittest.TestCase):
             path: path.read_bytes() for path in environment.rglob("*") if path.is_file() and not path.is_symlink()
         }
         target = self.tree / ".venv"
-        record = dependency_dirs.expose(
-            environment, target, self.home / "views/.venv", live=[self.live], tree=self.tree
-        )
+        view = self.home / "views/.venv"
+        record = dependency_dirs.expose(environment, target, view, live=[self.live], tree=self.tree)
+        self.assertEqual(view, target.resolve())
 
         copied = next((target / "lib").glob("python*/site-packages"))
         self.assertEqual(str(self.tree / "src") + "\n", (copied / "__editable__.pkg.pth").read_text())
@@ -223,8 +223,11 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(0, run(environment / "bin/python", "import added").returncode)
         missing = run(target / "bin/python", "import added")
         self.assertIn("No module named 'added'", missing.stderr)
-        found = run(target / "bin/python", "import pkg, installed, sys; print(pkg.VALUE, sys.prefix)")
-        self.assertEqual(f"1 {target}", found.stdout.strip(), found.stderr)
+        # Python can report the environment link or its destination as sys.prefix.
+        found = run(
+            target / "bin/python", "import os, pkg, installed, sys; print(pkg.VALUE, os.path.realpath(sys.prefix))"
+        )
+        self.assertEqual(f"1 {view}", found.stdout.strip(), found.stderr)
         after = {path: path.read_bytes() for path in environment.rglob("*") if path.is_file() and not path.is_symlink()}
         self.assertEqual(before, after)  # the person's environment is never written
 
