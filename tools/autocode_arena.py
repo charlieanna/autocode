@@ -349,7 +349,7 @@ def _load_answers(path: Path | None) -> dict:
     return data
 
 
-def _pick_answer(answers: dict, question: dict) -> str | None:
+def _pick_answer(answers: dict, question: dict, *, exact: bool = False) -> str | None:
     if not answers:
         return None
     raw_map = answers.get("answers")
@@ -358,6 +358,8 @@ def _pick_answer(answers: dict, question: dict) -> str | None:
     prompt_text = str(question.get("prompt") or question.get("question") or "")
     if qid and isinstance(mapping.get(qid), str):
         return str(mapping[qid])
+    if exact:
+        return None
     for key, val in mapping.items():
         if key == "default" or not isinstance(val, str):
             continue
@@ -689,18 +691,22 @@ def _drive_autocode_run(
             view = seen(run.advance_until_input(), "advance_until_input")
             continue
         if kind == "answer":
+            permission = "permission" in (need.get("request_kind"), need.get("resolver_scope"))
+            if permission and not need.get("resolver_token"):
+                break
             questions = need.get("questions") or []
             picked: dict[str, str] = {}
             answered_ambiguity = False
             for q in questions:
                 qid = str(q.get("id") or "")
-                if qid.startswith("requirements-review-") and args.approve_benchmark_plans:
+                if not permission and qid.startswith("requirements-review-") and args.approve_benchmark_plans:
                     (directory / "approved-requirements.txt").write_text(str(q.get("question") or ""))
                     picked[qid] = str(q.get("proposed_default") or "plan")
                 else:
-                    ans = _pick_answer(answers, q) if answers else None
+                    ans = _pick_answer(answers, q, exact=permission)
                     if (
                         ans is None
+                        and not permission
                         and args.approve_benchmark_plans
                         and need.get("resolver_scope") not in ("blocker", "operational_exhaustion")
                         and not need.get("route")

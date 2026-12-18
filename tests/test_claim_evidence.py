@@ -420,6 +420,81 @@ class ReportCheckClaimTests(unittest.TestCase):
         report = completion_report(["The project's full suite passes with the change"])
         self.assertEqual([], self.check("review_completion", report, state))
 
+    def test_unrelated_resolution_is_not_a_documentation_claim(self):
+        # #4709: both approved architecture criteria passed their JSON probes.
+        criteria = [
+            (
+                "AC3",
+                "The link description specifies POST `/links` with `{code,destination}` returning 201. "
+                "For each successful GET `/r/<code>`, it resolves the stored destination, records one local "
+                "event containing code, destination and timestamp without contacting analytics, and returns "
+                "302 with Location=destination. An unknown code returns 404 rather than a redirect. "
+                "GET `/events` returns `{events:[{code,destination,timestamp}]}`.",
+            ),
+            (
+                "AC7",
+                '`architecture/smoke.json` uses `{"version":1,"steps":[...]}`. Its ordered requests create demo '
+                "for https://example.test/destination with POST /links (201), resolve it with GET /r/demo (302), "
+                "collect with POST /collect and an empty object (200), then read GET /stats?code=demo (200) "
+                'with expect_json equal to {"code":"demo","clicks":1}. The first two steps target link-service '
+                "and the last two target analytics-service.",
+            ),
+            ("C1", "The link-service resolves a short code to a destination."),
+            ("C2", "The refs-index worker resolves user IDs from /refs."),
+            ("C3", "The resolver loads links.json and resolves host names."),
+            ("C4", "List links in the report. Resolve the workspace path before writing."),
+            ("C5", "The /resolve handler lists references from the cache."),
+            ("C6", "Resolve the path first; list links in the report."),
+            ("C7", "The /links/refs route resolves short codes."),
+            ("C8", "Load links/index.json to resolve user IDs."),
+        ]
+        for cid, criterion in criteria:
+            with self.subTest(criterion=criterion):
+                state = self.state([(cid, criterion)])
+                report = tester_report(cid, "python check.py")
+                self.assertEqual([], self.check("tester", report, state))
+                self.assertEqual([], claim_evidence.tester_problems(state, report, {}))
+
+    def test_reference_resolution_still_requires_comparison(self):
+        for criterion in (
+            "All links resolve.",
+            "All links in e.g. index.rst resolve.",
+            "Docs links (e.g. API) must resolve.",
+            "Links to e.g. Getting Started resolve.",
+            "All links/refs resolve.",
+            "Resolve every cross-reference/link in the manual.",
+            "All cross-references, incl. the FAQ, resolve.",
+            "All links (incl. FAQ) resolve.",
+            "The build must resolve references.",
+            "Links in the guide resolve.",
+            "Both links here resolve.",
+            "All links throughout the guide resolve to the right section.",
+            "Every link the new document contains resolves.",
+            "Each link always resolves without warnings.",
+            "Each link now resolves the intended target.",
+            "The link itself resolves when tested.",
+            "The link below resolves the target.",
+            "Every reference above resolves a symbol.",
+            "The link finally resolves a URL.",
+            "Verify all links resolve and that the reference implementation resolves host names.",
+            "The refs between pages resolve correctly.",
+            "The new links are resolved by the build.",
+            "Every link in the guide resolves today.",
+            "All documentation links must resolve the intended target.",
+            "Links resolve even in isolated builds.",
+            "All cross-references to `pkg.one`, `pkg.two` and `pkg.three` must be resolved.",
+            "Verify that the build resolves all external links in `docs/links.rst`.",
+            "The /links handler is documented. Its xrefs now resolve.",
+            "The link-service guide's links to /resolve must resolve correctly.",
+        ):
+            with self.subTest(criterion=criterion):
+                state = self.state([("DOC", criterion)])
+                report = tester_report("DOC", SINGLE_BUILD)
+                errors = self.check("tester", report, state)
+                self.assertEqual(1, len(errors), errors)
+                self.assertIn(f"--compare-base {BASE}", errors[0])
+                self.assertEqual(errors, claim_evidence.tester_problems(state, report, {}))
+
     def test_ac7_reference_claim_on_single_build_is_not_verified(self):
         errors = self.check("tester", tester_report("C3", SINGLE_BUILD), self.state([("C3", C3)]))
         self.assertEqual(1, len(errors), errors)

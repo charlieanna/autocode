@@ -45,6 +45,7 @@ from .driver import (
     InterruptedDrive,
     _question_answer,
     leaves_for_person,
+    permission_request,
     questions_answerable,
 )
 
@@ -194,7 +195,7 @@ class ConformanceDriver(Driver):
                 return view
             if say_at == f"needs:{need['kind']}":
                 return view
-            if leaves_for_person(need):
+            if leaves_for_person(need) and not (permission_request(need) and self.answered_explicitly(need)):
                 # Only a pause that follows the person's own interrupt or feedback is theirs to continue.
                 named = self.person_command(view) if self.person_paused else None
                 if named is None:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 try:
+    from . import autocode_milestone_scope as milestone_scope
     from . import autocode_permission_progress as permission_progress
     from . import autocode_roles as roles
     from . import autocode_source_scope as source_scope
 except ImportError:
+    import autocode_milestone_scope as milestone_scope
     import autocode_permission_progress as permission_progress
     import autocode_roles as roles
     import autocode_source_scope as source_scope
@@ -94,6 +96,8 @@ def _binding_core(state: RunState):
     """All binding fields except ``observed_source``, which requires hashing the workspace."""
     runtime = Path(__file__).resolve().parent
     interruptions = pending_interruptions(state.get("run_dir"))
+    milestone = milestone_scope.key(state)
+    passed = state.get("milestone_progress", {}).get(milestone, {}).get("best_passed")
     return {
         # A repaired runner changes the cause even when task source is unchanged.
         # Expire the old response hold; ordinary approval/admission checks still run.
@@ -107,6 +111,7 @@ def _binding_core(state: RunState):
         "task": state.get("task"),
         "contract": _contract(state),
         "current_task": support.digest(state.get("current_task")),
+        "milestone_progress": [milestone, passed] if passed is not None else None,
         "settings": support.digest(state.get("settings", {})),
         "answers": support.digest(state.get("answers", {})),
         "user_events": support.digest(state.get("user_events", [])),
