@@ -1,4 +1,4 @@
-"""Sub-file extraction and base splicing for Rust inline ``#[cfg(test)]`` modules (#3467).
+"""Sub-file extraction and base splicing for Rust test modules and functions (#3467, #4694).
 
 In Rust, unit tests commonly live beside product code in the same source file inside an
 ``#[cfg(test)] mod tests { ... }`` block (e.g. ``src/lib.rs``). File-level ``make_tree``
@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _IS_CFG_TEST = re.compile(rb"^cfg\s*\(\s*test\s*,?\s*\)$")
+_TEST_FN = re.compile(rb"(?:pub(?:\([^)]*\))?\s+)?fn\s+([A-Za-z_]\w*)\s*\(\s*\)\s*\{")
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class ModuleSpan:
     brace_start: int
     end: int
     depth: int
+    function: bool = False
 
 
 def _ident_byte_start(b: int) -> bool:
@@ -255,7 +257,7 @@ def _read_ident(data: bytes, i: int) -> tuple[str, int] | None:
 
 
 def _parse_mod_after_attrs(data: bytes, pos: int) -> tuple[str, int] | None:
-    """If ``pos`` starts ``[pub[(...)]] [unsafe] mod <ident> {``, return ``(name, brace_pos)``."""
+    """Return the module name and the position of its opening brace or semicolon."""
     i = _skip_trivia(data, pos)
     word = _read_ident(data, i)
     if word is None:
@@ -284,14 +286,16 @@ def _parse_mod_after_attrs(data: bytes, pos: int) -> tuple[str, int] | None:
         return None
     mod_name, after_name = mod_word
     brace = _skip_trivia(data, after_name)
-    if brace < len(data) and data[brace] == 123:  # '{'
+    if brace < len(data) and data[brace] in (123, 59):  # '{' or ';'
         return mod_name, brace
     return None
 
 
-def _scan_block(data: bytes, start: int, end: int, depth: int, out: list[ModuleSpan]) -> None:
+def _scan_block(
+    data: bytes, start: int, end: int, depth: int, out: list[ModuleSpan], external: dict[str, bool] | None = None
+) -> None:
     i = start
-    pending_attrs: list[tuple[int, bool]] = []
+    pending_attrs: list[tuple[int, bytes]] = []
     while i < end:
         if skipped := _skip_non_code(data, i):
             i = skipped
@@ -306,7 +310,7 @@ def _scan_block(data: bytes, start: int, end: int, depth: int, out: list[ModuleS
             close = _find_matching_delimiter(data, i + 1, 91, 93)
             inner = _strip_comments_for_attr(data[i + 2 : close])
             attr_start = _line_indent_start(data, i)
-            pending_attrs.append((attr_start, bool(_IS_CFG_TEST.match(inner))))
+            pending_attrs.append((attr_start, inner))
             i = close + 1
             continue
         if data[i : i + 3] == b"#![":
@@ -314,10 +318,24 @@ def _scan_block(data: bytes, start: int, end: int, depth: int, out: list[ModuleS
             close = _find_matching_delimiter(data, i + 2, 91, 93)
             i = close + 1
             continue
+        if depth == 0 and any(attr == b"test" for _, attr in pending_attrs) and (fn := _TEST_FN.match(data, i)):
+            brace_pos = fn.end() - 1
+            i = _after_item_line_end(data, _find_matching_delimiter(data, brace_pos, 123, 125) + 1)
+            out.append(ModuleSpan(fn[1].decode(), pending_attrs[0][0], brace_pos, i, depth, function=True))
+            pending_attrs.clear()
+            continue
         if mod_match := _parse_mod_after_attrs(data, i):
             mod_name, brace_pos = mod_match
+            has_cfg_test = any(_IS_CFG_TEST.match(attr) for _, attr in pending_attrs)
+            separate = data[brace_pos] == 59
+            if external is not None:
+                # Only a single, plain declaration has an unambiguous default source path.
+                external[mod_name] = separate and has_cfg_test and len(pending_attrs) == 1 and mod_name not in external
+            if separate:
+                pending_attrs.clear()
+                i = brace_pos + 1
+                continue
             brace_end = _find_matching_delimiter(data, brace_pos, 123, 125)
-            has_cfg_test = any(flag for _, flag in pending_attrs)
             if has_cfg_test:
                 span_start = pending_attrs[0][0]
                 span_end = _after_item_line_end(data, brace_end + 1)
@@ -330,8 +348,8 @@ def _scan_block(data: bytes, start: int, end: int, depth: int, out: list[ModuleS
             i = brace_end + 1
             continue
         pending_attrs.clear()
-        if b == 123:  # '{' of fn/impl/struct/enum/macro body: skip without treating body macros as items
-            i = _find_matching_delimiter(data, i, 123, 125) + 1
+        if b in (123, 40, 91):  # Item bodies and macro arguments are not module-level items.
+            i = _find_matching_delimiter(data, i, b, {123: 125, 40: 41, 91: 93}[b]) + 1
         elif word := _read_ident(data, i):
             i = word[1]
         else:
@@ -347,8 +365,20 @@ def _scan_modules(data: bytes) -> list[ModuleSpan]:
 
 
 def test_modules(data: bytes) -> list[tuple[str, int, int]]:
-    """Non-overlapping ``(mod_name, start_byte, end_byte)`` spans of inline ``#[cfg(test)] mod ... { ... }``."""
+    """Non-overlapping spans of inline test modules and standalone test functions."""
     return [(span.name, span.start, span.end) for span in _scan_modules(data)]
+
+
+def test_functions(data: bytes) -> dict[str, bytes]:
+    """Top-level ``#[test]`` functions, whose names Cargo qualifies with the declaring module."""
+    return {span.name: data[span.start : span.end] for span in _scan_modules(data) if span.function}
+
+
+def external_test_modules(data: bytes) -> set[str]:
+    """Top-level test modules declared in this target with Rust's default source mapping."""
+    external: dict[str, bool] = {}
+    _scan_block(data, 0, len(data), 0, [], external)
+    return {name for name, separate in external.items() if separate}
 
 
 def doc_comment_lines(data: bytes) -> set[int]:
@@ -424,8 +454,13 @@ def product_bytes(data: bytes) -> bytes:
 
 
 def inline_test_text(data: bytes) -> str:
-    """Concatenated UTF-8 source text of inline ``#[cfg(test)]`` modules in ``data``."""
+    """All test items, including standalone functions used by the seam check."""
     return "\n".join(data[span.start : span.end].decode("utf-8", errors="replace") for span in _scan_modules(data))
+
+
+def inline_module_text(data: bytes) -> str:
+    """Only modules. Cargo matches standalone functions separately by their exact name."""
+    return b"\n".join(data[s.start : s.end] for s in _scan_modules(data) if not s.function).decode(errors="replace")
 
 
 def inline_test_changed(before: bytes | None, after: bytes) -> bool:
@@ -456,45 +491,39 @@ def splice_bytes(base_data: bytes, candidate_data: bytes) -> tuple[bytes, list[d
     cand_spans = _scan_modules(candidate_data)
     if not cand_spans:
         raise ValueError("Candidate Rust file contains no inline #[cfg(test)] module")
-    base_spans = _scan_modules(base_data)
-    cand_keys = {(span.depth, span.name) for span in cand_spans}
-    replaced = [span for span in base_spans if (span.depth, span.name) in cand_keys]
-
-    first_pos: int | None = replaced[0].start if replaced else None
-    if first_pos is None and any(span.depth > 0 for span in cand_spans):
-        first_nested = next(span for span in cand_spans if span.depth > 0)
-        prefix = _leading_product_bytes(candidate_data, first_nested.start)
-        if not base_data.startswith(prefix):
-            raise ValueError(f"Nested #[cfg(test)] mod {first_nested.name} has no matching base scope")
-        first_pos = len(prefix)
-        if base_data[first_pos : first_pos + 2] == b"\r\n":
-            first_pos += 2
-        elif base_data[first_pos : first_pos + 1] == b"\n":
-            first_pos += 1
-
-    # Remove replaced spans from base_data, adjusting insert position accordingly.
-    removed_spans = [(span.start, span.end) for span in replaced]
-    if first_pos is None:
-        base_cleaned = base_data
-        insert_at = len(base_cleaned)
-    else:
-        insert_at = first_pos - sum(min(end, first_pos) - start for start, end in removed_spans if start < first_pos)
-        base_cleaned = _excise(base_data, removed_spans)
-
-    chunks = [candidate_data[span.start : span.end] for span in cand_spans]
-    payload = b"".join(chunk if chunk.endswith(b"\n") else chunk + b"\n" for chunk in chunks)
-    before_insert = base_cleaned[:insert_at]
-    after_insert = base_cleaned[insert_at:]
-    if before_insert and not before_insert.endswith(b"\n"):
-        payload = b"\n" + payload
-    if before_insert and insert_at == len(base_cleaned) and not before_insert.endswith(b"\n\n"):
-        if before_insert.endswith(b"\n"):
-            payload = b"\n" + payload
+    # Replace each test in its own scope. A single insertion point moves top-level functions
+    # inside a nested module when its tests happen to come first.
+    existing: dict[tuple[int, str, bool], list[ModuleSpan]] = {}
+    for old in reversed(_scan_modules(base_data)):
+        existing.setdefault((old.depth, old.name, old.function), []).append(old)
+    edits = []
+    for index, span in enumerate(cand_spans):
+        payload = candidate_data[span.start : span.end]
+        matches = existing.get((span.depth, span.name, span.function))
+        if matches:
+            prior = matches.pop()
+            start, end = prior.start, prior.end
+        elif span.depth:
+            prefix = _leading_product_bytes(candidate_data, span.start)
+            if not base_data.startswith(prefix):
+                raise ValueError(f"Nested #[cfg(test)] mod {span.name} has no matching base scope")
+            start = len(prefix)
+            if base_data.startswith(b"\r\n", start):
+                start += 2
+            elif base_data.startswith(b"\n", start):
+                start += 1
+            end = start
         else:
-            payload = b"\n" + payload
-    if after_insert and not after_insert.startswith(b"\n") and not payload.endswith(b"\n"):
-        payload = payload + b"\n"
-    spliced = before_insert + payload + after_insert
+            start = end = len(base_data)
+            if base_data and not base_data.endswith(b"\n"):
+                payload = b"\n" + payload
+        if not payload.endswith(b"\n") and (end == len(base_data) or base_data[end - 1 : end] == b"\n"):
+            payload += b"\n"
+        edits.append((start, end, index, payload))
+
+    spliced = base_data
+    for start, end, _, payload in sorted(edits, reverse=True):
+        spliced = spliced[:start] + payload + spliced[end:]
 
     if product_bytes(spliced).rstrip(b"\r\n") != product_bytes(base_data).rstrip(b"\r\n"):
         raise ValueError("Rust inline test splice altered product bytes")
@@ -525,6 +554,8 @@ def tests_kept(before: bytes, after: bytes) -> bool:
     def modules(data):
         return [(span.name, span.depth, data[span.start : span.end].strip()) for span in _scan_modules(data)]
 
+    if test_functions(before) or test_functions(after):
+        return False
     now = modules(after)
     if not all(module in now for module in modules(before)):
         return False

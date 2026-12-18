@@ -262,7 +262,9 @@ def results(text, *, build=None):
 
 
 _FUNCTION = re.compile(
-    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:(?:async|const|unsafe)[ \t]+)*fn[ \t]+([A-Za-z_]\w*)", re.M
+    r"(?:^|(?<=[{}]))[ \t]*(?:#\[[^\]\r\n]*\][ \t]*)*"
+    r"(?:pub(?:\([^)]*\))?[ \t]+)?(?:(?:async|const|unsafe)[ \t]+)*fn[ \t]+([A-Za-z_]\w*)",
+    re.M,
 )
 
 
@@ -290,7 +292,7 @@ def definitions(text):
                 end = index + 1
                 break
         start = match.start()
-        while start > position:  # the attributes and doc comments above it are part of it
+        while start > position and text[start - 1] == "\n":  # include preceding attribute and doc comment lines
             above = text.rfind("\n", position, start - 1) + 1
             if not text[max(above, position) : start].lstrip().startswith(("#[", "///")):
                 break
@@ -319,15 +321,17 @@ def changed_names(files):
     names = set()
     for path, before, after in files:
         if _is_mixed_rust_source(path) and rust_inline_tests.test_modules((after or "").encode()):
-            after_inline = rust_inline_tests.inline_test_text((after or "").encode())
+            after_inline = rust_inline_tests.inline_module_text((after or "").encode())
+            if not after_inline:
+                continue
+            before_inline = rust_inline_tests.inline_module_text((before or "").encode())
             new, new_rest = definitions(after_inline)
-            if before is None or not rust_inline_tests.test_modules(before.encode()):
+            if not before_inline:
                 if new:
                     names |= {(path, name) for name in new}
                 else:
                     names.add((path, None))
                 continue
-            before_inline = rust_inline_tests.inline_test_text(before.encode())
             old, old_rest = definitions(before_inline)
             if old_rest != new_rest:
                 names.add((path, None))
@@ -358,12 +362,42 @@ def changed_filter(root, changes, base_text):
     ``changes`` maps the changed test files to their status; ``base_text(path)`` reads a file on base.
     """
     files = []
+    standalone = {}
     for path, status in changes.items():
         if path.endswith(".rs") and status != "deleted":
             candidate = Path(root, path)
             after = candidate.read_text(errors="replace") if candidate.is_file() else ""
-            files.append((path, base_text(path) if status != "added" else None, after))
+            before = base_text(path) if status != "added" else None
+            if current := rust_inline_tests.test_functions(after.encode()):
+                old = rust_inline_tests.test_functions((before or "").encode())
+                standalone[Path(path)] = {
+                    name for name, body in current.items() if old.get(name, b"").strip() != body.strip()
+                }
+            files.append((path, before, after))
     if not files:
         return None
     names = changed_names(files)
-    return lambda test: defined_in(names, test)
+
+    def changed(test):
+        file, _, qualified = test.partition("::")
+        target = Path(file)
+        if "::" not in qualified and target in standalone and _is_mixed_rust_source(file):
+            return qualified in standalone[target]
+        if defined_in(names, test):
+            return True
+        # Cargo reports a separate module's tests under the declaring target, not the module file.
+        module, _, function = qualified.partition("::")
+        if not module.isidentifier() or target.suffix != ".rs":
+            return False
+        paths = (target.parent / f"{module}.rs", target.parent / module / "mod.rs")
+        if not any(function in standalone.get(path, ()) for path in paths):
+            return False
+        owner = Path(root, target)
+        return (
+            owner.is_file()
+            and not owner.is_symlink()
+            and sum(Path(root, path).is_file() for path in paths) == 1
+            and module in rust_inline_tests.external_test_modules(owner.read_bytes())
+        )
+
+    return changed
