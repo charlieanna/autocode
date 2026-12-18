@@ -5925,6 +5925,7 @@ class InterruptedRunTests(unittest.TestCase):
 
     def test_scenario_deadline_cutoff_preserves_run_identity_usage_turn_and_reason(self):
         """A scenario deadline cutoff preserves run_dir, turn, usage/cost snapshot and scenario_deadline reason (#4620)."""
+        scenario = catalog.load("discuss-then-design-then-build")
         last_cost = {
             "reported_usd": 1.25,
             "estimated_usd": None,
@@ -5970,6 +5971,9 @@ class InterruptedRunTests(unittest.TestCase):
                         run_dir = ws / ".autocode/runs/turn-cutoff-run"
                         run_dir.mkdir(parents=True)
                         (run_dir / "state.json").write_text("{}\n")
+                        report = scenario.turns[0].report
+                        (ws / report).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(scenario.reference / report, ws / report)
                         saved_run["path"] = run_dir
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     raise processes.CallTimeout(cmd, timeout, list(cleanup_errors))
@@ -5991,7 +5995,7 @@ class InterruptedRunTests(unittest.TestCase):
                     patch.object(Driver, "state") as private_state,
                     patch.object(verdict, "evaluate") as grade,
                 ):
-                    result = run.run_one(catalog.load("discuss-then-design-then-build"), args)
+                    result = run.run_one(scenario, args)
                     saved = json.loads((Path(result["evidence"]) / "result.json").read_text())
                 private_state.assert_not_called()
                 grade.assert_not_called()

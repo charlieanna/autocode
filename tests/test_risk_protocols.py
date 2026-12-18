@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import autocode_risk_acceptance as acceptance
 import autocode_risk_protocols as protocols
@@ -331,9 +332,24 @@ class ActualRiskProtocolTests(unittest.TestCase):
             os.kill(owned["pid"], 0)
         with self.assertRaises(ValueError):
             protocols.validate_transcript(raw, case)
+        return actual["elapsed_seconds"]
 
     def test_shared_deadline_still_kills_and_reaps_owned_worker(self):
-        self._assert_owned_worker_failure("while True: pass", "deadline", timeout=1)
+        # Expire the isolated supervisor's selector by its requested budget. The worker, SIGKILL
+        # and wait are real, but scheduler delays cannot consume the quarter-second cleanup reserve.
+        clock = """
+import selectors, subprocess, time
+now = 0
+time.monotonic = lambda: now
+def expire(selector, timeout):
+    global now
+    now += timeout
+    return []
+selectors.DefaultSelector.select = expire
+"""
+        with patch.object(protocols, "_SUPERVISOR", clock + protocols._SUPERVISOR):
+            elapsed = self._assert_owned_worker_failure("while True: pass", "deadline", timeout=1)
+        self.assertEqual(0.75, elapsed)  # the final quarter-second is reserved for cleanup
 
     def test_output_bound_still_kills_and_reaps_owned_worker(self):
         # Use the normal protocol budget so this case must reach the byte bound;
