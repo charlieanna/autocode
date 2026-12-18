@@ -136,7 +136,7 @@ def _is_non_directive_question(clause: str, prefix: str) -> bool:
 
 def requested_files(texts: list[str] | tuple[str, ...]) -> set[str]:
     """Literal file destinations. A later instruction to leave files alone clears earlier requests."""
-    outputs = set()
+    outputs: set[str] = set()
     for raw in texts:
         text = str(raw or "").strip()
         if _NO_FILE_EDITS.search(text):
