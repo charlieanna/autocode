@@ -770,7 +770,7 @@ class Driver:
                 self.acknowledge_pause(pause)
                 continue
             if not view["done"] and self.answered_explicitly(need):
-                self.serve(need)
+                self.serve(need, attempts=attempts)
                 self.resume_after_explicit = need.get("resolver_scope") in PERSON_ONLY_SCOPES
                 continue
             if not view["done"] and need["kind"] == "resume" and self.resume_after_explicit:
@@ -808,7 +808,7 @@ class Driver:
                 pending_view = after
             else:
                 try:
-                    self.serve(need)
+                    self.serve(need, attempts=attempts)
                 except UserAnswerRequired:
                     # A question the fixture cannot answer is a product stop;
                     # the scenario's expected ending and oracle judge it.
@@ -874,7 +874,7 @@ class Driver:
         if flag in self.flags[:-1]:
             self.flags[self.flags.index(flag) + 1] = model
 
-    def serve(self, need: dict) -> None:
+    def serve(self, need: dict, *, attempts=()) -> None:
         """Answer one gate the way a cooperative user would, recording every answer."""
         kind = need["kind"]
         if kind == "approve_plan":
@@ -998,6 +998,15 @@ class Driver:
                 args += ["--resolver-token", need["resolver_token"]]
             self.answers.extend(answers)
             self.call("answer", *args, action=True)
+            # Only a successful clarification can explain another Requirements pass. Keep the
+            # public attempt id so a correction cannot excuse a repeat on another turn.
+            if not permission and need.get("resolver_scope") == "clarification" and attempts:
+                prior = attempts[-1]
+                if prior.get("stage") == "requirements_gather" and prior.get("attempt_id"):
+                    for row in answers:
+                        if row["source"] == "person":
+                            row["requirements_attempt"] = prior["attempt_id"]
+                            row["stages_before_answer"] = list(self.last_stages)
         elif kind == "review":
             for criterion in need["criteria"]:
                 self.answers.append(
