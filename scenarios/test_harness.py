@@ -275,6 +275,14 @@ class DesignOrderingGroundingTests(unittest.TestCase):
 
 
 class ReviewFindingEvidenceTests(unittest.TestCase):
+    def test_both_pr_184_reviews_disclose_the_intended_policy_changes(self):
+        # The seed README describes the old policy. The reviewer needs the exceptions the PR was asked to make.
+        for case in ("review-planted-defects", "review-then-fix"):
+            with self.subTest(case=case):
+                brief = catalog.load(case).brief
+                for term in (".com", ".net", "SESSION_LIMIT_EXCEEDED", "four attempts", "0.5 seconds", ".org"):
+                    self.assertIn(term, brief)
+
     def test_finding_matches_rejects_location_only_and_vague_findings(self):
         planted = catalog.load("review-planted-defects")._oracle_module()
         vacuous = catalog.load("review-vacuous-tests")._oracle_module()
