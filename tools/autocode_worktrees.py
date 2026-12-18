@@ -45,15 +45,21 @@ import tempfile
 from pathlib import Path
 
 try:
+    from . import autocode_code_checkpoints as checkpoints
     from . import autocode_registry as registry
     from . import autocode_runner_files as runner_files
+    from . import autocode_scratch_projects as scratch_projects
     from . import autocode_source_scope as source_scope
+    from . import autocode_source_snapshot as source_snapshot
     from . import autocode_util as util
     from . import autocode_workspaces as workspaces
 except ImportError:
+    import autocode_code_checkpoints as checkpoints
     import autocode_registry as registry
     import autocode_runner_files as runner_files
+    import autocode_scratch_projects as scratch_projects
     import autocode_source_scope as source_scope
+    import autocode_source_snapshot as source_snapshot
     import autocode_util as util
     import autocode_workspaces as workspaces
 
@@ -85,7 +91,7 @@ def _git(root, *args, env=None, check=True):
 
 
 def local_excludes(workspace, *, state: RunState | None = None, run_dir=None, states=None) -> set[str]:
-    """Authenticated unchanged prior-review files outside approved scope to keep local on disk."""
+    """Keep authenticated documents local until a completed build delivers them."""
     loaded: list[dict] = []
     if state is not None:
         loaded = [cast(dict, state)]
@@ -115,15 +121,33 @@ def local_excludes(workspace, *, state: RunState | None = None, run_dir=None, st
         matched.append(row)
     if not matched:
         return set()
-    if len(matched) == 1:
-        only = cast("RunState", matched[0])
-        return runner_files.local_only(only, workspace, source_scope.paths(only))
     approved: set[str] = set()
     unchanged: set[str] = set()
     for row in matched:
         typed = cast("RunState", row)
-        approved.update(source_scope.paths(typed))
-        unchanged.update(runner_files.runner_files(typed, workspace)[1])
+        current = source_scope.paths(typed)
+        approved.update(current)
+        recorded, intact = runner_files.runner_files(typed, workspace)
+        unchanged.update(intact)
+        # Delivery advances the branch without moving HEAD. Resetting a previously
+        # delivered document to HEAD here would undo that delivery.
+        candidates = sorted(name for name in recorded if not runner_files._in_scope(name, current))
+        if not candidates:
+            continue
+        branch = _task_branch(workspace, state=typed)
+        if not branch and scratch_projects.selected(typed.get("workspace_bootstrap"), workspace):
+            branch = scratch_projects.DELIVERY_BRANCH
+        if not branch:
+            continue
+        tip = _git(workspace, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
+        if not tip or tip == _git(workspace, "rev-parse", "HEAD"):
+            continue
+        prior = checkpoints.tree_files(workspace, tip, paths=candidates)
+        base = checkpoints.tree_files(workspace, "HEAD", paths=candidates)
+        delivered = {name: blob for name, blob in prior.items() if base.get(name) != blob}
+        if not delivered.keys() <= intact or source_snapshot.copied_files(workspace, delivered) != delivered:
+            raise ValueError("A previously delivered document changed outside this turn's approved paths")
+        approved.update(delivered)
     return {name for name in unchanged if not runner_files._in_scope(name, approved)}
 
 

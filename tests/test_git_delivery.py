@@ -29,6 +29,8 @@ import autocode_scratch_preparation as preparation
 import autocode_source_scope as scope
 import autocode_util as util
 import autocode_verify as verify
+import autocode_workspaces as workspaces
+import autocode_worktrees as worktrees
 from goal_fixtures import body
 
 
@@ -948,13 +950,13 @@ class AtomicDeliveryTests(unittest.TestCase):
         payload = report_text or json.dumps({"verdict": "request_changes", "findings": [{"id": "F1"}]}) + "\n"
         return self._complete_document_turn("review", report_path, payload)
 
-    def _complete_document_turn(self, kind, report_path, payload, *, approved_path=None, mode=0o644):
+    def _complete_document_turn(self, kind, report_path, payload, *, approved_path=None, include=(), mode=0o644):
         revision = len(self.state.get("turns", [])) + 1
         if revision == 1:
             self.state.update(user_events=[], stages=[])
             self.git("checkout", "--", "app.py")
             (self.root / "test_app.py").unlink(missing_ok=True)
-        else:
+        elif self.state.get("goal_contract"):
             self.state.setdefault("contract_history", []).append(self.state.pop("goal_contract"))
             goals.invalidate(self.state, "New turn")
         before_ref = self.run / f"turn{revision}-start.before.json"
@@ -967,7 +969,7 @@ class AtomicDeliveryTests(unittest.TestCase):
                 "id": "M1",
                 "objective": self.state["task"],
                 "acceptance_criteria": ["C1"],
-                "affected_paths": [approved_path or report_path],
+                "affected_paths": [approved_path or report_path, *include],
             }
         ]
         review_contract = {"task_id": "task", "revision": revision, "body": review_plan}
@@ -1088,6 +1090,96 @@ class AtomicDeliveryTests(unittest.TestCase):
             ["app.py", "proposals/cache.md", "test_app.py"],
             self.git("diff", "--name-only", self.parent, "HEAD").splitlines(),
         )
+
+    def test_later_build_cannot_delete_an_explicitly_delivered_design_from_a_branch(self):
+        doc = "proposals/cache.md"
+        for mode in ("scratch", "task"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                selected = self.root
+                if mode == "task":
+                    metadata = workspaces.create(selected, "Design and build")
+                    self.root = Path(metadata["workspace"])
+                    branch = metadata["branch"]
+                    self.state.update(project_workspace=str(selected), task_branch=branch)
+                    deliver = worktrees.deliver
+                else:
+                    temporary = tempfile.TemporaryDirectory()
+                    self.addCleanup(temporary.cleanup)
+                    selected = Path(temporary.name).resolve()
+                    (selected / "keep").touch()
+                    self.root = workspaces.bootstrap(selected)
+                    self.state.update(workspace_bootstrap={"project": str(self.root), "selected": str(selected)})
+                    branch = project_delivery.BRANCH
+                    deliver = project_delivery.deliver
+                    (self.root / "app.py").write_text("old\n")
+                    self.git("add", "app.py")
+                    self.git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "seed")
+                self.run = self.root / ".autocode/runs/build"
+                self.run.mkdir(parents=True)
+                self.state.update(
+                    workspace=str(self.root), run_dir=str(self.run), base_commit=self.git("rev-parse", "HEAD")
+                )
+                self.state["task"] = "Design the cache."
+                self._complete_document_turn("design", doc, "# Design\n")
+                follow_up.accept(self.state, "Build and deliver the design.", self.root, "t1")
+                follow_up.plan_afresh(self.state)
+                self._complete_document_turn("build", "app.py", "version = 2\n", include=[doc])
+                self.assertTrue(deliver(self.state, self.root))
+                self.assertEqual("# Design", self.git("show", f"{branch}:{doc}"))
+                for version in (3, 4):
+                    tip = self.git("rev-parse", branch)
+                    follow_up.accept(self.state, "Update app.py only.", self.root, f"t{version}")
+                    self._complete_document_turn("build", "app.py", f"version = {version}\n")
+                    excluded = project_delivery.verification_excludes(self.state, self.root)
+                    self.assertTrue(deliver(self.state, self.root))
+                    self.assertEqual(["app.py"], self.git("diff", "--name-only", tip, branch).splitlines())
+                    self.assertEqual([], excluded)
+                    self.assertEqual("# Design", self.git("show", f"{branch}:{doc}"))
+                    if mode == "scratch":
+                        target = Path(project_delivery._read(self.root)["project"])
+                        self.assertEqual("# Design\n", (target / doc).read_text())
+                tip = self.git("rev-parse", branch)
+                util.atomic_json(self.run / "state.json", self.state)
+                self.assertEqual(
+                    self.git("rev-parse", f"{tip}^{{tree}}"), worktrees.source_tree(self.root, run_dir=self.run)
+                )
+                # The delivered bytes remain on the branch even if an older run lacks the feedback index.
+                self.state.pop("brief_feedback")
+                self.assertEqual(
+                    self.git("rev-parse", f"{tip}^{{tree}}"), worktrees.source_tree(self.root, state=self.state)
+                )
+                (self.root / doc).write_text("unapproved edit\n")
+                self.assertIn("not committed" if mode == "task" else "not delivered", deliver(self.state, self.root))
+                self.assertEqual(tip, self.git("rev-parse", branch))
+
+    def test_delivered_document_lookup_only_reads_the_selected_literal_paths(self):
+        self.assertEqual(
+            {"app.py": hashlib.sha256(b"old\n").hexdigest()},
+            trees.tree_files(self.root, self.parent, paths=["app.py", "missing.md"]),
+        )
+
+    def test_scratch_delivery_selection_requires_the_runs_exact_project(self):
+        project = self.root / ".autocode/projects/test"
+        record = {"selected": str(self.root), "project": str(project)}
+        self.assertEqual(self.root, project_delivery.scratch_projects.selected(record, project))
+        self.assertIsNone(project_delivery.scratch_projects.selected(record, project.parent / "other"))
+        self.assertIsNone(project_delivery.scratch_projects.selected({}, project))
+
+    def test_prior_atomic_delivery_receipt_still_refuses_an_unbound_narrower_build(self):
+        doc = "proposals/cache.md"
+        self.state["task"] = "Design caching."
+        self._complete_document_turn("design", doc, "# Design\n")
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py", doc), request="Build and deliver it.")
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        tip = self.git("rev-parse", "HEAD")
+        self.state.update(status="TASK_COMPLETE")
+        self._start_second_turn_fix(request="Update only the code.")
+        (self.root / "app.py").write_text("another fix\n")
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        self.assertEqual(tip, self.git("rev-parse", "HEAD"))
+        self.assertEqual("# Design", self.git("show", f"HEAD:{doc}"))
 
     def test_discussion_handoff_pins_only_the_requested_output_under_an_approved_directory(self):
         self.state["task"] = "Write notes/cache.json."
