@@ -85,10 +85,16 @@ PLANNING_BUDGET_FEEDBACK = (
 )
 
 
+def permission_request(need: dict) -> bool:
+    return need["kind"] == "answer" and "permission" in (need.get("request_kind"), need.get("resolver_scope"))
+
+
 def leaves_for_person(need: dict) -> bool:
     """Whether this need is an honest stop the driver must not answer for the user."""
-    return need["kind"] in ("resume", "retry_job", "recover_source") or (
-        need["kind"] == "answer" and need.get("resolver_scope") in PERSON_ONLY_SCOPES
+    return (
+        permission_request(need)
+        or need["kind"] in ("resume", "retry_job", "recover_source")
+        or (need["kind"] == "answer" and need.get("resolver_scope") in PERSON_ONLY_SCOPES)
     )
 
 
@@ -856,6 +862,7 @@ class Driver:
     def answered_explicitly(self, need: dict) -> bool:
         return (
             need["kind"] == "answer"
+            and (not permission_request(need) or bool(need.get("resolver_token")))
             and bool(self.explicit_answers)
             and bool(need.get("questions"))
             and all(question["id"] in self.explicit_answers for question in need["questions"])
@@ -879,12 +886,17 @@ class Driver:
             self.approvals.append(gate)
             self.call("approve-plan", "--approve-goal", need["token"], action=True)
         elif kind == "answer":
+            # Permission comes only from the exact scripted answers, never from a simulated person.
+            permission = permission_request(need)
+            if permission and not self.answered_explicitly(need):
+                raise UserAnswerRequired("A permission request requires explicit answers and its resolver token")
+            use_spec = self.person_spec and not permission
             # One CLI call with every answer: a published AutoResolver request
             # is consumed by the first answered invocation, so per-question
             # calls would answer once and then fail the token check.
             pairs = []
             answers = []
-            for question in need["questions"] if self.person_spec else ():
+            for question in need["questions"] if use_spec else ():
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
                 if review:
                     said = person_model.confirm(self.person_spec, question, live=self.person_live)
@@ -925,7 +937,7 @@ class Driver:
                 )
                 pairs.append(f"{question['id']}={said['answer']}")
             for question, answer, explicit in _scripted_answers(
-                [] if self.person_spec else need["questions"], self.explicit_answers, self.person, self.current_turn
+                [] if use_spec else need["questions"], self.explicit_answers, self.person, self.current_turn
             ):
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
                 if review:

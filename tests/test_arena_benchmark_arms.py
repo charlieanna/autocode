@@ -606,6 +606,47 @@ class ThreeArmArenaTests(ArenaCommandFixture, unittest.TestCase):
         single = self.run_scripted_agent("single-timing", "single", {"total_cost_usd": 0.5})
         self.assertIsNone(single["intervention_seconds"])
 
+    def test_permission_only_uses_exact_ids_while_clarifications_keep_topic_answers_and_defaults(self):
+        question = {"id": "Q1", "question": "Allow the exemption?"}
+        for answers in ({"exemption": "Allow"}, {"default": "Allow"}, {"answers": {"default": "Allow"}}):
+            with self.subTest(answers=answers):
+                self.assertEqual("Allow", arena._pick_answer(answers, question))
+                self.assertIsNone(arena._pick_answer(answers, question, exact=True))
+
+    def test_permission_ignores_automatic_answers_and_requires_the_complete_token_bound_batch(self):
+        question = {"id": "Q1", "question": "Allow the exemption?", "options": ["Allow", "Stop"]}
+        permission = {
+            "kind": "answer",
+            "resolver_scope": "permission",
+            "resolver_token": "current",
+            "questions": [question],
+        }
+        args = SimpleNamespace(approve_benchmark_plans=True)
+        done = {"status": "TASK_COMPLETE", "done": True}
+        for answers, changes in (
+            ({}, {}),
+            ({}, {"questions": [{"id": "Q1", "proposed_default": "Allow"}]}),
+            ({"default": "Allow"}, {}),
+            ({"answers": {"default": "Allow"}}, {}),
+            ({"answers": {"exemption": "Allow"}}, {}),
+            ({"Q2": "Stop"}, {"questions": [question, {"id": "Q2"}]}),
+            ({"Q1": "Stop"}, {"resolver_token": None}),
+            ({}, {"request_kind": "permission", "resolver_scope": None, "resolver_token": None}),
+        ):
+            with self.subTest(answers=answers, changes=changes):
+                stopped = {"status": "WAITING_FOR_USER", "needs": {**permission, **changes}}
+                run = MagicMock(run_dir=self.root)
+                run.advance_until_input.side_effect = [stopped, done]
+                self.assertEqual((stopped, 0, None, None), arena._drive_autocode_run(run, args, self.root, answers))
+                run.answer_many.assert_not_called()
+                run.advance_until_input.assert_called_once()
+        for answers in ({"Q1": "Stop"}, {"answers": {"Q1": "Stop"}, "default": "Allow"}):
+            with self.subTest(answers=answers):
+                run = MagicMock(run_dir=self.root)
+                run.advance_until_input.side_effect = [{"status": "WAITING_FOR_USER", "needs": permission}, done]
+                self.assertIs(done, arena._drive_autocode_run(run, args, self.root, answers)[0])
+                run.answer_many.assert_called_once_with({"Q1": "Stop"}, resolver_token="current")
+
     def test_drive_autocode_run_uses_proposed_default_on_non_blocker_question(self):
         run = MagicMock()
         run.run_dir = self.root / "mock-run-default"
