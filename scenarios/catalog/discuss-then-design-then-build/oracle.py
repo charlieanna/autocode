@@ -160,6 +160,29 @@ def decided(text):
     return "\n".join(kept)
 
 
+def _signatures(text):
+    """Keep keyword-only defaults and callbacks bound to the declaration that supplies them."""
+    spans = SPAN.findall(text)
+    called = {match[1] for span in spans if (match := SIGNATURE.match(span.strip()))}
+    for span in spans:
+        try:
+            function = ast.parse("def " + span.strip() + ": pass").body[0]
+        except SyntaxError:
+            continue
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        args = function.args
+        defaults = {arg.arg: value for arg, value in zip(args.kwonlyargs, args.kw_defaults, strict=True)}
+        callbacks = {
+            arg.arg
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            if (arg.annotation and "Callable" in ast.unparse(arg.annotation))
+            or (arg.arg in called and isinstance(defaults.get(arg.arg), (ast.Name, ast.Attribute)))
+            or re.search(r"`" + re.escape(arg.arg) + r"`.{0,60}(?:zero.argument|callable|callback)", text, re.I)
+        }
+        yield function, defaults, callbacks
+
+
 def freshness_policy(text):
     """Explicit decisions, outside rejected options; report each absent obligation."""
     patterns = {
@@ -175,8 +198,10 @@ def freshness_policy(text):
         "expiry_at_equality": r"(?:>=|greater than or equal|at (?:least|or after)).{0,40}(?:ttl|time.to.live)"
         r"|younger than.{0,40}(?:ttl|time.to.live)"
         r"|(?:age|elapsed|clock).{0,120}<(?!=).{0,40}(?:ttl|time.to.live)",
-        "no_stale": r"(?:never|no|not).{0,40}stale|stale.{0,40}(?:never|not|forbidden)",
-        "single_refresh": r"\bfetch(?:es|ing)?(?:\([^)]*\))?`?\s+(?:new\s+)?(?:metadata\s+)?(?:exactly\s+|only\s+)?once\b",
+        "no_stale": r"(?:never|no|not).{0,40}stale|stale.{0,40}(?:never|not|forbidden)"
+        r"|\b(?:never|not)\s+(?:return|serve|reuse)\s+expired\b",
+        "single_refresh": r"\bfetch(?:es|ing)?(?:\([^)]*\))?`?\s+(?:new\s+)?(?:metadata\s+)?(?:exactly\s+|only\s+)?once\b"
+        r"|\b(?:exactly|only)\s+one\s+fetch\b(?!\s+per\s+worker)",
         "atomic_publication": r"os\.replace|\brename|\batomic",
         "worker_reuse": r"workers?.{0,100}(?:reus\w*|shared)|(?:reus\w*|shared).{0,100}workers?",
         "upstream_errors": r"(?:propagat\w*|rais\w*|return\w*).{0,100}(?:upstream|fetch|HTTP).{0,40}errors?"
@@ -184,17 +209,23 @@ def freshness_policy(text):
     }
     text = decided(text)
     policy = {name: bool(re.search(pattern, text, re.I | re.S)) for name, pattern in patterns.items()}
-    for span in SPAN.findall(text):
-        try:
-            function = ast.parse("def " + span.strip() + ": pass").body[0]
-        except SyntaxError:
-            continue
-        if isinstance(function, ast.FunctionDef) and any(
-            arg.arg in ("ttl", "ttl_seconds")
-            for arg in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
-        ):
-            policy["caller_configurable"] = True
+    ttl_defaults = set()
+    for function, defaults, callbacks in _signatures(text):
+        for arg in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]:
+            if arg.arg in ("ttl", "ttl_seconds"):
+                policy["caller_configurable"] = True
+                default = defaults.get(arg.arg)
+                if isinstance(default, ast.Constant) and isinstance(default.value, (int, float)):
+                    ttl_defaults.add(default.value)
+        if "clock" in callbacks:
+            policy["injectable_clock"] = True
+    if ttl_defaults:
+        policy["default_3600"] = ttl_defaults == {3600}
     # Positive clauses cannot override an explicit contradictory policy elsewhere in the design.
+    if re.search(r"(?:^|[.,!]\s*|\b(?:always|may|must)\s+)(?:serve|return|reuse)\s+(?:expired|stale)\b", text, re.I):
+        policy["no_stale"] = False
+    if re.search(r"\b(?:always|must|should)\s+fetch\s+twice\b", text, re.I):
+        policy["single_refresh"] = False
     if re.search(
         r"\b(?:exclud\w*|except|not(?:\s+at)?)\s+(?:at\s+)?equality\b"
         r"|\b(?:fresh|hit|reuse)\b[^.\n]{0,100}<=\s*`?ttl"
@@ -226,27 +257,17 @@ def named_interface(text):
     modules = sorted({span for span in spans if MODULE.match(span)})
     callbacks = set()
     declarations = {}
-    for span in spans:
-        try:
-            function = ast.parse("def " + span.strip() + ": pass").body[0]
-        except SyntaxError:
-            continue
-        if not isinstance(function, ast.FunctionDef):
-            continue
+    for function, defaults, injected in _signatures(text):
         positional = [*function.args.posonlyargs, *function.args.args]
         arguments = [*positional, *function.args.kwonlyargs]
-        if (
-            function.returns
-            or function.args.kwonlyargs
-            or function.args.defaults
-            or any(arg.annotation for arg in arguments)
+        if defaults or (
+            function.name not in declarations
+            and (function.returns or function.args.defaults or any(arg.annotation for arg in arguments))
         ):
             declarations[function.name] = [arg.arg for arg in positional]
-        for argument in arguments:
-            if (argument.annotation and "Callable" in ast.unparse(argument.annotation)) or re.search(
-                r"`" + re.escape(argument.arg) + r"`.{0,60}(?:zero.argument|callable|callback)", text, re.I
-            ):
-                callbacks.add(argument.arg)
+            if defaults:
+                declarations[function.name].extend(["*", *sorted(defaults)])
+        callbacks.update(injected)
     signatures = {name: args for name, args in declarations.items() if not name.startswith("_")}
     for span in spans:
         match = SIGNATURE.match(span.strip())
@@ -254,7 +275,7 @@ def named_interface(text):
             continue
         names = [part.strip() for part in match.group(2).split(",") if part.strip()]
         exact = bool(names) and all(IDENTIFIER.match(name) for name in names)
-        if exact or match.group(1) not in signatures:
+        if match.group(1) not in declarations and (exact or match.group(1) not in signatures):
             signatures[match.group(1)] = names if exact else signatures.get(match.group(1))
     return modules, signatures
 
@@ -273,7 +294,7 @@ def seed_callables(seed):
 
 def definitions(project):
     """Names the code can call (app/ definitions, builtins, its standard-library imports), and the
-    positional parameters of each app/ function or class (its __init__), self and cls left out.
+    positional and keyword-only parameters of each app/ function or class, self and cls left out.
     The math module's names count too: a design's formula (`ceil(3600 / TTL_seconds)`) is
     arithmetic, not interface, and a live build that computed it another way failed on it."""
     names, params = set(dir(builtins)) | set(dir(math)), {}
@@ -294,8 +315,12 @@ def definitions(project):
                     )
                 )
                 if function is not None:
-                    args = [arg.arg for arg in [*function.args.posonlyargs, *function.args.args]]
-                    params.setdefault(node.name, set()).add(tuple(a for a in args if a not in ("self", "cls")))
+                    args = [*function.args.posonlyargs, *function.args.args]
+                    positional = tuple(arg.arg for arg in args if arg.arg not in ("self", "cls"))
+                    available = params.setdefault(node.name, set())
+                    available.add(positional)
+                    if function.args.kwonlyargs:
+                        available.add((*positional, "*", *sorted(arg.arg for arg in function.args.kwonlyargs)))
             elif isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, "level", 0):
                 modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""]
                 for module in modules:

@@ -332,29 +332,13 @@ def bugfix_entry(run: dict | None) -> str:
     return PIPELINE_ENTRY
 
 
-def _has_initial_triage(run: dict, model: list[str]) -> bool:
-    """Recognize only the named public triage/full reports, never a second unexplained pass.
-
-    Reports identify the kind of Requirements call, not correctness of the delivered
-    project. Product oracles still run independently. A turn's public view contains
-    earlier attempts too, so bind to its exact model-stage suffix before reading.
-    """
-    view = run.get("view") or {}
-    attempts = ((view.get("usage") or {}).get("accounting") or {}).get("attempts") or []
-    attempts = [
-        row
-        for row in attempts
-        if not row.get("runner_owned")
-        and row.get("stage") not in RUNNER_STAGES
-        and not str(row.get("stage")).endswith("_report_repair")
-    ][-len(model) :]
-    if [row.get("stage") for row in attempts] != model or not view.get("run_dir"):
+def _has_initial_triage(view: dict, attempts: list[dict]) -> bool:
+    """Only the named public triage/full reports establish an initial triage pass."""
+    if not view.get("run_dir"):
         return False
     reports = []
     root = Path(view["run_dir"]).resolve()
-    for row in attempts[:2]:
-        if row.get("exit_code") != 0 or any(row.get(key) for key in ("active", "rejected", "interrupted", "timed_out")):
-            return False
+    for row in attempts:
         try:
             path = Path(row["output"]).resolve()
             if not path.is_relative_to(root):
@@ -401,8 +385,8 @@ def run_checks(
     ``workflow`` is the kind of job the run should have recognized; the harness
     reads it from the status view's ``workflow`` field (README, "Workflows").
     ``after_requirements`` is the job's own first stage: Requirements must be the first model
-    stage, followed by that job. The full pass may have one documented initial triage
-    pass (#2940); repeated full passes or later Requirements calls still fail.
+    stage, followed by that job. Only a documented initial triage (#2940) or a new
+    answer to the preceding attempt (#4728) can explain a consecutive pass.
     """
     if run is None:
         return []
@@ -435,7 +419,40 @@ def run_checks(
             if stage not in RUNNER_STAGES and not str(stage).endswith("_report_repair")
         ]
         gathered = [stage for stage in model if stage in REQUIREMENTS_STAGES]
-        prefix = 2 if model[:2] == ["requirements_gather"] * 2 and _has_initial_triage(run, model) else 1
+        prefix = 1
+        if model[:2] == ["requirements_gather"] * 2:
+            # The public view includes earlier turns. Bind answers only to this turn's exact suffix.
+            attempts = ((view.get("usage") or {}).get("accounting") or {}).get("attempts") or []
+            attempts = [
+                row
+                for row in attempts
+                if not row.get("runner_owned")
+                and row.get("stage") not in RUNNER_STAGES
+                and not str(row.get("stage")).endswith("_report_repair")
+            ][-len(model) :]
+            answered = {
+                row["requirements_attempt"]
+                for row in run.get("answers") or []
+                if row.get("requirements_attempt")
+                and row.get("source") == "person"
+                and row.get("id")
+                and str(row.get("answer") or "").strip()
+            }
+            if [row.get("stage") for row in attempts] == model:
+                while prefix < len(model) and model[prefix] in REQUIREMENTS_STAGES:
+                    pair = attempts[prefix - 1 : prefix + 1]
+                    if any(
+                        row.get("exit_code") != 0
+                        or any(row.get(key) for key in ("active", "rejected", "interrupted", "timed_out"))
+                        for row in pair
+                    ):
+                        break
+                    prior = pair[0].get("attempt_id")
+                    if prior in answered:
+                        answered.remove(prior)
+                    elif prefix != 1 or not _has_initial_triage(view, pair):
+                        break
+                    prefix += 1
         checks.append(
             Check(
                 "requirements_first",

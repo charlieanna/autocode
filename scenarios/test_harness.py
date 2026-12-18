@@ -1748,6 +1748,48 @@ class DriverAnswerTests(unittest.TestCase):
         self.call = call_patch.start()
         self.addCleanup(call_patch.stop)
 
+    def test_clarifications_and_corrections_record_the_public_attempt_just_answered(self):
+        self.driver.person = catalog.load("discuss-then-design-then-build").person_answers
+        views = []
+        attempts = []
+        for name, prompt in (("Q1", "What traffic?"), ("requirements-review-abc", "Confirm the freshness policy?")):
+            attempts.append({"stage": "requirements_gather", "attempt_id": name + "-attempt"})
+            views.append(
+                {
+                    "done": False,
+                    "needs": {
+                        "kind": "answer",
+                        "resolver_scope": "clarification",
+                        "resolver_token": "token",
+                        "questions": [{"id": name, "question": prompt, "proposed_default": "plan"}],
+                    },
+                    "usage": {"accounting": {"attempts": list(attempts)}},
+                }
+            )
+        with patch.object(self.driver, "view", side_effect=[*views, {"done": True, "needs": None}]):
+            self.driver.until_stopped()
+        first, correction = self.driver.answers
+        self.assertEqual("Q1-attempt", first["requirements_attempt"])
+        self.assertEqual("requirements-review-abc-attempt", correction["requirements_attempt"])
+        self.assertTrue(correction["requirements_review"])
+        self.assertEqual(["requirements_gather"] * 2, correction["stages_before_answer"])
+
+    def test_a_refused_answer_or_permission_cannot_justify_a_requirements_restart(self):
+        self.driver.explicit_answers = {"Q1": "forty"}
+        need = {
+            "kind": "answer",
+            "resolver_scope": "clarification",
+            "resolver_token": "token",
+            "questions": [{"id": "Q1", "question": "How many?"}],
+        }
+        attempts = [{"stage": "requirements_gather", "attempt_id": "first"}]
+        self.call.side_effect = DriveError("refused")
+        with self.assertRaises(DriveError):
+            self.driver.serve(need, attempts=attempts)
+        self.call.side_effect = None
+        self.driver.serve(dict(need, resolver_scope="permission"), attempts=attempts)
+        self.assertFalse(any(row.get("requirements_attempt") for row in self.driver.answers))
+
     def test_explicit_no_default_uses_the_offered_rounding_rule(self):
         selected = "Round to nearest with ties to even, producing `-273.2 C`."
         question = {
@@ -2942,6 +2984,80 @@ class RunChecksTests(unittest.TestCase):
 
     def test_documented_triage_then_full_requirements_precedes_review(self):
         self.assertTrue(all(self.check_triaged_review(self.triaged_review()).values()))
+
+    def test_triage_checks_the_current_attempts_under_their_view(self):
+        view = self.triaged_review()["view"]
+        attempts = view["usage"]["accounting"]["attempts"]
+        self.assertTrue(oracle._has_initial_triage(view, attempts[:2]))
+
+    def test_requirements_can_refresh_only_after_an_answer_to_that_attempt(self):
+        stages = ["requirements_gather"] * 3 + ["draft_plan"]
+        attempts = [{"stage": stage, "attempt_id": str(i), "exit_code": 0} for i, stage in enumerate(stages)]
+        q = {"id": "Q1", "source": "person", "answer": "forty", "requirements_attempt": "0"}
+        correction = {
+            "id": "requirements-review-abc",
+            "source": "person",
+            "answer": "Use one hour.",
+            "requirements_review": True,
+            "requirements_attempt": "1",
+        }
+
+        def checks(answers, rows=attempts):
+            record = {
+                "view": {"workflow": "discuss", "usage": {"accounting": {"attempts": rows}}},
+                "model_stages": stages,
+                "answers": answers,
+            }
+            return {
+                row.name: row.ok
+                for row in oracle.run_checks(record, workflow="discuss", after_requirements="draft_plan")
+            }
+
+        self.assertTrue(all(checks([q, correction]).values()))
+        prior = dict(attempts[0], attempt_id="earlier-turn")
+        self.assertTrue(all(checks([q, correction], [prior, *attempts]).values()))
+        for invalid in (
+            [q],
+            [q, dict(correction, requirements_attempt="0")],
+            [q, dict(correction, requirements_attempt="earlier-turn")],
+            [q, dict(correction, answer="")],
+            [q, dict(correction, source="approval")],
+            [q, dict(correction, source="proposed_default")],
+        ):
+            with self.subTest(answers=invalid):
+                result = checks(invalid, [prior, *attempts])
+                self.assertFalse(result["requirements_first"])
+                self.assertFalse(result["job_starts_after_requirements"])
+        for problem in (
+            {"active": True},
+            {"exit_code": 1},
+            {"rejected": True},
+            {"interrupted": True},
+            {"timed_out": True},
+        ):
+            with self.subTest(problem=problem):
+                rows = [*attempts[:2], {**attempts[2], **problem}, attempts[3]]
+                self.assertFalse(checks([q, correction], rows)["requirements_first"])
+
+    def test_a_documented_initial_triage_can_be_followed_by_a_correction(self):
+        record = self.triaged_review()
+        attempts = record["view"]["usage"]["accounting"]["attempts"]
+        attempts[1]["attempt_id"] = "full"
+        attempts.insert(2, dict(attempts[1], attempt_id="revised"))
+        record["stages"] = [row["stage"] for row in attempts]
+        record["answers"] = [
+            {
+                "id": "requirements-review-1",
+                "answer": "Review both files",
+                "source": "person",
+                "requirements_review": True,
+                "requirements_attempt": "full",
+            }
+        ]
+        self.assertTrue(all(self.check_triaged_review(record).values()))
+        record["stages"].append("requirements_gather")
+        attempts.append(dict(attempts[1], attempt_id="late"))
+        self.assertFalse(self.check_triaged_review(record)["requirements_first"])
 
     def test_question_triage_and_runner_records_keep_the_same_order(self):
         record = self.triaged_review()
@@ -4219,6 +4335,66 @@ class TurnTests(unittest.TestCase):
         signature = full.replace(clauses["caller_configurable"], "").replace(clauses["injectable_clock"], "")
         signature += "\n`metadata(tld: str, *, ttl: float = 3600, clock: Callable[[], float] | None = None) -> dict`"
         self.assertTrue(all(policy(signature).values()), policy(signature))
+
+    def test_design_signature_keeps_keyword_defaults_and_called_parameters_together(self):
+        functions = catalog.load("discuss-then-design-then-build").oracle().__globals__["_signatures"]
+        text = "Use `lookup(key, *, ttl=3600, clock=time.time, read=reader)`. Sample `clock()`."
+        function, defaults, callbacks = next(functions(text))
+        self.assertEqual("lookup", function.name)
+        self.assertEqual(3600, defaults["ttl"].value)
+        self.assertEqual({"clock"}, callbacks)
+
+    def test_cache_design_settles_policy_with_keyword_defaults_and_behavioral_examples(self):
+        policy = catalog.load("discuss-then-design-then-build").oracle().__globals__["freshness_policy"]
+        text = (
+            "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Sample `clock()`. "
+            "Do not return expired data. Assert exactly one fetch across both workers."
+        )
+        for decision in ("default_3600", "injectable_clock", "no_stale", "single_refresh"):
+            with self.subTest(decision=decision):
+                self.assertTrue(policy(text)[decision])
+                self.assertFalse(policy("## Alternatives\n" + text)[decision])
+        self.assertTrue(policy("`lookup(key, *, ttl_seconds=3_600)`")["default_3600"])
+        self.assertFalse(policy("`metadata('com', ttl=3600)`")["default_3600"])
+        self.assertFalse(policy(text.replace("clock=time.time", "clock=123"))["injectable_clock"])
+        self.assertFalse(policy(text.replace("exactly one fetch", "one fetch per worker"))["single_refresh"])
+        self.assertFalse(policy(text.replace("Do not return", "Return"))["no_stale"])
+        for decision, conflict in (
+            ("default_3600", "Use `lookup(key, *, ttl=30)`."),
+            ("no_stale", "On failure, return expired data."),
+            ("single_refresh", "Workers must fetch twice."),
+        ):
+            with self.subTest(conflict=conflict):
+                self.assertFalse(policy(text + " " + conflict)[decision])
+                self.assertTrue(policy(text + "\n## Rejected\n" + conflict)[decision])
+
+    def test_keyword_callback_is_bound_by_the_signature_and_its_use(self):
+        interface = catalog.load("discuss-then-design-then-build").oracle().__globals__["named_interface"]
+        text = "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Call `clock()` and `publish(record)`."
+        for name in ("clock", "read_time"):
+            with self.subTest(parameter=name):
+                _, calls = interface(text.replace("clock", name))
+                self.assertEqual({"metadata": ["tld", "*", *sorted([name, "ttl"])], "publish": ["record"]}, calls)
+        for other in (text.replace("time.time", "None"), text + " Also export `clock(unit: str)`."):
+            self.assertIn("clock", interface(other)[1])
+
+    def test_injected_keyword_must_be_available_in_the_built_interface(self):
+        helpers = catalog.load("discuss-then-design-then-build").oracle().__globals__
+        text = "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Call `clock()`. Existing calls use `metadata(tld)`."
+        _, signatures = helpers["named_interface"](text)
+        wanted = tuple(signatures["metadata"])
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root)
+            (project / "app").mkdir()
+            code = project / "app/cache.py"
+            for keywords, matches in (("clock=time.time, ttl=3600", True), ("ttl=3600", False)):
+                with self.subTest(keywords=keywords):
+                    code.write_text(f"def metadata(tld, *, {keywords}): pass\n")
+                    _, params = helpers["definitions"](project)
+                    self.assertIn(
+                        ("tld", "*", *sorted(key.split("=")[0] for key in keywords.split(", "))), params["metadata"]
+                    )
+                    self.assertEqual(matches, wanted in params["metadata"])
 
     def test_injected_callback_is_not_an_export_but_missing_public_interface_is(self):
         interface = catalog.load("discuss-then-design-then-build").oracle().__globals__["named_interface"]
