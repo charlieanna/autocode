@@ -104,6 +104,23 @@ class ReplayTests(unittest.TestCase):
                 )
                 self.assertIn(error, saved["undetermined"][0]["reason"])
 
+    def test_an_aborted_session_cannot_supply_the_expected_baseline_exit(self):
+        command = "python3 -m unittest test_app"
+        state = {"current_task": {"validation_plan": [f"[baseline exit 1] `{command}`"]}}
+        aborted = {"aborted": {"exit_code": 1, "diagnostic": "session interrupted"}}
+        with self.assertRaises(check_replay.check_outcome.CheckUndetermined) as stopped:
+            check_replay.replay(
+                [],
+                "/ws",
+                self.run_dir,
+                self.record,
+                lambda *a, **kw: self.fail("Candidate should not run"),
+                approved_state=state,
+                base_run=lambda *a, **kw: {**receipt(1), "results": aborted},
+            )
+        self.assertIn("session interrupted", stopped.exception.receipt["undetermined"][0]["reason"])
+        self.assertFalse(state.get("missing_prerequisites"))
+
     def test_g1_a_passing_replay_still_runs_each_distinct_command_once_and_writes_a_pass_receipt(self):
         checks = [
             {"command": "pytest -q", "exit_code": 0, "evidence_ref": "event:a"},

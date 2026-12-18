@@ -447,19 +447,20 @@ def replay(
         if isinstance(row, dict) and row.get("id")
     ]
 
-    def runner_not_started(command, receipt):
-        # A missing runner can exit with exactly the code the plan expects from a failing test.
+    def inconclusive(command, receipt, *, baseline=False):
+        # An exit code can match the planned failure even when the runner never started or aborted.
         outcome = check_outcome.classify(receipt)
-        if outcome["reason"] != check_outcome.RUNNER_NOT_STARTED:
+        if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
+            criteria = [
+                str(row["id"])
+                for row in contract_criteria
+                if command in verification_plan.commands(row.get("verification_method") or "")
+                or command in str(row.get("verification_method") or "")
+            ]
+            prereq_entries.append(missing_prerequisite.entry(receipt, command, criteria))
+        elif not baseline or outcome["outcome"] != check_outcome.UNDETERMINED:
             return False
-        criteria = [
-            str(row["id"])
-            for row in contract_criteria
-            if command in verification_plan.commands(row.get("verification_method") or "")
-            or command in str(row.get("verification_method") or "")
-        ]
         undetermined.append({"reason": check_outcome.describe(f"check `{command}`", outcome), "command": command})
-        prereq_entries.append(missing_prerequisite.entry(receipt, command, criteria))
         return True
 
     proof = state.get("regression_proof") or {}
@@ -493,7 +494,7 @@ def replay(
             "source_uncertain": "; ".join(source_errors),
         }
         baseline_rows.append(row)
-        if runner_not_started(command, receipt):
+        if inconclusive(command, receipt, baseline=True):
             break
         results = receipt.get("results") or {}
         if (
@@ -588,7 +589,7 @@ def replay(
         )
         if source_reason := seen[key]["source_uncertain"]:
             undetermined.append({"reason": source_reason, "command": command})
-        elif receipt is not None and runner_not_started(command, receipt):
+        elif receipt is not None and inconclusive(command, receipt):
             break
         compared = (
             _failed_check(rows[-1]) and base_run is not None and command in prescribed and not progressive_context
