@@ -1933,6 +1933,110 @@ class PerTestBaseFailureTests(unittest.TestCase):
     }
     POSITIVE_NODE = "test('positive', () => assert.strictEqual(height(), 40));\n"
 
+    def test_only_proven_ids_may_be_absent_from_original_comparison(self):
+        from .test_superseded_tests import results
+
+        old = "test_old.Legacy.test_width"
+        kept = "test_kept.Other.test_width"
+        broken = "test_host.Env.test_config"
+        base = results([broken], [old, kept])
+        original = results([broken], [kept])
+        candidate = results([broken], [kept, "test_new.New.test_width"])
+        edited = [{"file": "test_old.py", "test": "test_width"}]
+        self.assertIsNone(guard._base_explains(original, candidate, base, edited_entries=edited))
+        for label, before, after, expected in (
+            ("only proved deletion", original, candidate, True),
+            ("other original gone", results([broken]), candidate, False),
+            ("other candidate gone", original, results([broken]), False),
+            ("new failure", results([broken, kept]), results([broken, kept]), False),
+            ("deleted test failed", results([broken, old], [kept]), candidate, False),
+        ):
+            with self.subTest(label=label):
+                comparison = guard._base_explains(before, after, base, edited_entries=edited, omitted={old})
+                self.assertEqual(expected, comparison is not None)
+
+    def test_completion_rechecks_the_recorded_deleted_files(self):
+        from .test_superseded_tests import Gate
+
+        old = "test_old.py"
+        test = "import unittest\nclass T(unittest.TestCase):\n    def test_width(self):\n        pass\n"
+        self.bind(
+            {old: test, "test_kept.py": test.replace("width", "height")},
+            f"{shlex.quote(sys.executable)} -m unittest -v",
+        )
+        Gate.approve(self, [{"file": old, "test": "test_width"}])
+        (self.project / old).unlink()
+        revision = guard.source_scope.snapshot(self.project, self.state)["revision"]
+        digest = self.state["settings"]["protected_tests"]["files"][old]["sha256"]
+        self.state["regression_proof"] = {
+            "verdict": "PASS",
+            "source_revision": revision,
+            "deleted_test_ids": {old: {"sha256": digest, "tests": ["test_old.T.test_width"]}},
+        }
+        result = self.replay()
+        self.assertEqual([old], result["superseded"]["deleted_files"])
+        self.assertTrue(Gate.accept(self, result))
+        with patch.dict(self.state, regression_proof={}):
+            self.assertFalse(guard.ready(self.state, revision))
+        # A rewritten list, even with a matching receipt digest, is not the approved proof.
+        path = Path(result["receipt"])
+        for changed in ({**result["superseded"], "deleted_files": ["test_kept.py"]}, {}, "invalid"):
+            with self.subTest(changed=changed):
+                result["superseded"] = changed
+                path.write_text(json.dumps({k: v for k, v in result.items() if k not in ("receipt", "receipt_sha256")}))
+                result["receipt_sha256"] = guard.util.file_hash(path)
+                self.assertFalse(guard.ready(self.state, revision))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_proven_deletion_and_unrelated_node_base_failure(self):
+        # #4715: the original overlay intentionally lacks a whole superseded file.
+        # An unrelated failure runs on all three trees, making the base comparison necessary.
+        import autocode_regression as regression
+
+        from .test_superseded_tests import Gate
+
+        old = "test/old.test.js"
+        original = "const test = require('node:test');\ntest('retired', () => {});\n"
+        self.bind({**self.NODE, old: original}, "node --test")
+        self.state.update(base_commit=self.base)
+        self.state["settings"]["regression"] = {"test_command": "node --test"}
+        Gate.approve(self, [{"file": old, "test": "retired"}], method="test: test_ac1_height")
+        (self.project / old).unlink()
+        self.change(
+            {
+                "layout.js": "exports.height = () => 40;\n",
+                "test/a.test.js": self.NODE["test/a.test.js"]
+                + self.POSITIVE_NODE.replace("positive", "test_ac1_height"),
+            }
+        )
+        with patch.object(verify.diff_coverage, "collect", return_value=None):
+            proof = regression.prove(self.state, self.project, self.run)
+        self.assertEqual("PASS", proof["verdict"], proof.get("failures"))
+        self.assertEqual([f"{old}::retired"], proof["deleted_test_ids"][old]["tests"])
+        result = self.replay()
+        self.assert_excused(result, ["test/z.test.js::as root"])
+        self.assertEqual([old], result["superseded"]["deleted_files"])
+        for half in ("candidate", "original"):
+            self.assertEqual(1, result[half]["exit_code"])
+            self.assertEqual(["test/z.test.js::as root"], result[half]["results"]["failed"])
+
+        revision = result["source_revision"]
+        evidence = proof["deleted_test_ids"][old]
+        for label, change in (
+            ("stale proof", {"source_revision": "older"}),
+            ("unproven", {"verdict": "FAIL"}),
+            ("wrong bytes", {"deleted_test_ids": {old: {**evidence, "sha256": "other"}}}),
+            ("unapproved test", {"deleted_test_ids": {old: {**evidence, "tests": [f"{old}::other"]}}}),
+            ("altered ids", {"deleted_test_ids": {old: {**evidence, "tests": evidence["tests"] * 2}}}),
+            ("missing receipt", {"path": None}),
+            ("wrong receipt", {"receipt_sha256": "other"}),
+            ("missing ids", {"deleted_test_ids": {}}),
+        ):
+            with self.subTest(label=label), patch.dict(self.state, regression_proof={**proof, **change}):
+                self.assertFalse(guard.ready(self.state, revision))
+        (self.project / old).write_text(original)
+        self.assertFalse(guard.ready(self.state, revision))
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_node_test_that_fails_on_the_base_is_excused_by_per_test_outcome(self):
         self.bind(self.NODE, "node --test")
