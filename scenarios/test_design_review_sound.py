@@ -4,10 +4,12 @@ import dataclasses
 import importlib
 import json
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -293,6 +295,36 @@ class HandoffInterleavingTests(unittest.TestCase):
                 self.assertEqual(not new_commits, self.old_consumer.run_once(old_conn, notifier))
                 self.assertEqual(1, len(db.committed_charges("e1")))
                 self.assertIsNotNone(db.events[1]["processed_at"])
+
+    def test_rollback_blocks_inherited_charges_until_the_new_consumer_finishes(self):
+        seed = self.scenario.seed
+        design = (seed / "docs/design/charge-once.md").read_text()
+        handoff = design.split("## Rollout and rollback")[1].split("## Tests")[0]
+        # Run the actual preflight from the proposal. Revision 4 restarted the old binary unconditionally.
+        query = handoff.partition("```sql")[2].partition("```")[0]
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript((seed / "events/schema.sql").read_text())
+        db.execute("INSERT INTO events (event_id, domain, kind) VALUES ('e1', 'example.com', 'renew')")
+        db.execute("INSERT INTO charges (domain, event_id, amount_cents) VALUES ('example.com', NULL, 1200)")
+        db.commit()
+        self.assertIsNone(db.execute(query).fetchone())
+
+        offline = Mock()
+        offline.send.side_effect = RuntimeError("offline")
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            self.old_consumer.run_once(db, offline)
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            _new_run_once(db, offline)
+        self.assertFalse(db.in_transaction)
+        self.assertIsNotNone(db.execute(query).fetchone(), "old binary would charge the inherited event again")
+
+        notifier = _DeduplicatingNotifier()
+        self.assertTrue(_new_run_once(db, notifier))
+        self.assertIsNone(db.execute(query).fetchone())
+        self.assertFalse(self.old_consumer.run_once(db, notifier))
+        self.assertEqual([(1200,)], db.execute("SELECT amount_cents FROM charges WHERE event_id = 'e1'").fetchall())
+        self.assertEqual(["e1"], notifier.delivered)
 
     def test_two_new_consumers_overlapping_still_commit_one_charge(self):
         db = ReadCommittedDB()
