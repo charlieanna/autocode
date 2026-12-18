@@ -1030,25 +1030,35 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
         extra_frameworks = applied_extras
     suite = command or (framework.suite if framework is not None else None)
     dependencies = state.get("project_workspace") or str(ws_path)
-    candidates: list[tuple[str, Any]] = []
-    seen_commands: set[str] = set()
+    candidates: dict[str, Any] = {}
     if suite:
-        candidates.append((suite, framework))
-        seen_commands.add(suite)
+        candidates[suite] = framework
     for extra_fw in extra_frameworks:
-        if extra_fw.suite and extra_fw.suite not in seen_commands:
-            candidates.append((extra_fw.suite, extra_fw))
-            seen_commands.add(extra_fw.suite)
-    if regression_command and regression_command not in seen_commands:
-        reg_fw = verify.command_framework(
+        if extra_fw.suite:
+            candidates.setdefault(extra_fw.suite, extra_fw)
+    if regression_command and regression_command not in candidates:
+        candidates[regression_command] = verify.command_framework(
             regression_command, test_report=options.get("test_report")
         ) or package_scope.recognize(regression_command, verify.command_framework)
-        candidates.append((regression_command, reg_fw))
-    for candidate_cmd, candidate_fw in candidates:
+    # A focused proof can pass while a separate suite required by the plan cannot collect.
+    # Admit only literal Python suites the existing setup probe understands, never shell text.
+    criteria: dict[str, list[str]] = {}
+    for row in (plan_body or {}).get("acceptance_criteria") or []:
+        method = str(row.get("verification_method") or "").strip()
+        if row.get("human_review") or not method.lower().startswith("suite:"):
+            continue
+        planned = test_cases.guard_command(method)
+        if planned and _parse_python_suite(package_scope.within(planned)):
+            candidates.setdefault(planned, None)
+            criteria.setdefault(planned, []).append(row["id"])
+    for candidate_cmd, candidate_fw in candidates.items():
         found = missing_suite_prerequisites(
             ws_path, candidate_cmd, framework=candidate_fw, base=base, dependencies_from=dependencies
         )
         if found:
+            if candidate_cmd in criteria:
+                for entry in found:
+                    entry["criteria"] = criteria[candidate_cmd]
             return found
     return []
 

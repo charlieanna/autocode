@@ -423,6 +423,102 @@ class SuiteEnvironmentPrerequisiteTests(unittest.TestCase):
 
         return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
 
+    def test_a_plan_suite_needs_its_own_environment_even_with_a_working_focused_command(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import autocode_run_view as run_view
+
+        project = Project(self._humanize_files())
+        self.addCleanup(project.close)
+        focused = f"{sys.executable} -m pytest -q tests/test_number.py"
+        state = {
+            "task": "Add superscript map to intword",
+            "task_id": "task-4703",
+            "version": 3,
+            "workspace": str(project.root),
+            "base_commit": self._git_head(project.root),
+            "status": "RUNNING",
+            "settings": {"regression": {"test_command": focused}},
+            "answers": {},
+            "user_events": [],
+            "brief_feedback": [],
+        }
+        body = self._plan_body()
+        self.assertEqual([], plan_test_suite.environment_prerequisites(state, body))
+        body["acceptance_criteria"].append(
+            {
+                "id": "AC5",
+                "criterion": "The project suite still passes",
+                "verification_method": "suite: run `python -m pytest` in the prepared project test environment",
+                "human_review": False,
+            }
+        )
+        body["milestones"][0]["acceptance_criteria"].append("AC5")
+        with patch.dict(os.environ, PATH=f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"):
+            lifecycle.install_draft(state, body, origin="planner_draft")
+            self.assertEqual("PAUSED_TASK_PREFLIGHT", state["status"])
+            missing = run_view.view(state)["missing_prerequisites"]
+            self.assertEqual(
+                {"fake_freezegun_4624", "benchmark", "pytest-codspeed"}, {m["prerequisite"] for m in missing}
+            )
+            self.assertTrue(all(m["criteria"] == ["AC5"] and m["command"] == "python -m pytest" for m in missing))
+            self.assertEqual(focused, state["settings"]["regression"]["test_command"])
+            token = lifecycle.token(state["goal_contract"])
+            state.update(status="AWAITING_GOAL_APPROVAL", displayed_goal=token)
+            with self.assertRaisesRegex(ValueError, "fake_freezegun_4624"):
+                lifecycle.approve(state, token)
+
+        with tempfile.TemporaryDirectory() as folder:
+            ready = self._create_isolated_venv(Path(folder) / "venv")
+            with patch.dict(os.environ, PATH=f"{ready.parent}{os.pathsep}{os.environ['PATH']}"):
+                lifecycle.approve(state, token)
+                self.assertTrue(lifecycle.approved(state))
+                self.assertEqual([], run_view.view(state)["missing_prerequisites"])
+
+    def test_only_distinct_declared_python_suites_are_probed_in_their_own_directories(self):
+        from unittest.mock import patch
+
+        project = Project(
+            {"one/tests/test_ok.py": "def test_ok(): pass\n", "two/tests/test_dep.py": "import fake_dep_4703\n"}
+        )
+        self.addCleanup(project.close)
+        focused = f"cd one && {sys.executable} -m pytest"
+        extra = f"cd two && {sys.executable} -m pytest"
+        state = {
+            "workspace": str(project.root),
+            "base_commit": self._git_head(project.root),
+            "settings": {"regression": {"test_command": focused}},
+        }
+        body = self._plan_body()
+        rows = body["acceptance_criteria"]
+        rows.append({"id": "manual", "verification_method": "suite: run `python -m pytest`", "human_review": True})
+        for i, method in enumerate(
+            (
+                "compile: run `python -m pytest`",
+                "guard: run `python -m pytest`",
+                "Run `python -m pytest`",
+                "suite: run `python -m pytest && echo done`",
+                "suite: run `sh -c 'python -m pytest'`",
+                "suite: run `npm test`",
+            )
+        ):
+            rows.append({"id": f"ignored{i}", "verification_method": method})
+        rows.extend(
+            {"id": f"S{i}", "verification_method": f"suite: run `{cmd}`"}
+            for i, cmd in enumerate((focused, extra, extra))
+        )
+        with patch.object(
+            plan_test_suite, "missing_suite_prerequisites", wraps=plan_test_suite.missing_suite_prerequisites
+        ) as probe:
+            missing = plan_test_suite.environment_prerequisites(state, body)
+        self.assertEqual([focused, extra], [call.args[1] for call in probe.call_args_list])
+        self.assertEqual(["fake_dep_4703"], [item["prerequisite"] for item in missing])
+        self.assertEqual(["S1", "S2"], missing[0]["criteria"])
+        self.assertEqual(str(project.root / "two"), missing[0]["working_dir"])
+
     def test_detects_missing_module_and_pytest_plugin_at_selected_cwd_and_interpreter(self):
         import tempfile
         from pathlib import Path
