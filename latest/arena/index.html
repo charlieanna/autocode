@@ -2132,7 +2132,7 @@ repetitions, original limits and all-outcome reporting beside the catalogue.
 It contains no campaign results and is not an automatic runner.</p>
 <h2 id="start-with-the-included-projects">Start with the included projects<a class="headerlink" href="#start-with-the-included-projects" title="Permanent link">&para;</a></h2>
 <p>The checkout includes eight original pinned upstream bug cases in
-<a href="https://github.com/charlieanna/autocode/blob/14842b7fdb13ec007f8143051efbee80c202c443/arena/catalog.json"><code>arena/catalog.json</code></a>: three starter Python cases and five
+<a href="https://github.com/charlieanna/autocode/blob/7b6a865d39f8c9d304d672454288ffa29980fbac/arena/catalog.json"><code>arena/catalog.json</code></a>: three starter Python cases and five
 hard cases across Python, TypeScript and Go. A ninth declaration is a separate
 corrected TypeScript successor; it preserves the original case and results.
 Problem descriptions and self-contained oracles live under <code>arena/cases/</code>; the
@@ -2302,6 +2302,21 @@ relevant fixes, not all intervening upstream changes.</p>
 <p>These are public historical exercises. The holdout split controls which evidence
 an improvement proposal exposes; it does not make a public fix private. Fresh
 private tasks are needed for stronger generalization claims.</p>
+<p>Before ingestion, Arena runs each case’s <code>baseline_commands</code> in a disposable
+export of the exact base, including any test overlay. A missing tool or failing
+suite stops preparation. Read <code>&lt;arena&gt;/&lt;case&gt;-baseline.log</code> for the revision,
+commands and output. Use the same tools and dependency versions for the live
+run. The export has a temporary home, C.UTF-8 locale and a minimal environment.
+Use a trusted checkout and isolated machine as for the oracle.</p>
+<p>For Django put Python 3.12 with asgiref and sqlparse on PATH. For pytest put
+Python 3.11 and uv on PATH and export an absolute <code>UV_CACHE_DIR</code>. Populate
+that cache once from a clean export of the pinned pytest commit with the
+catalog command, omitting <code>--offline</code>. The check builds the revision with
+its declared testing extra. The archive needs a version for setuptools-scm.
+The pinned attrs, Pygments and setuptools versions preserve the revision’s
+comparison, highlighting and namespace-package behavior. The ordinary suite
+uses the default tox dependencies. The separate pexpect factor is outside
+that default. No failed or skipped test earns acceptance credit.</p>
 <p>Prepare the three Python hard cases in a fresh destination:</p>
 <pre><code class="language-sh">.venv/bin/python arena/prepare.py --arena .autocode/arena-hard-v1 --oracle-timeout 120 \
   --case sympy-matrix-derivatives \
@@ -2414,6 +2429,10 @@ The corrected case permits necessary changes only to
 <code>tests/baselines/reference/controlFlowAliasing.types</code>. Preserve unrelated
 expectations, every upstream test input and definition, emitted JavaScript and
 symbol baselines, and the full original adapter prefix and all three guards.</p>
+<p>Export an absolute <code>npm_config_cache</code> and populate it in a clean export of the
+pinned upstream revision with <code>npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund</code>.
+Preparation installs from this cache offline, builds the native compiler and
+runs the controlFlowAliasing conformance tests before running the adapter.</p>
 <pre><code class="language-sh">.venv/bin/python arena/prepare.py --arena .autocode/arena-typescript-baselines-v2 \
   --case typescript-dependent-destructuring-baselines-v2 --oracle-timeout 120
 </code></pre>
