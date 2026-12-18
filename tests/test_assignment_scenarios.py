@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -75,7 +76,7 @@ class AssignmentScenarios(unittest.TestCase):
         self.environment = patch.dict(
             os.environ,
             {
-                "PATH": str(fixture_bin) + os.pathsep + os.environ["PATH"],
+                "PATH": os.pathsep.join([str(fixture_bin), str(Path(sys.executable).parent), os.environ["PATH"]]),
                 "AUTOCODE_SCENARIO": scenario,
                 "PYTHONDONTWRITEBYTECODE": "1",
             },
