@@ -509,6 +509,67 @@ class ReviewedPatchProofTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "[Rr]eview"):
             regression.reviewed_patch(state, self.root)
 
+    def test_missing_follow_up_event_cannot_choose_a_patch(self):
+        state = self.reviewed()
+        event_id = follow_up.current(state)["event_id"]
+        state["user_events"] = [e for e in state["user_events"] if e.get("id") != event_id]
+        self.assertIsNone(follow_up.review_findings(state))
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_an_api_constraint_does_not_exclude_the_patch(self):
+        state = self.reviewed(say="Fix the blockers in change.patch without changing the public API.")
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_a_relative_path_still_excludes_the_reviewed_patch(self):
+        state = self.reviewed(say="Do not apply ./change.patch. Work on rates.py independently.")
+        proof = regression.prove(state, self.root, self.evidence, all_due=True)
+        self.assertEqual(verify.UNVERIFIED, proof["verdict"])
+        self.assertFalse(proof["commands"])
+
+    def test_normalized_scope_exclusions_still_apply(self):
+        state = self.reviewed(exclusions=["Applying patches/../change.patch"])
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_passive_exclusion_still_refuses_the_patch(self):
+        state = self.reviewed(say="The change.patch must not be used. Work on the original rates.py.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_later_feedback_can_exclude_the_patch(self):
+        state = self.reviewed()
+        event = {"kind": "brief_feedback", "id": "later", "actor": "user_cli", "text": "Do not apply change.patch."}
+        state["brief_feedback"].append(event)
+        state["user_events"].insert(-1, event)
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_repo_relative_spelling_agrees_with_the_approved_baseline(self):
+        state = self.reviewed(task="Review ./change.patch before I merge it.")
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_repo_relative_baseline_uses_the_canonical_snapshot_path(self):
+        state = self.reviewed(
+            task="Review ./change.patch.", approach=BASELINE.replace("change.patch", "./change.patch")
+        )
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_patch_selection_does_not_normalize_parent_traversal(self):
+        name = "untrusted/../change.patch"
+        state = self.reviewed(task=f"Review {name}.", approach=BASELINE.replace("change.patch", name))
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_an_instruction_about_the_reviewed_patch_can_exclude_it(self):
+        state = self.reviewed(say="Do not apply the reviewed patch. Fix rates.py on master only.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_independent_restriction_after_the_patch_is_preserved(self):
+        state = self.reviewed(say="Fix change.patch but do not edit unrelated files.")
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
     def test_conflicting_approved_reference_never_overrides_an_explicit_exclusion(self):
         state = self.reviewed(say="Do not apply change.patch. Work on rates.py independently.")
         with self.assertRaisesRegex(ValueError, "[Rr]eview"):

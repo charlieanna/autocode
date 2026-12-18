@@ -75,6 +75,7 @@ except ImportError:
 
 import hashlib
 import json
+import posixpath
 import re
 import subprocess
 import uuid
@@ -486,6 +487,7 @@ def plan_afresh(state: RunState) -> None:
 
 
 PATCH = re.compile(r"(?<![\w./-])[\w./-]+\.(?:patch|diff)(?![\w/-]|\.[\w./-])", re.I)
+PATCH_REFERENCE = re.compile(PATCH.pattern + r"|\bpatch\b", re.I)
 PROOF_BASELINE = re.compile(r"\bproof\s+baseline\b", re.I)
 PATCH_BASELINE = re.compile(r"Use the seed with (" + PATCH.pattern + r") applied as the proof baseline\.?", re.I)
 
@@ -514,10 +516,13 @@ def _patch_review(state: RunState, previous, workspace):
         match = PATCH_BASELINE.fullmatch(candidates[0].strip())
         if not match or len(PROOF_BASELINE.findall("\n".join(steps))) != 1:
             raise ValueError("the approved plan does not designate one reviewed patch as its proof baseline")
-        selected = match[1]
+        selected = str(Path(match[1]))
+        excluded = PATCH.findall("\n".join(body.get("scope_exclusions", [])))
+        instructions = "\n".join([*steps, *discussion_scope.user_texts(state)])
         events = state["user_events"]
         if (
-            (workspace is not None and Path(workspace).resolve() != Path(state["workspace"]).resolve())
+            not prior
+            or (workspace is not None and Path(workspace).resolve() != Path(state["workspace"]).resolve())
             or events.index(plan["approval_event"])
             <= next(i for i, event in enumerate(events) if event.get("id") == turn["event_id"])
             or not any(
@@ -527,10 +532,19 @@ def _patch_review(state: RunState, previous, workspace):
                 for row in body["acceptance_criteria"]
                 for source in row.get("sources", [])
             )
-            or selected in PATCH.findall("\n".join(body.get("scope_exclusions", [])))
+            or selected in map(posixpath.normpath, excluded)
+            # An exclusion can precede the reference or directly follow it ("the patch must not ...").
             or any(
-                selected in PATCH.findall(clause) and discussion_scope._CLAUSE_NEGATION.search(clause)
-                for clause in discussion_scope._CLAUSE_SPLIT.split("\n".join([*steps, turn["say"]]))
+                (target[0].lower() == "patch" or posixpath.normpath(target[0]) == selected)
+                and (
+                    discussion_scope._CLAUSE_NEGATION.search(clause, 0, target.start())
+                    or (
+                        (neg := discussion_scope._CLAUSE_NEGATION.match(clause[target.end() :].lstrip("`'\" ")))
+                        and neg[0].lower() != "without"
+                    )
+                )
+                for clause in discussion_scope._CLAUSE_SPLIT.split(instructions)
+                for target in PATCH_REFERENCE.finditer(clause)
             )
         ):
             raise ValueError("the reviewed proof baseline conflicts with the follow-up or approval")
@@ -543,7 +557,7 @@ def _patch_review(state: RunState, previous, workspace):
         for citation in row.get("sources", [])
         if citation["source_id"].startswith("task:") and PATCH.search(citation["quote"])
     ]
-    targets = {name for task in tasks.values() for name in PATCH.findall(task)}
+    targets = {str(Path(name)) for task in tasks.values() for name in PATCH.findall(task)}
     if (
         not prior
         or len(state["turns"]) != 1
@@ -554,7 +568,7 @@ def _patch_review(state: RunState, previous, workspace):
     if (
         len(targets) != 1
         or (selected is not None and selected not in targets)
-        or targets != {path for _, quote in quotes for path in PATCH.findall(quote)}
+        or targets != {str(Path(path)) for _, quote in quotes for path in PATCH.findall(quote)}
         or any(quote not in tasks[source] for source, quote in quotes)
         or any(
             discussion_scope._is_negated(task[: m.start()], task[m.end() :])
