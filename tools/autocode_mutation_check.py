@@ -496,7 +496,8 @@ def _collect(
             rows,
             no_sites=bool(rows),
         )
-    retained, excluded = {}, {}
+    retained = {}
+    excluded: dict[str, dict] = {}
     if previous is not None:
         # The caller authenticates source, command, runtime and capture custody. A different selected-test
         # set or execution policy never transfers any outcome: the whole study is refused before a run.
@@ -768,14 +769,14 @@ def _collect(
                 # No test ran on this edit. Keep its identity for continuation only, outside the
                 # mutants that supply changed-line evidence.
                 reason = "parse" if unparsed else "build"
-                note = f"{row['path']}:{mutant.line}: the {mutant.operator} mutant did not {reason}; not a site"
-                row["notes"].append(note)
+                exclusion = f"{row['path']}:{mutant.line}: the {mutant.operator} mutant did not {reason}; not a site"
+                row["notes"].append(exclusion)
                 if enforcement:
                     row.setdefault("excluded_sites", []).append(
                         {
                             "site_id": mutant.id,
                             "source_sha256": mutant.source_sha256,
-                            "note": note,
+                            "note": exclusion,
                             "evidence": [receipt["output"]],
                         }
                     )
