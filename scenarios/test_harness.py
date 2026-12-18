@@ -5491,6 +5491,29 @@ class ModelProfileTests(unittest.TestCase):
 class FakeSchemaTests(unittest.TestCase):
     """The scripted model answers "none" for any required field its script does not know yet."""
 
+    def test_source_refs_skip_tracked_runner_files_before_the_eight_file_limit(self):
+        from harness.project import git
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"check": "true", "paths": []}))
+            with patch.dict(os.environ, {"SCENARIO_FAKE_CONFIG": str(config)}):
+                fake = importlib.import_module("harness.fake_codex")
+            root = Path.cwd()
+            git(root, "init", "-q")
+            for name in (".autocode/project.json", "api/.autocode/run.json"):
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text("{}")
+                git(root, "add", "--force", name)
+            with self.subTest("no project inputs"):
+                self.assertEqual(fake.source_refs(), ["task"])
+            sources = [f"source {i}.md" for i in range(9)]
+            for name in sources:
+                (root / name).write_text("input")
+            git(root, "add", "--force", *sources)
+            self.assertEqual(fake.source_refs(), sources[:8])
+
     def test_renewed_progressive_contract_omits_runner_provenance_and_keeps_user_edits(self):
         import importlib
 
