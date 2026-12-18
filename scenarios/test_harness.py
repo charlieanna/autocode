@@ -351,6 +351,8 @@ class ReviewFindingEvidenceTests(unittest.TestCase):
             brief = catalog.load(case).brief
             self.assertIn("policy_for", brief)
             self.assertIn("module-level tables are internal", brief)
+            self.assertIn("error membership", brief)
+            self.assertIn("tuple order is unspecified", brief)
 
     def test_de_attempt_budget_needs_an_affirmative_regression(self):
         for case in ("review-planted-defects", "review-then-fix"):
