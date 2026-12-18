@@ -167,6 +167,27 @@ class ResultsTests(unittest.TestCase):
         every = [name for group in ("passed", "failed", "skipped") for name in cargo_tests.results(WORKSPACE)[group]]
         self.assertFalse([name for name in every if "fake" in name])
 
+    def test_child_diagnostics_before_and_between_complete_rows_keep_the_named_results(self):
+        noisy = ONE_BINARY.replace("running 3 tests\n", "running 3 tests\nhelper starting\n").replace(
+            "test rejects_zero", "error[E0432]: unresolved import\n\n  | probe failed\n\ntest rejects_zero"
+        )
+        self.assertEqual(cargo_tests.results(ONE_BINARY), cargo_tests.results(noisy))
+
+    def test_a_diagnostic_cannot_add_a_pass_or_fill_a_missing_row(self):
+        for row in (
+            "test fake ... ok\ntest exact_multiple ... ok",
+            "test exact_multiple ... hello\ntest fake ... ok\nok",
+            "test fake ... ok\ntest exact_multiple ... hello\nok",
+            "test fake ... ok, helper starting",
+            "successes:\ntest fake ... ok",
+            "failures:\ntest fake ... ok",
+        ):
+            with self.subTest(row=row):
+                found = cargo_tests.results(ONE_BINARY.replace("test exact_multiple ... ok", row))
+                self.assertFalse(found["complete"])
+                self.assertIn("tests/pages.rs::[no result]", found["failed"])
+                self.assertNotIn("tests/pages.rs::fake", found["passed"])
+
     def test_a_build_that_fails_is_a_failed_uncollected_entry(self):
         found = cargo_tests.results(BUILD_FAILED)
         entry = 'a (test "api")::[build failed]'
@@ -183,7 +204,9 @@ class ResultsTests(unittest.TestCase):
     def test_results_that_disagree_with_the_binarys_own_summary_are_incomplete(self):
         for text in (
             ONE_BINARY.replace("2 passed; 1 failed", "3 passed; 0 failed"),
+            ONE_BINARY.replace("test result: FAILED.", "test result: ok."),
             ONE_BINARY.replace("running 3 tests", "running 4 tests"),
+            ONE_BINARY.replace("running 3 tests", "running 4 tests").replace("0 measured", "1 measured"),
             ONE_BINARY.replace("test exact_multiple ... ok\n", "test exact_multiple ... hello\nok\n"),  # --nocapture
         ):
             with self.subTest(text=text[60:140]):
@@ -643,6 +666,19 @@ class ProofTests(unittest.TestCase):
         return verify.verify(
             self.root, self.base, self.evidence, framework=framework, base_suite=base_suite, timeout=300, **options
         )
+
+    def test_a_child_writing_outside_libtest_capture_keeps_the_real_failure(self):
+        probe = 'std::process::Command::new("rustc").arg("--version").status().unwrap();'
+        self.write(
+            {"tests/pages.rs": REGRESSION.replace("assert_eq!(page_count(11", probe + "\n    assert_eq!(page_count(11")}
+        )
+        command = "cargo test --test pages -- --test-threads=2"
+        run = verify.run_suite(Framework("cargo", command), command, self.root, self.evidence, "probe", timeout=120)
+        self.assertNotEqual(0, run["exit_code"])
+        self.assertIn("rustc ", run["tail"])
+        self.assertTrue(run["results"]["complete"], run["tail"])
+        self.assertEqual(["tests/pages.rs::exact_multiple"], run["results"]["passed"])
+        self.assertEqual(["tests/pages.rs::test_partial_last_page"], run["results"]["failed"])
 
     def test_a_fix_is_proved_by_its_named_test_failing_before_and_passing_after(self):
         self.write({"src/lib.rs": FIXED, "tests/pages.rs": REGRESSION})
