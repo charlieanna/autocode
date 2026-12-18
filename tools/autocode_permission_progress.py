@@ -12,16 +12,12 @@ except ImportError:
 
 LIMIT = 3
 STATUS = "PAUSED_PERMISSION_LOOP"
-FIELDS = ("task_id", "task", "current_task", "contract", "observed_source", "validation")
-
-
-def frontier(binding):
-    return {key: binding.get(key) for key in FIELDS}
+WORK = ("task_id", "task", "contract", "observed_source")
+FIELDS = (*WORK, "current_task", "validation")
 
 
 def exhausted(resolver, binding):
     """Return public stop details only for authenticated consumed material decisions."""
-    expected = frontier(binding)
     count = 0
     for key, entry in (resolver.get("human_escalations") or {}).items():
         if not isinstance(entry, dict) or entry.get("status") != "consumed":
@@ -30,6 +26,13 @@ def exhausted(resolver, binding):
         proposal = identity.get("proposal") or {}
         previous = identity.get("binding") or {}
         response = entry.get("response") or {}
+        # Only the repeat limit groups new task IDs and reports for the same milestone.
+        # Authenticate the full original binding below, including its exact validation.
+        fields = (
+            (*WORK, "milestone_progress")
+            if previous.get("milestone_progress") and binding.get("milestone_progress")
+            else FIELDS
+        )
         if (
             identity.get("issuer") == "resolver"
             and identity.get("action") == "escalate"
@@ -40,7 +43,7 @@ def exhausted(resolver, binding):
             and response.get("action") == "material_decision"
             and response.get("request_id") == key
             and response.get("request_token") == digest({"request_id": key, "binding": previous})
-            and frontier(previous) == expected
+            and all(previous.get(field) == binding.get(field) for field in fields)
         ):
             count += 1
     if count < LIMIT:
