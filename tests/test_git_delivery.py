@@ -164,6 +164,77 @@ class AtomicDeliveryTests(unittest.TestCase):
         proc = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=True)
         return proc.stdout.strip()
 
+    def test_timeout_in_preparation_rebuilds_once_under_index_protection(self):
+        wait = delivery.processes.wait
+        attempts = []
+
+        def expire(child, seconds):
+            code, expired, receipt = wait(child, seconds)
+            if "update-index" in child.args:
+                attempts.append((self.root / ".git/index.lock").exists())
+                expired = len(attempts) == 1
+            return code, expired, receipt
+
+        with patch.object(delivery.processes, "wait", expire):
+            self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        self.assertEqual([True, True], attempts)
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_timeout_never_retries_a_commit_even_if_the_prepared_receipt_disappears(self):
+        wait = delivery.processes.wait
+        commits = []
+
+        def expire(child, seconds):
+            code, expired, receipt = wait(child, seconds)
+            if "commit" in child.args:
+                commits.append(child.pid)
+                (self.run / "git-delivery.json").unlink()
+                expired = True
+            return code, expired, receipt
+
+        hook = self.root / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with patch.object(delivery.processes, "wait", expire), self.assertRaisesRegex(ValueError, "HEAD="):
+            delivery.prepare(self.state, self.root, self.current)
+        self.assertEqual(1, len(commits))
+
+    def test_timeout_after_publication_finishes_once_without_replaying_hooks(self):
+        hook = self.root / ".git/hooks/post-commit"
+        hook.write_text("#!/bin/sh\necho called >> .autocode/hooks\n")
+        hook.chmod(0o755)
+        wait = delivery.processes.wait
+
+        def expire(child, seconds):
+            code, expired, receipt = wait(child, seconds)
+            return code, expired or "commit" in child.args, receipt
+
+        with patch.object(delivery.processes, "wait", expire):
+            self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+            after = scope.snapshot(self.root, self.state)
+            self.assertTrue(delivery.ready(self.state, after))
+            self.state["validation"] = {"source_revision": after["revision"]}
+            self.assertFalse(delivery.prepare(self.state, self.root, after))
+        self.assertEqual("called\n", (self.root / ".autocode/hooks").read_text())
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+
+    def test_timeout_with_unknown_hook_effects_pauses_without_replay(self):
+        hook = self.root / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\necho called >> .autocode/hooks\nexit 1\n")
+        hook.chmod(0o755)
+        wait = delivery.processes.wait
+
+        def expire(child, seconds):
+            code, expired, receipt = wait(child, seconds)
+            return code, expired or "commit" in child.args, receipt
+
+        with patch.object(delivery.processes, "wait", expire):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, f"HEAD={self.parent}.*prepared.*git status"):
+                    delivery.prepare(self.state, self.root, self.current)
+        self.assertEqual("called\n", (self.root / ".autocode/hooks").read_text())
+        self.assertFalse(delivery.ready(self.state, self.current))
+
     def test_delivery_is_one_atomic_commit_and_requires_fresh_validation(self):
         self.assertFalse(delivery.ready(self.state, self.current))
         self.assertTrue(delivery.prepare(self.state, self.root, self.current))
