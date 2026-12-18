@@ -73,8 +73,11 @@ REPORT_FIELDS = ("agreed_limitations", "deferred_backlog")
 
 _EXIT = re.compile(r"\bexit(?:s|ed)?(?:\s+(?:with\s+)?(?:code|status))?[\s:=-]+(\d+)\b", re.IGNORECASE)
 _CITED = re.compile(r"(?<![A-Za-z0-9_./-])((?:\./)?[A-Za-z0-9_./-]*[A-Za-z0-9_-]\.json)\b")
-_REFERENCE = re.compile(r"\b(?:cross-?references?|references?|refs?|xrefs?|links?)\b", re.IGNORECASE)
-_RESOLVE = re.compile(r"\bresolve[sd]?\b", re.IGNORECASE)
+# A word inside a route, qualified name or hyphenated identifier is not a prose noun or verb.
+_PROSE_WORD = r"(?<![\w./-]){}(?![\w/-]|\.\w)"
+_REFERENCE_NOUN = r"(?:cross-?)?(?:references?|x?refs?|links?)"
+_REFERENCE = re.compile(_PROSE_WORD.format(rf"{_REFERENCE_NOUN}(?:/{_REFERENCE_NOUN})*"), re.IGNORECASE)
+_RESOLVE = re.compile(_PROSE_WORD.format(r"resolve[sd]?"), re.IGNORECASE)
 _CHECK = re.compile(r"check:(\d+)")
 _SUITE_WORDS = re.compile(r"\bsuite\s+command\b", re.IGNORECASE)
 # Definite success/failure assertions (#3904). Only verbs/adverbs that state the input's outcome bind;
@@ -529,8 +532,10 @@ def suite_exit_claims(report: dict, claim_context: dict) -> list[dict]:
 
 
 def reference_claim(text: str) -> bool:
-    """Whether a criterion claims references resolve: a reference word together with resolve(s/d)."""
-    return bool(_REFERENCE.search(text) and _RESOLVE.search(text))
+    """Keep qualified claims in either word order within a statement."""
+    # Split at a period only before a capitalized word and never after an initial (e.g. API).
+    statements = re.split(r"[!?;]\s+|(?<!\b\w)\.\s+(?=[A-Z][a-z])", text)
+    return any(_REFERENCE.search(part) and _RESOLVE.search(part) for part in statements)
 
 
 def _comparison_output(command) -> list[str]:
