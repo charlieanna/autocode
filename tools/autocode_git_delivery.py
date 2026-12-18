@@ -77,10 +77,17 @@ def _commit_files(state: RunState, workspace, parent, current):
     affected paths stay on disk locally and are excluded from the commit (keeping their ``parent``
     tree entry if tracked there, or staying untracked if absent from ``parent``). Explicitly approved
     reports are not in ``local_kept`` and are delivered in the commit normally.
+    Tracked editor files outside the source inventory retain the parent entry.
     """
     files = trees.content_files(current)
     local_kept = local_runner_files(state, workspace, scope.paths(state))
-    return trees.delivery_files(workspace, parent, files, local_kept), local_kept
+    retained_editor = {
+        name: blob
+        for name, blob in trees.tree_files(workspace, parent, paths=[".vscode/"]).items()
+        if name not in current["files"]
+    }
+    delivered = trees.delivery_files(workspace, parent, files, local_kept)
+    return delivered | retained_editor, local_kept | retained_editor.keys()
 
 
 def _delivered_intact(state: RunState, workspace, receipt, spec, current) -> bool:
@@ -480,7 +487,7 @@ def prepare(state: RunState, workspace, current):
     baseline = trees.tree_files(workspace, state["base_commit"])
     files = trees.content_files(current)
     if reconciled:
-        commit_files, _ = _commit_files(state, workspace, state["base_commit"], current)
+        commit_files = trees.delivery_files(workspace, state["base_commit"], files, local_kept)
         head_files = {
             name: value
             for name, value in trees.tree_files(workspace, current["head"]).items()
