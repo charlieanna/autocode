@@ -42,11 +42,10 @@ def write(workspace, destination, source, *, prefix=""):
         names = [name for name, value in source["files"].items() if value != "deleted"]
         if names:
             git(
-                "--literal-pathspecs",
-                "add",
-                "-f",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
+                "update-index",
+                "--add",
+                "-z",
+                "--stdin",
                 data=b"\0".join(os.fsencode(name) for name in names) + b"\0",
             )
         content = util.source_git(

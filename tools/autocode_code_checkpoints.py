@@ -159,11 +159,10 @@ def capture_tree(workspace, source, directory):
             # NUL-delimited literal paths support spaces, newlines and leading dashes.
             git(
                 workspace,
-                "--literal-pathspecs",
-                "add",
-                "-f",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
+                "update-index",
+                "--add",
+                "-z",
+                "--stdin",
                 env=env,
                 data=b"\0".join(name.encode() for name in files) + b"\0",
             )

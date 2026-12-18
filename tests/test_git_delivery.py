@@ -183,6 +183,33 @@ class AtomicDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
 
+    def test_delivery_stages_exact_file_names_without_a_large_pathspec(self):
+        # Include plenty of unchanged tracked files and a new literal approved name.
+        (self.root / "app.py").write_text("old\n")
+        (self.root / "test_app.py").unlink()
+        (self.root / "fixtures").mkdir()
+        for index in range(130):
+            (self.root / "fixtures" / f"{index:03}.txt").write_text(f"File {index}\n")
+        self.git("add", "fixtures")
+        self.git("commit", "-qm", "Fixtures")
+        self.parent = self.git("rev-parse", "HEAD")
+        self.state["base_commit"] = self.parent
+        (self.root / "app.py").write_text("new\n")
+        (self.root / "test_app.py").write_text("tests\n")
+        self.current = scope.snapshot(self.root, self.state)
+        real = delivery.git
+
+        def bounded_pathspec(workspace, *args, **options):
+            if "--pathspec-from-file=-" in args:
+                self.fail("Large inventory passed to Git's pathspec matcher")
+            return real(workspace, *args, **options)
+
+        with patch.object(delivery, "git", side_effect=bounded_pathspec):
+            self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        self.assertEqual("app.py\ntest_app.py", self.git("diff", "--name-only", self.parent, "HEAD"))
+        self.assertEqual("", self.git("status", "--porcelain"))
+
     def revised(self, **changes):
         """The plan revised and approved again after delivery, with ``changes`` to its body."""
         plan = copy.deepcopy(self.state["goal_contract"]["body"])

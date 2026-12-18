@@ -483,6 +483,51 @@ class SelectedSourceSnapshotTests(unittest.TestCase):
         self.assertEqual(index, (self.root / ".git/index").read_bytes())
         self.assertEqual(self.git("status", "--porcelain"), b"")
 
+    def test_tree_captures_stage_exact_file_names_without_a_large_pathspec(self):
+        import autocode_code_checkpoints as checkpoints
+        import autocode_dispatch as dispatch
+
+        self.write("README.md", "Working bytes\n")
+        self.write("docs/[draft]\n-next.md", "Selected ignored bytes\n")
+        self.git("add", "README.md")
+        self.write("README.md", "Unstaged bytes\n")
+        for index in range(130):
+            self.write(f"fixtures/{index:03}.txt", f"File {index}\n")
+        for filename in ("keep", "delete"):
+            self.write(filename, "Base bytes\n")
+        self.git("add", "keep", "delete")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Base")
+        (self.root / "delete").unlink()
+        index_bytes = (self.root / ".git/index").read_bytes()
+        evidence = self.root / ".autocode"
+        evidence.mkdir()
+        paths = ["docs"]
+        current = source.snapshot(self.root, paths=paths)
+        real = subprocess.Popen
+
+        def bounded_pathspec(args, *positional, **options):
+            if "--pathspec-from-file=-" in args:
+                raise AssertionError("Large inventory passed to Git's pathspec matcher")
+            return real(args, *positional, **options)
+
+        for label, capture in (
+            ("checkpoint", lambda: checkpoints.capture_tree(self.root, current, evidence)),
+            ("parallel dispatch", lambda: dispatch.snapshot_commit(self.root, evidence, source_paths=paths)),
+        ):
+            with self.subTest(label=label), mock.patch.object(subprocess, "Popen", side_effect=bounded_pathspec):
+                commit = capture()
+                self.assertEqual(checkpoints.content_files(current), checkpoints.tree_files(self.root, commit))
+                self.assertEqual(index_bytes, (self.root / ".git/index").read_bytes())
+
+        with mock.patch.object(subprocess, "Popen", side_effect=bounded_pathspec):
+            output = evidence / "review.diff"
+            source_diff.write(self.root, output, current)
+            diff = output.read_bytes()
+            self.assertIn(b"+Unstaged bytes", diff)
+            self.assertIn(b"+Selected ignored bytes", diff)
+            self.assertIn(b"-Base bytes", diff)
+            self.assertEqual(index_bytes, (self.root / ".git/index").read_bytes())
+
     def test_clean_replay_reads_selected_ignored_deliverable(self):
         import shlex
         import sys
