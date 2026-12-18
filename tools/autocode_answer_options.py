@@ -25,6 +25,7 @@ def question_view(question, *, request_kind=None, resolver_scope=None, route=Fal
     """One semantic question projection for live status and recorded decisions."""
     return {
         **{field: deepcopy(question.get(field)) for field in QUESTION_FIELDS},
+        **({"delegable": question["delegable"]} if isinstance(question.get("delegable"), bool) else {}),
         "allow_custom": allows_custom(
             question, request_kind=request_kind, resolver_scope=resolver_scope, route=route, effort=effort
         ),

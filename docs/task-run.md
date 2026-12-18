@@ -423,8 +423,8 @@ point the run writes files: a chat that only talks (a greeting, a question, a
 review) says nothing about folders. It names the selected folder; a private scratch
 project's own path stays in `view.workspace`.
 
-This example accepts the displayed plan and chooses question defaults or the first
-listed option. An interactive client should collect the person’s answer instead,
+This example accepts the displayed plan and uses defaults for questions marked
+delegable. An interactive client should collect the person’s answer instead,
 using the token from the view they saw. Operational recovery needs a separate decision.
 
 ```python
@@ -444,9 +444,9 @@ while not view["done"]:
         # One question per pass: an answer consumes the request, and the questions
         # left come back in the returned view under a new resolver_token.
         question = need["questions"][0]
-        # Decision questions may have no default; choose among their options.
-        view = run.answer(question["id"], question["proposed_default"] or question["options"][0],
-                          resolver_token=need.get("resolver_token"))
+        if not question.get("delegable") or not question.get("proposed_default"):
+            break
+        view = run.answer(question["id"], question["proposed_default"], resolver_token=need.get("resolver_token"))
     elif need["kind"] == "continue":
         view = run.advance_until_input()
     else:
@@ -1599,7 +1599,10 @@ after checking that the request lists the question. When a person chose the
 answer, pass the token of the view they saw, so it cannot apply to a request
 they never saw. When multiple questions are open, `next_command` emits one
 `--answer ID=ANSWER` slot per pending question so clients and `TaskRun.answer_many()`
-submit the batch in one invocation (#3650). Each projected question carries boolean
+submit the batch in one invocation (#3650). When a question declares `delegable`,
+the view keeps that boolean. A value of `false` requires an explicit decision even
+when the question suggests a default. Older questions may omit the field.
+Each projected question carries boolean
 `allow_custom`: product and assumption clarifications set `allow_custom: true` and
 accept custom free-text directly through `--answer ID=TEXT` without wiping sibling
 pending questions, while operational, route, effort, scope and rewording questions
@@ -2782,7 +2785,7 @@ run is waiting for:
 | `kind` | Waiting for | Extra fields | Answer with |
 | --- | --- | --- | --- |
 | `approve_plan` | approval of the plan AutoCode displayed | `token` | Approve the plan |
-| `answer` | answers to clarifying questions or a decision | `questions` (id, question, why, options, proposed_default, allow_custom), `request_kind`; for a question Resolver published, also `resolver_request_id`, `resolver_token` and `resolver_scope`; with `resolver_scope` `blocker` or `operational_exhaustion` (and no `route`), `action` is the response command; when `pause_origin` is `PAUSED_NO_PROGRESS` because a repeated incident was held, also `retry_action` (`--resume-paused --retry-failed-stage`), the one scoped retry the hold admits after inspection | Answer, with the current `resolver_token` (`next_command` lists every open `--answer ID=ANSWER`); remaining questions return under a new token. A question with `options` accepts free text when `allow_custom` is `true`, and otherwise takes one of those labels or its `proposed_default`. A `blocker` or `operational_exhaustion` request refuses `--answer` and takes `action` (`respond_operational()`), or, after inspection, `retry_action` (`retry_failed_stage()`) |
+| `answer` | answers to clarifying questions or a decision | `questions` (id, question, why, options, proposed_default, allow_custom, optional delegable), `request_kind`; for a question Resolver published, also `resolver_request_id`, `resolver_token` and `resolver_scope`; with `resolver_scope` `blocker` or `operational_exhaustion` (and no `route`), `action` is the response command; when `pause_origin` is `PAUSED_NO_PROGRESS` because a repeated incident was held, also `retry_action` (`--resume-paused --retry-failed-stage`), the one scoped retry the hold admits after inspection | Answer, with the current `resolver_token` (`next_command` lists every open `--answer ID=ANSWER`); remaining questions return under a new token. A question with `options` accepts free text when `allow_custom` is `true`, and otherwise takes one of those labels or its `proposed_default`. A `blocker` or `operational_exhaustion` request refuses `--answer` and takes `action` (`respond_operational()`), or, after inspection, `retry_action` (`retry_failed_stage()`) |
 | `review` | a person to accept specific acceptance criteria | `criteria`, `token`, `question` | Approve a review, per criterion |
 | `planning_budget` | more plan-review calls | `reason` | Plan feedback, or `--planning-review-call-limit N` |
 | `recover_source` | an investigation's own job without a saved original source identity, or a held native planning cleanup (every other job pause without one ends with a recorded outcome at its next resume, `autocode_job_end`) | retained retry metadata, `recovery_hint`; `action` is null | Inspect the archive and current changes before a new run |

@@ -491,6 +491,7 @@ class ThreeArmArenaTests(ArenaCommandFixture, unittest.TestCase):
                             "id": "requirements-review-abc123",
                             "question": "Here is what I understand",
                             "proposed_default": "plan",
+                            "delegable": False,
                         }
                     ],
                 },
@@ -646,6 +647,41 @@ class ThreeArmArenaTests(ArenaCommandFixture, unittest.TestCase):
                 run.advance_until_input.side_effect = [{"status": "WAITING_FOR_USER", "needs": permission}, done]
                 self.assertIs(done, arena._drive_autocode_run(run, args, self.root, answers)[0])
                 run.answer_many.assert_called_once_with({"Q1": "Stop"}, resolver_token="current")
+
+    def test_nondelegable_question_needs_a_scripted_answer_before_submitting_the_batch(self):
+        question = {
+            "id": "Q1",
+            "question": "What registered runner name or queue label should we target?",
+            "options": ["Provide the queue label as a free-text reply.", "Use a different runner."],
+            "delegable": False,
+            "allow_custom": True,
+        }
+        args = SimpleNamespace(approve_benchmark_plans=True)
+        done = {"status": "TASK_COMPLETE", "done": True}
+        for default, answers, expected in (
+            ("", {}, None),
+            ("Use a different runner.", {}, None),
+            ("", {"default": "Generic answer"}, None),
+            ("", {"Q1": "build"}, "build"),
+            ("", {"answers": {"queue label": "build"}}, "build"),
+        ):
+            with self.subTest(default=default, answers=answers):
+                questions = [
+                    {"id": "Q2", "delegable": True, "options": ["JSON", "CSV"]},
+                    {**question, "proposed_default": default},
+                ]
+                need = {"kind": "answer", "questions": questions, "resolver_token": "current"}
+                stopped = {"status": "WAITING_FOR_USER", "needs": need}
+                run = MagicMock(run_dir=self.root)
+                run.advance_until_input.side_effect = [stopped, done]
+                result = arena._drive_autocode_run(run, args, self.root, answers)
+                if expected is None:
+                    run.answer_many.assert_not_called()
+                    run.advance_until_input.assert_called_once()
+                    self.assertEqual((stopped, 0, None, None), result)
+                else:
+                    run.answer_many.assert_called_once_with({"Q1": expected, "Q2": "JSON"}, resolver_token="current")
+                    self.assertIs(done, result[0])
 
     def test_drive_autocode_run_uses_proposed_default_on_non_blocker_question(self):
         run = MagicMock()

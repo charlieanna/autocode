@@ -150,6 +150,8 @@ REQUIREMENTS_REVIEW = "requirements-review-"
 
 def _question_answer(question: dict) -> str:
     """Do not mistake an explicit absence of a default for a user decision."""
+    if question.get("delegable") is False and not question["id"].startswith(REQUIREMENTS_REVIEW):
+        raise UserAnswerRequired(f"question {question['id']} needs an explicit answer")
     default = question.get("proposed_default")
     no_default = re.compile(
         r"^\s*no\s+(?:proposed\s+|recommended\s+)?default"
@@ -896,55 +898,29 @@ class Driver:
             # calls would answer once and then fail the token check.
             pairs = []
             answers = []
-            for question in need["questions"] if use_spec else ():
-                review = question["id"].startswith(REQUIREMENTS_REVIEW)
-                if review:
-                    said = person_model.confirm(self.person_spec, question, live=self.person_live)
-                    self.person_cost_usd += said["cost_usd"]
-                    if said["correction"]:
-                        answers.append(
-                            {
-                                "id": question["id"],
-                                "question": question.get("question"),
-                                "answer": said["correction"],
-                                "source": "person",
-                                "explicit": True,
-                                "requirements_review": True,
-                            }
+            approvals = []
+            model_choice = None
+            if use_spec:
+                replies = [
+                    (q, self.explicit_answers.get(q["id"]), q["id"] in self.explicit_answers) for q in need["questions"]
+                ]
+            else:
+                replies = _scripted_answers(need["questions"], self.explicit_answers, self.person, self.current_turn)
+            for question, answer, explicit in replies:
+                consult_spec = use_spec and not explicit
+                if question["id"].startswith(REQUIREMENTS_REVIEW):
+                    correction = ""
+                    if consult_spec:
+                        said = person_model.confirm(self.person_spec, question, live=self.person_live)
+                        self.person_cost_usd += said["cost_usd"]
+                        correction = said["correction"]
+                        if not correction:
+                            answer = _question_answer(question)
+                    elif not explicit:
+                        applied, correction = person_answers.corrections_for(
+                            self.person, question, self.person_applied, turn=self.current_turn
                         )
-                        pairs.append(f"{question['id']}={said['correction']}")
-                    else:
-                        answer = _question_answer(question)
-                        self.approvals.append(
-                            {"gate": "approve_requirements", "question_id": question["id"], "answer": answer}
-                        )
-                        pairs.append(f"{question['id']}={answer}")
-                    continue
-                said = person_model.answer(self.person_spec, question, live=self.person_live)
-                self.person_cost_usd += said["cost_usd"]
-                answers.append(
-                    {
-                        "id": question["id"],
-                        "question": question.get("question"),
-                        "why": question.get("why"),
-                        "answer": said["answer"],
-                        "source": "person" if said["basis"] == "spec" else "proposed_default",
-                        "person_basis": said["basis"],
-                        "options": question.get("options"),
-                        "proposed_default": question.get("proposed_default"),
-                        "stages_before_answer": list(self.last_stages),
-                    }
-                )
-                pairs.append(f"{question['id']}={said['answer']}")
-            for question, answer, explicit in _scripted_answers(
-                [] if use_spec else need["questions"], self.explicit_answers, self.person, self.current_turn
-            ):
-                review = question["id"].startswith(REQUIREMENTS_REVIEW)
-                if review:
-                    applied, correction = person_answers.corrections_for(
-                        self.person, question, self.person_applied, turn=self.current_turn
-                    )
-                    self.person_applied.update(applied)
+                        self.person_applied.update(applied)
                     if correction:
                         # The person corrects what Requirements understood, once per [person] entry.
                         answers.append(
@@ -960,24 +936,33 @@ class Driver:
                         pairs.append(f"{question['id']}={correction}")
                         continue
                     # A spec-first run's confirmation is a gate, like plan approval: not a question to count.
-                    self.approvals.append(
+                    approvals.append(
                         {
                             "gate": "approve_requirements",
                             "question_id": question["id"],
                             "answer": answer,
-                            **({"question": question.get("question")} if self.person else {}),
+                            **({"question": question.get("question")} if self.person and not use_spec else {}),
                         }
                     )
                     pairs.append(f"{question['id']}={answer}")
                     continue
+                basis = None
+                if consult_spec:
+                    said = person_model.answer(self.person_spec, question, live=self.person_live)
+                    self.person_cost_usd += said["cost_usd"]
+                    basis = said["basis"]
+                    if question.get("delegable") is False and basis != "spec":
+                        raise UserAnswerRequired(f"question {question['id']} needs an explicit answer")
+                    answer = said["answer"]
                 answers.append(
                     {
                         "id": question["id"],
                         "question": question.get("question"),
                         "why": question.get("why"),
                         "answer": answer,
-                        "source": "person" if explicit else "proposed_default",
+                        "source": "person" if explicit or basis == "spec" else "proposed_default",
                         **({"explicit": True} if explicit else {}),
+                        **({"person_basis": basis} if consult_spec else {}),
                         # With a [person], what was offered and when, so an oracle can tell an override from a default.
                         **(
                             {
@@ -985,17 +970,20 @@ class Driver:
                                 "proposed_default": question.get("proposed_default"),
                                 "stages_before_answer": list(self.last_stages),
                             }
-                            if self.person
+                            if self.person or consult_spec
                             else {}
                         ),
                     }
                 )
                 pairs.append(f"{question['id']}={answer}")
                 if explicit and (need.get("route") or {}).get("question_id") == question["id"]:
-                    self.use_model(need["route"]["role"], answer)
+                    model_choice = (need["route"]["role"], answer)
             args = [item for pair in pairs for item in ("--answer", pair)]
             if need.get("resolver_token"):
                 args += ["--resolver-token", need["resolver_token"]]
+            if model_choice:
+                self.use_model(*model_choice)
+            self.approvals.extend(approvals)
             self.answers.extend(answers)
             self.call("answer", *args, action=True)
             # Only a successful clarification can explain another Requirements pass. Keep the

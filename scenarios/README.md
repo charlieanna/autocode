@@ -498,11 +498,13 @@ new allowance when a run pauses. Undeclared fixtures retain the normal default.
 
 ### A scenario's person
 
-`[fake] answers` names questions by id, so only a scripted model's questions can be answered by the
-person; a live run's questions get AutoCode's proposed default or first option. A scenario that tests
-whether the person's own decision, where it differs from that default, reaches the delivered code
-declares `[[person.answers]]` instead (`harness/person_answers.py`), and the driver gives those
-answers in fake and live runs alike:
+`[fake] answers` names questions by ID. For ordinary clarifications marked `delegable: false`,
+the driver needs an explicit answer by ID, a matching scripted topic, or a choice backed by
+the person's specification. Otherwise it leaves the whole batch pending. Requirements
+confirmation remains a separate approval.
+
+To give the person's decisions by topic in both fake and live runs, declare
+`[[person.answers]]` entries (`harness/person_answers.py`).
 
 - `match` is searched (case-insensitively) in a question's text and `why`; the first entry that
   matches answers it, recorded with `source = "person"`, the options offered, the proposed default and
@@ -510,15 +512,15 @@ answers in fake and live runs alike:
 - For a matched topic with options, the driver takes the exact scripted answer when offered, or the first
   option or proposed default accepted by `choose` and `reject`. If none fits, it uses the scripted text
   only when `allow_custom` is true. Otherwise the harness records an error and submits no answers in that
-  batch. Unmatched topics still take a usable default or the first concrete option.
+  batch. Other unmatched questions can take a usable default or the first concrete option
+  unless marked `delegable: false`.
 - A question without options takes `answer`.
 - Requirements' confirmation (`requirements-review-*`) is answered with the `answer` of each entry it
   mentions whose line does not already say the person's choice, once per entry, so the person corrects
   a listed assumption; otherwise it is approved as before. The correction is an `answers` row with
   `requirements_review = true`; an approved confirmation's `approvals` row then also keeps its text.
 
-Scenarios without `[person]` are driven exactly as before. `feature-hidden-assumptions` is the
-example.
+See `feature-hidden-assumptions` for an example.
 
 `[person] spec` is instead the whole specification a person has in mind, for a scenario whose brief
 says less than its hidden tests check (`harness/person_model.py`). In a live run a model playing the
