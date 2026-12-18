@@ -22,8 +22,8 @@ Each test is ``FILE::NAME``: FILE as Cargo printed it after ``Running`` (``unitt
 the same item numbered in ascending source-line order (``#2``, ``#3``, ...), so edits above a doc comment
 do not look like missing base tests. An ignored test is skipped.
 
-Only the lines between ``running N tests`` and the first blank line are read, where the harness prints
-nothing but results: a test's captured output is shown later, under ``failures:``. A binary's results
+Child processes can print diagnostics between libtest's rows. Read complete rows until the harness
+starts showing captured output under ``failures:`` or ``successes:``. A binary's results
 count only when they agree with its own ``test result:`` line. One that printed no such line (it exited
 or crashed mid-run), or whose counts disagree, is reported as ``FILE::[no result]``, failed, and the
 results are incomplete. A build that fails runs no test and is reported as ``TARGET::[build failed]``,
@@ -70,9 +70,9 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _RUNNING = re.compile(r"^\s*Running (?:unittests )?(.+?) \((.+)\)\s*$")
 _DOC_TESTS = re.compile(r"^\s*Doc-tests (\S+)\s*$")
 _HEADER = re.compile(r"^running (\d+) tests?$")
-_TEST = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
+_TEST = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored(?:, .*)?)$")
 _BENCH = re.compile(r"^test (.+?) \.\.\. bench:")
-_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;")
+_SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;")
 _BUILD_ERROR = re.compile(r"^error: could not compile `([^`]+)`(?: \(([^)]*)\))?")
 _STATUS = {"ok": "passed", "FAILED": "failed", "ignored": "skipped"}
 # `#[should_panic]` is shown after the name; it is not part of it. A documentation test keeps its own text.
@@ -166,22 +166,31 @@ def results(text, *, build=None):
         if outcome.get(key) != "failed" and not (outcome.get(key) == "passed" and status == "skipped"):
             outcome[key] = status
 
-    def close(summary=None):
+    def close():
         """End the open binary: its lines count only when they agree with its own summary."""
-        nonlocal block, complete
+        nonlocal block, complete, container, owner
         if block is None:
             return
+        summary = block.get("summary")
         counted = {status: sum(1 for _, found in block["tests"] if found == status) for status in _STATUS.values()}
-        agrees = summary is not None and (
-            (counted["passed"], counted["failed"], counted["skipped"]) == summary[:3]
-            and len(block["tests"]) + summary[3] == block["expected"]
+        observed = (counted["passed"], counted["failed"], counted["skipped"], block["measured"])
+        agrees = (
+            summary is not None
+            and not block["malformed"]
+            and (summary[1] == "FAILED") == bool(counted["failed"])
+            and observed == tuple(map(int, summary.groups()[1:]))
+            and sum(observed) == block["expected"]
         )
         entries = _normalize_doc_tests(block["tests"]) if (container or "").startswith("Doc-tests ") else block["tests"]
         for name, status in entries:
-            record(name, status)
+            # A crash can leave partial rows. Contradictory totals cannot identify which passes are real.
+            if summary is None or agrees or status == "failed":
+                record(name, status)
         if not agrees:
             complete = False
             broken.append(f"{container or '[unknown]'}{NO_RESULT}")
+        if summary is not None:
+            container, owner = None, None
         block = None
 
     for raw in _ANSI.sub("", text or "").splitlines():
@@ -196,7 +205,7 @@ def results(text, *, build=None):
             continue
         if found := _HEADER.match(line):
             close()
-            block = {"expected": int(found.group(1)), "tests": [], "open": True}
+            block = {"expected": int(found.group(1)), "tests": [], "open": True, "measured": 0, "malformed": False}
             continue
         if found := _BUILD_ERROR.match(line):
             target = found.group(1) + (f" ({found.group(2)})" if found.group(2) else "")
@@ -205,9 +214,11 @@ def results(text, *, build=None):
             continue
         if block is None:
             continue
+        # A child can print its own summary. Wait for the binary boundary before crediting any passes.
+        if "summary" in block and (line.startswith("test result:") or _TEST.match(line) or _BENCH.match(line)):
+            block["malformed"] = True
         if found := _SUMMARY.match(line):
-            close(tuple(int(value) for value in found.groups()))
-            container, owner = None, None
+            block["summary"] = found
             continue
         if not block["open"]:
             continue
@@ -215,10 +226,13 @@ def results(text, *, build=None):
             name = found.group(1)
             if name.endswith(_SHOULD_PANIC) and not (container or "").startswith("Doc-tests "):
                 name = name[: -len(_SHOULD_PANIC)]
-            block["tests"].append((name, _STATUS[found.group(2)]))
-        elif not _BENCH.match(line) and (block["tests"] or line.strip()):
-            # The first line after the results that is not one: captured output follows under "failures:".
+            block["tests"].append((name, _STATUS[found.group(2).partition(",")[0]]))
+        elif line in ("failures:", "successes:"):
             block["open"] = False
+        elif _BENCH.match(line):
+            block["measured"] += 1
+        elif line.startswith("test ") and " ... " in line:
+            block["malformed"] = True
     close()
     if not order and not collection and not broken:
         return None
