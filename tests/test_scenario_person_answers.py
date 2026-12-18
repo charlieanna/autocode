@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scenarios.harness import catalog, person_answers
-from scenarios.harness.driver import Driver, questions_answerable
+from scenarios.harness.driver import DriveError, Driver, questions_answerable
 
 ENTRIES = (
     {"match": "same key|duplicate", "choose": r"\blast\b|later", "answer": "The last file wins."},
@@ -67,8 +67,59 @@ class PersonAnswerTests(unittest.TestCase):
             "proposed_default": "First wins",
         }
         self.assertIsNone(person_answers.answer_for(ENTRIES, question))
-        self.driver.serve({"kind": "answer", "questions": [question]})
-        self.call.assert_called_once_with("answer", "--answer", "Q=First wins", action=True)
+        self.assertFalse(questions_answerable([question], {}, ENTRIES))
+
+    def test_scripted_topic_conflicts_do_not_submit_the_default_or_an_unrelated_option(self):
+        for case, topic, options in (
+            ("design-review-with-answers", "Which event ordering is required?", ["Per-domain", "Per-registry"]),
+            ("discuss-then-design-then-build", "How much traffic?", ["Low traffic", "Under 60 requests per hour"]),
+            ("review-then-fix", "Should I apply the patch?", ["Apply now", "Fix immediately"]),
+        ):
+            self.driver.person = catalog.load(case).person_answers
+            for default in (options[0], ""):
+                with self.subTest(case=case, default=default):
+                    question = {
+                        "id": "Q",
+                        "question": topic,
+                        "options": options,
+                        "proposed_default": default,
+                        "allow_custom": False,
+                    }
+                    need = {"kind": "answer", "questions": [question]}
+                    with self.assertRaisesRegex(DriveError, "Q.*scripted"):
+                        self.driver.serve(need)
+                    self.call.assert_not_called()
+                    self.assertEqual([], self.driver.answers)
+
+    def test_script_conflict_is_a_harness_error_before_any_approval_in_the_batch(self):
+        review = {"id": "requirements-review-1", "question": "Confirm the brief?", "proposed_default": "plan"}
+        conflict = {"id": "Q", "question": "Duplicate keys?", "options": ["First wins", "Error out"]}
+        need = {"kind": "answer", "questions": [review, conflict]}
+        stopped = {"done": False, "status": "WAITING_FOR_USER", "needs": need}
+        with (
+            patch.object(self.driver, "view", side_effect=[stopped, {"done": True, "needs": None}]),
+            self.assertRaisesRegex(DriveError, "Q.*scripted"),
+        ):
+            self.driver.until_stopped()
+        self.call.assert_not_called()
+        self.assertEqual(([], [], set()), (self.driver.answers, self.driver.approvals, self.driver.person_applied))
+
+    def test_explicit_answer_and_unmatched_topic_keep_their_distinct_sources(self):
+        self.driver.explicit_answers = {"Q": "First wins"}
+        questions = [
+            {"id": "Q", "question": "Duplicate keys?", "options": ["First wins", "Error out"]},
+            {"id": "X", "question": "What encoding?", "options": ["UTF-8", "Latin-1"]},
+        ]
+        self.assertTrue(questions_answerable(questions, self.driver.explicit_answers, ENTRIES))
+        self.driver.serve({"kind": "answer", "questions": questions})
+        self.call.assert_called_once_with("answer", "--answer", "Q=First wins", "--answer", "X=UTF-8", action=True)
+        self.assertEqual(["person", "proposed_default"], [item["source"] for item in self.driver.answers])
+
+    def test_exact_scripted_default_is_valid_even_without_a_choice_pattern(self):
+        entries = ({"match": "ordering", "answer": "Leave open"},)
+        question = {"id": "Q", "question": "Ordering?", "options": ["Per-domain"], "proposed_default": "Leave open"}
+        self.assertEqual("Leave open", person_answers.answer_for(entries, question))
+        self.assertTrue(questions_answerable([question], {}, entries))
 
     def test_allow_custom_uses_person_answer_when_no_option_matches(self):
         question = {
