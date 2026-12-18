@@ -144,6 +144,23 @@ These are public historical exercises. The holdout split controls which evidence
 an improvement proposal exposes; it does not make a public fix private. Fresh
 private tasks are needed for stronger generalization claims.
 
+Before ingestion, Arena runs each case’s `baseline_commands` in a disposable
+export of the exact base, including any test overlay. A missing tool or failing
+suite stops preparation. Read `<arena>/<case>-baseline.log` for the revision,
+commands and output. Use the same tools and dependency versions for the live
+run. The export has a temporary home, C.UTF-8 locale and a minimal environment.
+Use a trusted checkout and isolated machine as for the oracle.
+
+For Django put Python 3.12 with asgiref and sqlparse on PATH. For pytest put
+Python 3.11 and uv on PATH and export an absolute `UV_CACHE_DIR`. Populate
+that cache once from a clean export of the pinned pytest commit with the
+catalog command, omitting `--offline`. The check builds the revision with
+its declared testing extra. The archive needs a version for setuptools-scm.
+The pinned attrs, Pygments and setuptools versions preserve the revision’s
+comparison, highlighting and namespace-package behavior. The ordinary suite
+uses the default tox dependencies. The separate pexpect factor is outside
+that default. No failed or skipped test earns acceptance credit.
+
 Prepare the three Python hard cases in a fresh destination:
 
 ```sh
@@ -257,6 +274,11 @@ The corrected case permits necessary changes only to
 `tests/baselines/reference/controlFlowAliasing.types`. Preserve unrelated
 expectations, every upstream test input and definition, emitted JavaScript and
 symbol baselines, and the full original adapter prefix and all three guards.
+
+Export an absolute `npm_config_cache` and populate it in a clean export of the
+pinned upstream revision with `npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund`.
+Preparation installs from this cache offline, builds the native compiler and
+runs the controlFlowAliasing conformance tests before running the adapter.
 
 ```sh
 .venv/bin/python arena/prepare.py --arena .autocode/arena-typescript-baselines-v2 \

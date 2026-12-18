@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,33 @@ class CatalogTests(unittest.TestCase):
             payload = prepare.fixture_directory(ROOT / "arena", case.get("fixture_case", case["id"]))
             self.assertTrue((payload / "oracle.py").is_file())
             self.assertIn("problem-only adaptation", json.loads((fixture / "issue.json").read_text())["provenance"])
+
+    def test_required_baselines_cover_the_project_suite_and_native_toolchains(self):
+        cases = {item["id"]: item for item in json.loads(prepare.CATALOG.read_text())["cases"]}
+        pytest = cases["pytest-stop-fixture-teardown"]["baseline_commands"]
+        self.assertIn(".[testing]", pytest[-1])
+        self.assertEqual(["python", "-m", "pytest"], pytest[-1][-3:])
+        ts = cases["typescript-dependent-destructuring-baselines-v2"]["baseline_commands"]
+        self.assertIn("build:compiler", ts[-2])
+        self.assertIn("--runners=conformance", ts[-1])
+        self.assertEqual("python3.12", cases["django-filteredrelation-join-lifecycle"]["baseline_commands"][0][0])
+
+    def test_baseline_records_inherited_failure_or_missing_tool_before_ingestion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            git = ["git", "-C", temp, "-c", "user.name=T", "-c", "user.email=t@example.test"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            (root / "suite.py").write_text("raise SystemExit('inherited failure')")
+            subprocess.run([*git, "add", "suite.py"], check=True)
+            subprocess.run([*git, "commit", "-qm", "base"], check=True)
+            base = subprocess.check_output(["git", "-C", temp, "rev-parse", "HEAD"], text=True).strip()
+            for cmd, reason in (
+                ([sys.executable, "suite.py"], "inherited failure"),
+                (["missing-native-compiler-fixture"], "missing-native-compiler-fixture"),
+            ):
+                with self.subTest(cmd=cmd), self.assertRaisesRegex(ValueError, "baseline"):
+                    prepare.check_baseline(root, base, [cmd], root / "baseline.log")
+                self.assertIn(reason, (root / "baseline.log").read_text())
 
     def test_successor_uses_own_brief_and_original_oracle_and_adapter(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -223,8 +251,18 @@ class CatalogTests(unittest.TestCase):
             overlay = fixture / "test_overlay/tests/preservation.test.cjs"
             overlay.parent.mkdir(parents=True)
             overlay.write_text("// Evaluator-owned preservation adapter, no runtime implementation.\n")
+            case["baseline_commands"] = [
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, pathlib; assert os.environ.get('TERM') == 'dumb'; "
+                    "assert 'broken' in pathlib.Path('answer.py').read_text(); "
+                    "pathlib.Path('answer.py').write_text('changed'); print('suite passed')",
+                ]
+            ]
             destination = root / "arena"
             prepare.prepare(destination, [case], catalog_root=root, oracle_timeout=5)
+            self.assertIn("suite passed", (destination / "demo-baseline.log").read_text())
             catalog = json.loads((destination / "catalog.json").read_text())
             self.assertEqual(["demo"], [row["id"] for row in catalog["cases"]])
             controls = json.loads((destination / "cases/demo/controls.json").read_text())

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +84,27 @@ def add_test_overlay(overlay, source, reference, base):
     return adapted, hashes
 
 
+def check_baseline(source, base, commands, log):
+    """Run only catalog-declared prerequisites in a disposable pinned export."""
+    tree = command("git", "-C", source, "archive", base, capture_output=True, timeout=600).stdout
+    with tempfile.TemporaryDirectory() as tmp, log.open("w") as output:
+        workspace = Path(tmp) / "source"
+        workspace.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(tree)) as archive:
+            archive.extractall(workspace, filter="data")
+        env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "UV_CACHE_DIR", "npm_config_cache")
+               if key in os.environ}
+        env.update(HOME=tmp, TMPDIR=tmp, TERM="dumb", LANG="C.UTF-8", PYTHONNOUSERSITE="1")
+        print(base, "TERM=dumb LANG=C.UTF-8", file=output)
+        for argv in commands:
+            print(json.dumps(argv), file=output, flush=True)
+            try:
+                command(*argv, cwd=workspace, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(error, file=output)
+                raise ValueError(f"Required baseline failed. See {log}") from error
+
+
 def prepare(destination, cases, *, catalog_root=CATALOG.parent, oracle_timeout=60):
     destination = Path(destination).resolve()
     if destination.exists() and any(destination.iterdir()):
@@ -132,6 +154,8 @@ def prepare(destination, cases, *, catalog_root=CATALOG.parent, oracle_timeout=6
                 note = ('Evaluator setup adds identical native preservation tests to the pinned baseline and reference. '
                         'Runtime source remains the upstream baseline ' + case['base_commit'] + '. '
                         'Extend the existing adapter tests with regression cases; retain its preservation guards.')
+        if case.get("baseline_commands"):
+            check_baseline(source, base, case["baseline_commands"], destination / f"{ident}-baseline.log")
         checks = [arg for name in case['checks'] for arg in ("--check", name)]
         command(*cli, "ingest", ident, "--repository", source, "--base", base,
                 "--issue", case['issue_ref'], "--issue-file", fixture / "issue.json",
