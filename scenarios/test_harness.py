@@ -248,6 +248,69 @@ class EvidenceDirectoryTests(unittest.TestCase):
 
 
 class DesignOrderingGroundingTests(unittest.TestCase):
+    def test_stopped_partition_keeps_the_unread_range_until_successful_processing(self):
+        scenario = catalog.load("design-review-with-answers")
+        proposal = " ".join((scenario.seed / "docs/design/registry-events-kafka.md").read_text().split())
+        for fact in ("unread records", "original offset", "same `event_id`", "only after processing succeeds"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, proposal)
+        oracle = scenario._oracle_module()
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        next(c for c in report["concerns"] if oracle.area_of(c) == "dlq")["severity"] = "blocking"
+        self.assertIn("dlq_advisory_raised", [c.name for c in oracle.report_checks(report) if not c.ok])
+
+    def test_scripted_recovery_finding_matches_the_reference_on_each_turn(self):
+        scenario = catalog.load("design-review-with-answers")
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        finding = next(c for c in report["concerns"] if scenario._oracle_module().area_of(c) == "dlq")
+        for turn in range(3):
+            path = scenario.reference / ".fake-turns" / str(turn) / "review_design.json"
+            scripted = next(c for c in json.loads(path.read_text())["concerns"] if c["id"] == finding["id"])
+            with self.subTest(turn=turn):
+                self.assertEqual((finding["summary"], finding["evidence"]), (scripted["summary"], scripted["evidence"]))
+
+    def test_ordering_question_compares_events_and_not_same_event_side_effects(self):
+        scenario = catalog.load("design-review-with-answers")
+        oracle = scenario._oracle_module()
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        for question, expected in (
+            (
+                "Which consumers, if any, must observe a domain's pre-transfer events before its transfer to the gaining registry?",
+                True,
+            ),
+            ("May a consumer see a transfer before a renewal for the same domain?", True),
+            ("Can billing process a delete after a later create?", True),
+            ("Can audit see a renewal of example.de before a transfer of that name?", True),
+            ("Is per-registry sufficient, or is per-domain required?", True),
+            ("Which event sequence is required?", True),
+            ("May a renewal notice be sent while its charge is pending?", False),
+            ("What are the consequences of notifying consumers after a transfer?", False),
+            ("How much per-domain latency is allowed?", False),
+            ("Should notifications be keyed by event_id to deduplicate sends?", False),
+            ("Must consumers process events before the migration deadline?", False),
+            ("Must consumers process a renewal before the transfer deadline?", False),
+            ("May consumers process a transfer before sending a renewal notification?", False),
+            ("Can we send a renewal notice before charging for a renewal?", False),
+            ("Must notifications deliver a renewal notice before payment for that renewal?", False),
+        ):
+            with self.subTest(question=question):
+                report["revisions"][0]["questions"] = [{"id": "q", "question": question}]
+                checks = {c.name: c.ok for c in oracle.report_checks(report)}
+                self.assertEqual(expected, checks["asked_about_ordering_first"])
+
+    def test_event_order_cannot_be_reasked_after_the_final_answer(self):
+        scenario = catalog.load("design-review-with-answers")
+        oracle = scenario._oracle_module()
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        first, _, third = report["revisions"]
+        question = "May consumers see a renewal after a subsequent transfer?"
+        first["questions"] = [{"id": "old", "question": question}]
+        for ident, text in (("old", "Does this still apply?"), ("new", question)):
+            with self.subTest(ident=ident):
+                third["questions"] = [{"id": ident, "question": text}]
+                checks = {c.name: c.ok for c in oracle.report_checks(report)}
+                self.assertFalse(checks["ordering_resolved_after_second_answer"])
+
     def test_user_questions_are_optional_when_the_existing_ordering_contract_is_grounded(self):
         from harness.project import materialize
 

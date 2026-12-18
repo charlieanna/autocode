@@ -36,11 +36,15 @@ duplicate is accepted. Audit records every delivery, duplicates included.
 error) in place, with backoff, until it succeeds. An event it cannot process at
 all (it fails validation 5 times) is copied to `registry-events.dlq`, and the
 consumer stops consuming that partition: it never skips past an event. A
-stopped partition pages the platform on-call engineer at once. Consumption of
-the partition resumes once the event in the DLQ has been dealt with.
+stopped partition pages the platform on-call engineer at once. On-call repairs
+the cause and retries from the original offset with the same `event_id`.
+The consumer advances the offset only after processing succeeds. The DLQ
+copy is for diagnosis. Removing it cannot advance the partition.
 
-**Retention.** 30 days on `registry-events` and on `registry-events.dlq`, so a
-stopped partition loses nothing for a month.
+**Retention.** Both topics retain 30 days of records. The managed recovery
+archive also keeps unread records by partition and offset until each group
+catches up. This includes a replay that starts near the 30-day limit.
+A consumer reads expired offsets from the archive before resuming from Kafka.
 
 **Sizing.** Each partition's consumer handles about 1,000 events/s, so 12
 partitions give 12,000/s against the 5,000/s peak. Keys spread evenly: there
