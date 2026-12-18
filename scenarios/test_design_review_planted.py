@@ -55,6 +55,43 @@ class DesignReviewPlantedTests(unittest.TestCase):
                 }
                 self.assertEqual(expected, grounded(concern))
 
+    def test_independent_retry_and_restart_claims_do_not_cancel_each_other(self):
+        retry = "The retry passes the sequence check and charges the same event_id again."
+        restart = "After restart, a fresh processor expects seq 1 on replay."
+        for text in (retry + " " + restart, restart + " " + retry, "Redelivery bills the same event twice. " + restart):
+            with self.subTest(text=text):
+                self.assertEqual("idempotency", self.area_of({"area": "Effects", "summary": text}))
+        for text in (
+            "The retry never charges the same event_id again.",
+            "The retry does not charge the same event again.",
+            "On replay with retained state the retry charges the same event again.",
+            "A retry charges a different event again.",
+            "A retry happens. A new event charges again.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(self.area_of({"area": "Effects", "summary": text}))
+
+    def test_ordering_requires_a_domain_scoped_sequence_check_in_the_evidence(self):
+        grounded = self.check.__globals__["grounds_ordering"]
+        for claim, expected in (
+            ("checks the next sequence by domain", True),
+            ("rejects out of order events for the same domain", True),
+            ("checks the sequence by partition", False),
+            ("checks order by kind. Billing is grouped by domain", False),
+            ("checks the sequence by kind. Domain names appear in logs.", False),
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(
+                    expected,
+                    grounded(
+                        {
+                            "area": "Per-domain order",
+                            "summary": "Partitioning by kind breaks ordering.",
+                            "evidence": f"Processor.process {claim}.",
+                        }
+                    ),
+                )
+
     def test_retry_and_repeated_charge_must_be_an_affirmative_claim(self):
         for summary in (
             "If notify fails after billing, retrying the renewal calls charge again.",
