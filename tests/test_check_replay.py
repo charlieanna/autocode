@@ -72,6 +72,38 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual("NOT_VERIFIED", saved["verdict"])
         self.assertEqual([command], [row["command"] for row in saved["undetermined"]])
 
+    def test_unavailable_baseline_stops_replay_and_reports_the_missing_prerequisite(self):
+        candidate = {"command": "python3 -m unittest test_app", "exit_code": 0, "evidence_ref": "event:a"}
+        for command, code, error, tool in (
+            ("python3 -m mypy app.py", 1, "python3: No module named mypy", "mypy"),
+            ("cargo test", 127, "sh: cargo: command not found", "cargo"),
+        ):
+            with self.subTest(command=command):
+                criterion = {"id": "AC1", "verification_method": f"[baseline exit 1] `{command}`"}
+                state = {"goal_contract": {"body": {"acceptance_criteria": [criterion]}}}
+                calls = []
+                with self.assertRaises(check_replay.check_outcome.CheckUndetermined) as stopped:
+                    check_replay.replay(
+                        [candidate],
+                        "/ws",
+                        self.run_dir,
+                        self.record,
+                        lambda *a, **kw: calls.append(kw["command"]) or receipt(),
+                        approved_state=state,
+                        base_run=lambda *a, **kw: receipt(code, tail=error),
+                    )
+                saved = json.loads(Path(stopped.exception.receipt["receipt_path"]).read_text())
+                self.assertEqual("NOT_VERIFIED", saved["verdict"])
+                self.assertEqual([command], [row["command"] for row in saved["baseline_checks"]])
+                self.assertEqual([], calls)
+                self.assertEqual([], saved["checks"])
+                self.assertEqual([candidate], saved["not_run"]["checks"])
+                [missing] = state["missing_prerequisites"]
+                self.assertEqual(
+                    (tool, command, ["AC1"]), (missing["prerequisite"], missing["command"], missing["criteria"])
+                )
+                self.assertIn(error, saved["undetermined"][0]["reason"])
+
     def test_g1_a_passing_replay_still_runs_each_distinct_command_once_and_writes_a_pass_receipt(self):
         checks = [
             {"command": "pytest -q", "exit_code": 0, "evidence_ref": "event:a"},
@@ -959,6 +991,20 @@ class FailFirstStepTests(unittest.TestCase):
             self.replay("[baseline exit 2] `python3 -m unittest test_app`")
         self.assertIn("expected exit 2", str(rejected.exception))
         self.assertIn("observed exit 1", str(rejected.exception))
+
+    def test_a_missing_test_runner_cannot_supply_the_expected_failure_exit(self):
+        python = shlex.quote(sys.executable)
+        with self.assertRaises(check_replay.check_outcome.CheckUndetermined) as stopped:
+            self.replay(
+                f"[baseline exit 1] `{python} -I -S -m pytest -q test_app.py`",
+                f"[candidate exit 0] `{python} -m unittest test_app`",
+            )
+        result = stopped.exception.receipt
+        [row] = result["baseline_checks"]
+        self.assertEqual(1, row["exit_code"])
+        self.assertIn("No module named pytest", row["tail"])
+        self.assertEqual(row["output_sha256"], check_replay.evidence_pins(result)[row["output"]])
+        self.assertEqual([], result["checks"])
 
     def test_a_candidate_failure_cannot_satisfy_the_baseline_or_a_candidate_pass_check(self):
         (self.workspace / "app.py").write_text("def double(x):\n    return x\n")
