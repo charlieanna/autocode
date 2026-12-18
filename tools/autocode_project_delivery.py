@@ -49,7 +49,7 @@ except ImportError:
     import autocode_util as util
     import autocode_worktrees as worktrees
 
-BRANCH = "autocode/delivered"
+BRANCH = scratch_projects.DELIVERY_BRANCH
 REMOTE = "autocode"
 RECORD = "delivered-project.json"
 # The workflows whose completion leaves source to hand over. A discussion, a review or a design
@@ -68,19 +68,6 @@ FILLER = frozenset(
 NAME_WORDS = 3
 
 
-def _selected(state: RunState, workspace) -> Path | None:
-    """The folder the person chose, when this run works in one of its scratch projects."""
-    record = state.get("workspace_bootstrap")
-    if not isinstance(record, dict):
-        return None
-    selected, project = record.get("selected"), record.get("project")
-    if not isinstance(selected, str) or not isinstance(project, str):
-        return None
-    if Path(project) != Path(workspace).resolve() or not scratch_projects.is_scratch(selected, project):
-        return None
-    return Path(selected)
-
-
 def verification_excludes(state: RunState, workspace) -> list[str]:
     """Bind verification to the reports that delivery leaves local. In-place edits keep their files."""
     if not workspace or not source_scope.paths(state):
@@ -89,7 +76,9 @@ def verification_excludes(state: RunState, workspace) -> list[str]:
     if not local:
         return []
     atomic = (state.get("goal_contract") or {})["body"].get("git_delivery")
-    scratch = (state.get("workflow") or {}).get("kind", "build") in DELIVERING and _selected(state, workspace)
+    scratch = (state.get("workflow") or {}).get("kind", "build") in DELIVERING and scratch_projects.selected(
+        state.get("workspace_bootstrap"), workspace
+    )
     return sorted(local) if atomic or scratch or worktrees._task_branch(workspace, state=state) else []
 
 
@@ -173,7 +162,7 @@ def deliver(state: RunState, workspace) -> str:
         return ""
     if (state.get("workflow") or {}).get("kind", "build") not in DELIVERING:
         return ""
-    selected = _selected(state, workspace)
+    selected = scratch_projects.selected(state.get("workspace_bootstrap"), workspace)
     if selected is None:
         return ""
     workspace = Path(workspace).resolve()

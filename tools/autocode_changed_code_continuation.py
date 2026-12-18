@@ -252,6 +252,7 @@ def _window(
             root,
             tree,
             context,
+            state=state,
             source_paths=source_scope.paths(state),
             previous=previous,
             evidence_dir=out / "mutation-check",

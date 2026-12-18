@@ -9,15 +9,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 try:
     from . import autocode_changed_code_evidence as policy
     from . import autocode_changed_code_measurement as measurement
+    from . import autocode_code_checkpoints as trees
     from . import autocode_command_receipt as command_receipt
     from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_mutation_check as mutation
     from . import autocode_mutation_checkpoint as mutation_checkpoint
     from . import autocode_package_scope as package_scope
+    from . import autocode_project_delivery as project_delivery
     from . import autocode_proof_stability as proof_stability
     from . import autocode_python_tests as python_tests
     from . import autocode_source_snapshot as source_snapshot
@@ -27,11 +33,13 @@ try:
 except ImportError:
     import autocode_changed_code_evidence as policy
     import autocode_changed_code_measurement as measurement
+    import autocode_code_checkpoints as trees
     import autocode_command_receipt as command_receipt
     import autocode_dependency_dirs as dependency_dirs
     import autocode_mutation_check as mutation
     import autocode_mutation_checkpoint as mutation_checkpoint
     import autocode_package_scope as package_scope
+    import autocode_project_delivery as project_delivery
     import autocode_proof_stability as proof_stability
     import autocode_python_tests as python_tests
     import autocode_source_snapshot as source_snapshot
@@ -39,7 +47,7 @@ except ImportError:
     import autocode_util as util
     import autocode_verify as verify
 
-VERSION = 6
+VERSION = 7
 
 
 def compact_receipt(receipt):
@@ -88,6 +96,7 @@ def collect(
     tree,
     execution_context,
     *,
+    state: RunState | None = None,
     source_paths=(),
     previous=None,
     evidence_dir=None,
@@ -104,7 +113,7 @@ def collect(
         path for path, status in changes.items() if status != "deleted" and test_results.is_code_path(path)
     )
     diff = verify.product_diff(workspace, result["base"], files)
-    inventory = measurement.inventory(tree, files, diff)
+    inventory: list[dict] | None = measurement.inventory(tree, files, diff)
     coverage_report = proof.get("diff_coverage") or {}
     coverage_receipts = coverage_report.get("command_receipts") or []
     coverage = measurement.coverage_envelope(
@@ -137,7 +146,13 @@ def collect(
     # metadata. Compare copyable file inventories rather than a submodule's
     # revision token against a flattened directory. Still pin the full original
     # workspace identity so its nested Git/source boundaries cannot drift.
-    expected = source_snapshot.inventory(workspace, paths=source_paths)
+    original_inputs = source_snapshot.inventory(workspace, paths=source_paths)
+    # The scratch tree overlays deliverable changes onto the proof base. Authenticate
+    # the withheld documents again and check their base bytes or their exact absence.
+    local_only = project_delivery.verification_excludes(state or {}, workspace)
+    expected = trees.delivery_files(workspace, result["base"], original_inputs, local_only)
+    for name in local_only:
+        expected.setdefault(name, "deleted")
     baseline = source_snapshot.copied_files(tree, expected)
     original_workspace = source_snapshot.snapshot(workspace, paths=source_paths)
     retention = retention_identity(original_workspace.get("files") or {}, files)
@@ -235,8 +250,8 @@ def collect(
     )
     observed = source_snapshot.copied_files(tree, expected)
     # Tests may create reports or fixtures inside their owned scratch tree.
-    # They are not delivered inputs. Every actual workspace input must retain
-    # its bytes, and the workspace itself must remain exactly as measured.
+    # Every delivered input must retain its bytes. The full workspace also
+    # stays pinned, including documents deliberately kept out of the copy.
     custody_gaps = [
         f"{name} ({phase})"
         for phase, inputs in (("before checks", baseline), ("after checks", observed))
@@ -244,10 +259,14 @@ def collect(
         if inputs.get(name, "deleted") != digest
     ]
     if (
-        source_snapshot.inventory(workspace, paths=source_paths) != expected
+        source_snapshot.inventory(workspace, paths=source_paths) != original_inputs
         or source_snapshot.snapshot(workspace, paths=source_paths) != original_workspace
     ):
         custody_gaps.append("original workspace changed during checks")
+    if execution_context.get("local_only", []) != local_only or (
+        local_only and project_delivery.verification_excludes(state or {}, workspace) != local_only
+    ):
+        custody_gaps.append("local-only documents do not match the authenticated delivery selection")
     if custody_gaps:
         # A test changed the measured inputs. Preserve every observation but
         # grant no execution or mutation authority from this tree.

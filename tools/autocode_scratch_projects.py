@@ -19,6 +19,7 @@ from pathlib import Path
 
 SCRATCH = (".autocode", "projects")
 LEGACY = ("autocode-projects",)
+DELIVERY_BRANCH = "autocode/delivered"
 
 
 def root(selected) -> Path:
@@ -39,6 +40,18 @@ def holds(selected, project) -> bool:
 def is_scratch(selected, project) -> bool:
     """Whether ``project`` is a private scratch project of ``selected`` (not a legacy visible one)."""
     return Path(project).parent == root(selected)
+
+
+def selected(record, workspace) -> Path | None:
+    """The selected folder only when this run owns the named scratch project."""
+    if not isinstance(record, dict):
+        return None
+    folder, project = record.get("selected"), record.get("project")
+    if not isinstance(folder, str) or not isinstance(project, str):
+        return None
+    if Path(project) != Path(workspace).resolve() or not is_scratch(folder, project):
+        return None
+    return Path(folder)
 
 
 def chosen(project) -> Path | None:
