@@ -389,8 +389,8 @@ _VCS_REVIEW_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_./-])[\w./-]+\.(?:patch|diff)\b"
     r"|https?://[^\s]+/(?:pull|merge_requests)/\d+\b"
-    r"|\b(?:pull\s+requests?|merge\s+requests?|(?:pr|mr)(?:\s*#?|[-_])\d+)\b"
-    r"|\b(?:this|the|my|our|a|an|that|current|open|draft)\s+(?:pr|mr)\b"
+    r"|\b(?:pull\s+requests?|merge\s+requests?|(?:pr|mr)s?(?:\s*#?|[-_])\d+)\b"
+    r"|\b(?:this|the|my|our|a|an|that|current|open|draft)\s+(?:pr|mr)s?\b"
     r"|\bgit\s+(?:diff|show|log|status|patch|format-patch)\b"
     rf"|(?<![A-Za-z0-9_./-])(?:{_GIT_REF}\.\.\.?{_REV_TOKEN}|{_REV_TOKEN}\.\.\.?{_GIT_REF})(?![A-Za-z0-9_./-])"
     r"|\b(?:uncommitted|unstaged|staged|working[- ]tree)\s+"
@@ -434,9 +434,9 @@ _PRIMARY_CODE_REVIEW_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_CRITIQUE = r"(?:review|critique|challenge|evaluate|assess|audit|look\s+over|feedback\s+on|comment\s+on)"
 _DESIGN_CRITIQUE_RE = re.compile(
-    r"(?:"
-    r"\b(?:review|critique|challenge|evaluate|assess|audit|look\s+over|feedback\s+on|comment\s+on)\s+"
+    rf"(?:\b{_CRITIQUE}\s+"
     r"(?:(?:the|this|that|our|my|a|an)\s+)?"
     r"(?:(?!(?:the|this|that|our|my|a|an|if|whether|against|for|with|from|to|in|on|of|by|and|or|but|how|why|when|where|what|which|"
     r"changes?|edits?|modifications?|updates?|implementation|code|codebase|matches?|implements?|satisfies?|conforms?|follows?)\b)"
@@ -448,19 +448,8 @@ _DESIGN_CRITIQUE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_DESIGN_CONTEXT_RE = re.compile(r"\b(?:design|architecture|rfc|adr|proposal)\b", re.IGNORECASE)
-_DESIGN_REF_PHRASE = rf"(?:(?:{_DESIGN_NOUN}|technical)\s+){{1,2}}(?:doc(?:ument)?\s+)?"
-_REFERENCE_PREFIX_RE = re.compile(
-    r"(?:"
-    r"\b(?:against|per|implementing|implements|matching|matches|satisfying|satisfies|"
-    r"(?<!the\s)following|follows|conforms?\s+to|conforming\s+to|conformance\s+(?:to|with)|"
-    r"adheres?\s+to|adhering\s+to|compared\s+(?:to|with)|according\s+to|"
-    r"described\s+in|defined\s+in|documented\s+in|specified\s+in|implementation\s+of)\s+"
-    rf"(?:(?:the|this|that|our|my|a|an)\s+)?(?:{_DESIGN_REF_PHRASE}(?:(?:in|at)\s+)?|(?:doc(?:ument)?\s+)?(?:(?:in|at)\s+)?)?"
-    rf"|\b(?:the|this|that|our|my)\s+{_DESIGN_REF_PHRASE}(?:is|lives)\s+(?:in|at)\s+"
-    r")[`'\"]?(?:\./)?$",
-    re.IGNORECASE,
-)
+_DESIGN_CONTEXT_RE = re.compile(rf"\s*[(,]\s*(?:[\w-]+\s+){{0,4}}{_DESIGN_NOUN}\b", re.IGNORECASE)
+_DESIGN_REF_PHRASE = rf"(?:[\w-]+\s+)?{_DESIGN_NOUN}\s+(?:doc(?:ument)?\s+)?"
 _ISSUE_REVIEW_RE = re.compile(
     r"(?:"
     r"https?://[^\s]+/issues/\d+\b"
@@ -470,9 +459,9 @@ _ISSUE_REVIEW_RE = re.compile(
     re.IGNORECASE,
 )
 _DIRECT_PATH_REVIEW_RE = re.compile(
-    r"\b(?:review|critique|audit|inspect|look\s+(?:over|at))\s+"
+    rf"\b(?:{_CRITIQUE}|check|inspect|look\s+at)\s+"
     r"(?:(?:the|this|that|our|my)\s+)?"
-    rf"(?:[A-Za-z0-9_'’-]+\s+){{0,4}}(?:in\s+)?{_FILE_PATH}",
+    rf"(?:(?P<subject>{_DESIGN_REF_PHRASE})(?:(?:in|at)\s+)?)?(?P<path>{_FILE_PATH})",
     re.IGNORECASE,
 )
 
@@ -509,22 +498,25 @@ def _unpinned_design_critique(state: RunState) -> bool:
     text = "\n".join(part.strip() for part in texts if part.strip())
     if not text or _VCS_REVIEW_RE.search(text) or _PRIMARY_CODE_REVIEW_RE.search(text):
         return False
-    if _DESIGN_CRITIQUE_RE.search(text):
-        return True
-    paths = [path for path in linked_designs.extract_paths(text) if PurePosixPath(path).name.lower() != "readme.md"]
-    has_context = bool(_DESIGN_CONTEXT_RE.search(text))
-    saw_reference_path = False
+    # A path can be the subject of a critique or merely a file the change touches.
+    # Its name alone supplies no design context for another review target.
+    paths = linked_designs.extract_paths(text)
+    prose = text
     for path in paths:
-        positions = [match.start() for match in re.finditer(re.escape(path), text, re.IGNORECASE)]
-        if positions and all(_REFERENCE_PREFIX_RE.search(text[max(0, pos - 120) : pos]) for pos in positions):
-            saw_reference_path = True
-            continue
-        parts = PurePosixPath(path).parts
-        if has_context or any(_DESIGN_PATH_SEGMENT.search(part) for part in (*parts[:-1], PurePosixPath(path).stem)):
-            return True
-    if previous.get("workflow") == "design":
-        return not (saw_reference_path or _ISSUE_REVIEW_RE.search(text) or _DIRECT_PATH_REVIEW_RE.search(text))
-    return False
+        prose = prose.replace(path, "…")
+    if _DESIGN_CRITIQUE_RE.search(prose):
+        return True
+    target = _DIRECT_PATH_REVIEW_RE.search(text)
+    if target:
+        path = target["path"].strip("`'\"").removeprefix("./")
+        doc = PurePosixPath(path)
+        if path in paths and doc.name.lower() != "readme.md":
+            return bool(
+                target["subject"]
+                or _DESIGN_CONTEXT_RE.match(text, target.end())
+                or any(_DESIGN_PATH_SEGMENT.search(part) for part in (*doc.parts[:-1], doc.stem))
+            )
+    return previous.get("workflow") == "design" and not (paths or target or _ISSUE_REVIEW_RE.search(text))
 
 
 def named_by_requirements(report: dict, state: RunState | None = None) -> str | None:
