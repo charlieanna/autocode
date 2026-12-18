@@ -242,7 +242,7 @@ class ReviewedPatchProofTests(unittest.TestCase):
         self.assertEqual({"AC2": "fails", "AC3": "passes"}, observed.get("verdicts"), observed)
 
     def test_planner_can_see_the_validated_report_before_the_prior_contract_is_archived(self):
-        state = self.reviewed(say="Fix the blockers in review/findings.json.")
+        state = self.reviewed(say="Fix them.")
         state["goal_contract"] = state.pop("contract_history")[0]
         state["user_events"].pop()
         state["validation"] = state.pop("validation_archive")[0]["validation"]
@@ -425,6 +425,53 @@ class ReviewedPatchProofTests(unittest.TestCase):
 
     def test_same_file_and_report_mention_cannot_supply_a_missing_approved_baseline(self):
         state = self.reviewed(say="Fix all blockers in review/findings.json.", approach="Inspect review/findings.json.")
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+        context = follow_proof.context(state, self.root, self.evidence, regression.cases(state, all_due=True))
+        self.assertIn("checkpoint", context["error"])
+
+    def test_an_api_reference_cannot_turn_a_passing_test_on_master_into_a_regression(self):
+        state = self.reviewed(
+            guard=False,
+            say="Work on rates.py independently on master. Read the patch as background only.",
+            approach="Consult change.patch as an API reference. Use master as the proof baseline.",
+        )
+        proof = regression.prove(state, self.root, self.evidence, all_due=True)
+        self.assertEqual(verify.FAIL, proof["verdict"], proof.get("fail_to_pass"))
+        self.assertNotIn(DE_TEST, proof["fail_to_pass"] or [])
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+
+    def test_a_docstring_link_in_the_same_file_does_not_require_a_patch_baseline(self):
+        state = self.reviewed(
+            say="Add a docstring to rates.py referencing review/findings.json. Keep behavior unchanged.",
+            approach="Add a note pointing to the report.",
+        )
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+        self.assertEqual("passes", self.reference(state)["verdicts"]["AC2"])
+
+    def test_a_stale_report_cannot_block_independent_work(self):
+        state = self.reviewed(say="Write a README.", paths=["README.md"], approach="Write a guide.")
+        (self.root / "review/findings.json").unlink()
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+
+    def test_a_review_of_two_patches_cannot_block_independent_work(self):
+        state = self.reviewed(
+            task="Review change.patch and other.diff.",
+            say="Write a README.",
+            paths=["README.md"],
+            approach="Write a guide.",
+        )
+        self.assertIsNone(regression.reviewed_patch(state, self.root))
+
+    def test_the_canonical_approved_baseline_needs_no_file_overlap(self):
+        state = self.reviewed(
+            say="Prove the regression in a new test.",
+            paths=["test_rates.py"],
+            approach="Use the seed with change.patch applied as the proof baseline.",
+        )
+        self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_two_approved_proof_baselines_are_ambiguous(self):
+        state = self.reviewed(approach=BASELINE + " Use master as the proof baseline.")
         with self.assertRaisesRegex(ValueError, "[Rr]eview"):
             regression.reviewed_patch(state, self.root)
 
@@ -492,6 +539,9 @@ class ReviewedPatchProofTests(unittest.TestCase):
         state.pop("source_log")
         with self.assertRaisesRegex(ValueError, "[Rr]eview"):
             regression.reviewed_patch(state, self.root)
+        follow_up.current(state)["previous"].pop("task")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
 
     def test_approved_follow_up_plan_must_cite_the_request_to_fix_the_review(self):
         state = self.reviewed(cite=False)
@@ -514,8 +564,13 @@ class ReviewedPatchProofTests(unittest.TestCase):
             regression.reviewed_patch(state, self.root)
 
     def test_review_of_a_report_named_after_a_patch_does_not_select_the_patch(self):
-        state = self.reviewed(task="Review change.patch.md")
+        state = self.reviewed(task="Review change.patch.md", approach="Revise the report.")
         self.assertIsNone(regression.reviewed_patch(state, self.root))
+
+    def test_an_approved_patch_baseline_needs_an_actual_patch_review(self):
+        state = self.reviewed(task="Review change.patch.md")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
 
     def test_the_same_path_in_an_unrelated_report_does_not_replace_turn_validation(self):
         state = self.reviewed()
@@ -526,7 +581,7 @@ class ReviewedPatchProofTests(unittest.TestCase):
             regression.reviewed_patch(state, self.root)
 
     def test_a_review_without_a_patch_target_does_not_infer_one_from_the_checkout(self):
-        state = self.reviewed(task="Review the code in this branch.")
+        state = self.reviewed(task="Review the code in this branch.", approach="Fix the branch.")
         self.assertIsNone(regression.reviewed_patch(state, self.root))
         context = follow_proof.context(state, self.root, self.evidence, regression.cases(state, all_due=True))
         self.assertIn("checkpoint", context["error"])

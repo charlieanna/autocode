@@ -486,13 +486,56 @@ def plan_afresh(state: RunState) -> None:
 
 
 PATCH = re.compile(r"(?<![\w./-])[\w./-]+\.(?:patch|diff)(?![\w/-]|\.[\w./-])", re.I)
+PROOF_BASELINE = re.compile(r"\bproof\s+baseline\b", re.I)
+PATCH_BASELINE = re.compile(
+    r"\buses?\s+the\s+seed\s+with\s+[`'\"]?("
+    + PATCH.pattern
+    + r")[`'\"]?\s+applied\s+as\s+(?:the|its)\s+proof\s+baseline\.?\s*$",
+    re.I,
+)
 
 
 def _patch_review(state, previous, workspace):
-    """Bind a report-only review to its explicitly requested and approved Git input."""
+    """The Planner gets verified context. Only the new approved plan can select a proof baseline."""
     turn = state["turns"][-1]
-    # The Planner can read the approved review before a new plan archives it.
     prior = provenance.prior_contract({"contract_history": [], **state})
+    plan = state.get("goal_contract") or {}
+    selected = None
+    if not identity.approved(state) or (prior and plan["hash"] == prior["hash"]):
+        if workspace is not None:
+            raise ValueError("the review follow-up has no approved plan")
+    else:
+        # Decide whether this plan needs the review before asking for any prior artifacts.
+        body = plan["body"]
+        approach = "\n".join(body.get("technical_approach", []))
+        clauses = discussion_scope._CLAUSE_SPLIT.split(approach)
+        candidates = [c for c in clauses if PATCH.search(c) and PROOF_BASELINE.search(c)]
+        if not candidates:
+            return None
+        match = PATCH_BASELINE.search(candidates[0])
+        if not match or len(PROOF_BASELINE.findall(approach)) != 1 or len(PATCH.findall(candidates[0])) != 1:
+            raise ValueError("the approved plan does not designate one reviewed patch as its proof baseline")
+        selected = match[1]
+        events = state["user_events"]
+        if (
+            (workspace is not None and Path(workspace).resolve() != Path(state["workspace"]).resolve())
+            or events.index(plan["approval_event"])
+            <= next(i for i, event in enumerate(events) if event.get("id") == turn["event_id"])
+            or not any(
+                source["source_id"] == "feedback:" + turn["event_id"]
+                and source["quote"]
+                and source["quote"] in turn["say"]
+                for row in body["acceptance_criteria"]
+                for source in row.get("sources", [])
+            )
+            or selected in PATCH.findall("\n".join(body.get("scope_exclusions", [])))
+            or any(
+                selected in PATCH.findall(clause) and discussion_scope._CLAUSE_NEGATION.search(clause)
+                for clause in [*clauses, *discussion_scope._CLAUSE_SPLIT.split(turn["say"])]
+            )
+        ):
+            raise ValueError("the reviewed proof baseline conflicts with the follow-up or approval")
+
     records = [row for row in source_log.records(state) or [] if row["id"].startswith("task:")]
     tasks = {row["id"]: row["text"] for row in records}
     quotes = [
@@ -502,10 +545,6 @@ def _patch_review(state, previous, workspace):
         if citation["source_id"].startswith("task:") and PATCH.search(citation["quote"])
     ]
     targets = {name for task in tasks.values() for name in PATCH.findall(task)}
-    if not targets and not quotes:
-        if not prior and PATCH.search(previous.get("task", "")):
-            raise ValueError("the completed patch review lost its request and approval")
-        return None
     if (
         not prior
         or len(state["turns"]) != 1
@@ -515,6 +554,7 @@ def _patch_review(state, previous, workspace):
         raise ValueError("the completed review request or approval cannot be verified")
     if (
         len(targets) != 1
+        or (selected is not None and selected not in targets)
         or targets != {path for _, quote in quotes for path in PATCH.findall(quote)}
         or any(quote not in tasks[source] for source, quote in quotes)
         or any(
@@ -543,52 +583,6 @@ def _patch_review(state, previous, workspace):
     # A Builder-written report cannot confer runner-only pre-existing dispositions.
     findings = [{k: f[k] for k in FINDING_FIELDS if k in f and k != "disposition"} for f in data["findings"]]
     blocking = [f for f in findings if f["severity"] == "blocking"]
-    plan = state.get("goal_contract") or {}
-    if workspace is None and (not identity.approved(state) or plan["hash"] == prior["hash"]):
-        # Before approval, only an explicit reference identifies the report for the Planner.
-        if path not in turn["say"]:
-            return None
-    else:
-        events = state["user_events"]
-        references = [
-            source["quote"]
-            for row in plan["body"]["acceptance_criteria"]
-            for source in row.get("sources", [])
-            if source["source_id"] == "feedback:" + turn["event_id"]
-            and source["quote"]
-            and source["quote"] in turn["say"]
-        ]
-        if (
-            not identity.approved(state)
-            or events.index(plan["approval_event"])
-            <= next(i for i, event in enumerate(events) if event.get("id") == turn["event_id"])
-            or (workspace is not None and Path(workspace).resolve() != root.resolve())
-        ):
-            raise ValueError("the review follow-up has no matching approved plan and workspace")
-        # Working in the same file does not make the review the proof reference.
-        body = plan["body"]
-        clauses = discussion_scope._CLAUSE_SPLIT.split("\n".join(body.get("technical_approach", [])))
-        baselines = [clause for clause in clauses if re.search(r"\b(?:baseline|reference)\b", clause, re.I)]
-        selected = {p for clause in baselines for p in PATCH.findall(clause)}
-        linked = any(path in quote for quote in references)
-        affected = source_scope.paths(state)
-        overlaps = any(runner_files._in_scope(f["file"], affected) for f in blocking)
-        if not selected and not (linked and overlaps):
-            return None
-        # A comparison *to* a baseline doesn't designate the patch as that baseline.
-        designation = re.compile(r"^[`'\"]?\s+(?:applied\s+)?as\s+[^,;]*\b(?:baseline|reference)\b", re.I)
-        if (
-            not references
-            or not (linked or overlaps)
-            or selected != {name}
-            or not any(designation.search(clause.partition(name)[2]) for clause in baselines)
-            or name in PATCH.findall("\n".join(body.get("scope_exclusions", [])))
-            or any(
-                name in PATCH.findall(clause) and discussion_scope._CLAUSE_NEGATION.search(clause)
-                for clause in [*clauses, *discussion_scope._CLAUSE_SPLIT.split(turn["say"])]
-            )
-        ):
-            raise ValueError("the approved follow-up does not establish the reviewed patch as its proof reference")
     if not blocking or data.get("verdict") != "request_changes":
         raise ValueError("the review report does not identify blocking changes")
     run = Path(state["run_dir"])
