@@ -22,8 +22,10 @@ fs.copyFileSync('src/shipping.js', 'out-test/shipping.js');
 """
 LOAD_BUILT = ("../src/shipping.js", "../src/shipping.js")
 LOAD_FROM_BUILD = ("../src/shipping.js", "../out-test/shipping.js")
+# Node 24 keeps pending tests alive when the event loop drains. Signal forced teardown
+# after the sibling is registered so node:test emits real cancellations on both 22 and 24.
 HANG_ON_FIX = """test('a fifty dollar order pays the fee', async () => {
-  if (shippingFee(5000) === 0) await new Promise(() => {});
+  if (shippingFee(5000) === 0) await new Promise(() => setImmediate(() => process.emit('beforeExit', true)));
 """
 
 
