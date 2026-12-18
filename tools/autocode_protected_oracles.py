@@ -445,7 +445,7 @@ def _bounded_replay(state: RunState, original, changed, workspace, timeout):
     }
 
 
-def _proven_deletions(state, workspace, revision, changed):
+def _proven_deletions(state: RunState, workspace, revision, changed):
     """The files the original overlay leaves out and the exact test IDs that proof covered."""
     files = state["settings"]["protected_tests"]["files"]
     deleted = superseded_tests.proven_deleted_files(
