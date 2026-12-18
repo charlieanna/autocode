@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import uuid
 from collections.abc import Sequence
@@ -1029,8 +1030,11 @@ def attempt(args, store: Store):
         elif isinstance(error, subprocess.TimeoutExpired):
             row["interruption_reason"] = "advance_timeout"
         if arm == "autocode" and command and workspace.is_dir():
+            timed_out = isinstance(error, TaskRunError) and error.interruption_reason == "advance_timeout"
+            if timed_out:
+                row["ungraded_reason"] = "Worker cleanup could not be confirmed"
             # One more read of the run's public status view, kept as the attempt's last observation.
-            with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
                 reread_view: Any
                 target = run.run_dir if run is not None else None
                 if run is not None and callable(raw_status):
@@ -1050,6 +1054,7 @@ def attempt(args, store: Store):
                     if target is not None:
                         row["run_dir"] = str(target)
                 if isinstance(reread_view, dict):
+                    previous = reread_view
                     reread_view = _reconcile_view(
                         reread_view,
                         workspace=workspace,
@@ -1064,10 +1069,50 @@ def attempt(args, store: Store):
                         write_json(directory / "status.json", reread_view)
                     if row.get("runner_status") is None and isinstance(reread_view.get("status"), str):
                         row["runner_status"] = reread_view["status"]
+                    if (
+                        timed_out
+                        and reread_view is not previous
+                        and reread_view.get("status")
+                        in {"PAUSED_UNCERTAIN_STAGE", "PAUSED_VERIFICATION_UNCERTAIN", "PAUSED_INTERRUPTED"}
+                    ):
+                        _grade_interrupted_commit(row, base_head, directory, store, case, runner)
     row["elapsed_seconds"] = time.monotonic() - started
     store.finish(row)
     write_json(directory / "result.json", row)
     return row
+
+
+def _grade_interrupted_commit(row, base_head, directory, store, case, runner):
+    """After model-free cleanup, grade a frozen commit without changing the live verdict."""
+    workspace = Path(row["workspace"])
+    row["ungraded_reason"] = "No stable committed source after cleanup"
+    head = git(workspace, "rev-parse", "HEAD")
+    if head == base_head or git(workspace, "diff", "--name-only", head):
+        return
+    git(workspace, "merge-base", "--is-ancestor", base_head, head)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        export = Path(temp) / "candidate"
+        checkout(workspace, head, export)
+        if git(export, "rev-parse", "HEAD^{tree}") != git(workspace, "rev-parse", head + "^{tree}"):
+            return
+        patch_path = directory / "candidate.patch"
+        git(
+            workspace, "diff", "--binary", f"--output={patch_path.resolve()}", base_head, head, timeout=BULK_GIT_TIMEOUT
+        )
+        row.update(
+            patch_path=str(patch_path),
+            patch_sha256=digest(patch_path.read_bytes()),
+            offline_commit=head,
+            offline_sha256=snapshot(export),
+        )
+        row["ungraded_reason"] = "Offline oracle or evaluator could not be verified"
+        checks = evaluate(case, export, row["oracle_timeout"])
+        if store.case(case["id"]) != case or version_identity(runner) != row["version_sha256"]:
+            return
+        row["ungraded_reason"] = "Candidate source changed during offline checks"
+        if git(workspace, "rev-parse", "HEAD") == head and not git(workspace, "diff", "--name-only", head):
+            row["offline_checks"] = checks
+            del row["ungraded_reason"]
 
 
 def _reconcile_view(view, *, workspace, run_dir, command, persist_opts, env, runner):

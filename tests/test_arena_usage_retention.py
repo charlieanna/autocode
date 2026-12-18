@@ -494,6 +494,13 @@ class UsageRetentionTests(ArenaFixture, unittest.TestCase):
         self.assert_observation(row, observed, "status", expected_spend=spend(0.6, known=0.6), model_calls=2)
         self.assertEqual(row, continuations[0])
 
+    def test_offline_export_requires_a_new_clean_commit(self):
+        row = {"workspace": str(self.repo)}
+        with patch.object(arena, "evaluate") as oracle:
+            arena._grade_interrupted_commit(row, self.base, self.root, self.store, None, None)
+        oracle.assert_not_called()
+        self.assertIn("source", row["ungraded_reason"])
+
     def test_advance_timeout_reconciles_stale_running_status_only_when_worker_exited(self):
         """Expired Arena advance reconciles stale RUNNING via model-free --reconcile-only when worker exited (#4620)."""
         import sys
@@ -559,6 +566,7 @@ class UsageRetentionTests(ArenaFixture, unittest.TestCase):
         for cohort, worker_id, expected_status in (
             ("timeout-dead-worker", dead_id, "PAUSED_UNCERTAIN_STAGE"),
             ("timeout-live-worker", live_id, "RUNNING"),
+            ("timeout-dirty", dead_id, "PAUSED_UNCERTAIN_STAGE"),
         ):
             with self.subTest(cohort=cohort):
 
@@ -567,6 +575,13 @@ class UsageRetentionTests(ArenaFixture, unittest.TestCase):
                     def start(cls, workspace, brief, *, run_dir=None, **kwargs):
                         target = run_dir or Path(workspace) / ".autocode/runs/stale"
                         seed_running_state(Path(workspace), target, worker_id)
+                        (workspace / "greet.py").write_text("print('Hello, world')\n")
+                        arena.git(workspace, "add", "greet.py")
+                        arena.git(
+                            workspace, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-m", "work"
+                        )
+                        if cohort == "timeout-dirty":
+                            (workspace / "greet.py").write_text("unfinished")
                         return cls(
                             Path(workspace),
                             target,
@@ -597,6 +612,13 @@ class UsageRetentionTests(ArenaFixture, unittest.TestCase):
                 self.assertEqual(expected_status, saved_state["status"])
                 status_doc = json.loads((Path(row["workspace"]).parent / "status.json").read_text())
                 self.assertEqual(expected_status, status_doc["status"])
+                if cohort == "timeout-dead-worker":
+                    self.assertTrue(row["offline_checks"])
+                    self.assertTrue(Path(row["patch_path"]).is_file())
+                    self.assertEqual([], row["checks"])
+                else:
+                    self.assertIn("cleanup" if worker_id == live_id else "source", row["ungraded_reason"])
+                    self.assertNotIn("offline_checks", row)
                 self.assertFalse(status_doc["done"])
                 self.assertFalse((Path(row["run_dir"]) / "iterations").exists())
                 self.assertIsNone(live_worker.poll())
