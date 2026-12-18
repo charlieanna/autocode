@@ -41,9 +41,11 @@ try:
     from . import autocode_roles as roles
     from . import autocode_run_status as run_status
     from . import autocode_saved_names as saved_names
+    from . import autocode_stop as stop
     from . import autocode_stop_kinds as stop_kinds
     from . import autocode_support as support
     from . import autocode_util as util
+    from . import autocode_verification_config as verification_config
     from . import autocode_worker_quota as worker_quota
     from . import autocode_workflow as workflow
     from . import autopilot
@@ -68,9 +70,11 @@ except ImportError:
     import autocode_roles as roles
     import autocode_run_status as run_status
     import autocode_saved_names as saved_names
+    import autocode_stop as stop
     import autocode_stop_kinds as stop_kinds
     import autocode_support as support
     import autocode_util as util
+    import autocode_verification_config as verification_config
     import autocode_worker_quota as worker_quota
     import autocode_workflow as workflow
     import autopilot
@@ -356,8 +360,23 @@ def normalize_human_boundary(state: RunState, run_dir):
                 "diagnosis, so another automatic review would reach the same result. Change the setting "
                 "or source the diagnosis names, or give feedback, then resume."
             )
-    # Deferred or rejected proposals stay private for resolver diagnosis.
+    # Restore the pending boundary after an acknowledged pause before checking for a correction.
     state.update({"status": "RESOLVER_PENDING", "phase": "RESOLVING"})
+    if (
+        disposition == "reject"
+        and proposal["scope"] in ("blocker", "goal_change")
+        and not verification_config.command_correction(state)
+    ):
+        # A refused blocker or goal change cannot proceed. Stale plan requests still need their token checks.
+        # Retain it privately. Only the rejection reason goes into the public outcome.
+        rejected = state["resolver"]["human_disposition"]
+        rejected["proposal"] = state.pop(resolver_human.PRIVATE)
+        stop.end(
+            state,
+            "The Resolver could not find a valid decision that would let the task continue",
+            {"stage": state.get("next_stage"), "scope": proposal["scope"], "rejection_reason": rejected["reason"]},
+            at=now(),
+        )
 
 
 def _restage_stale_request(state: RunState) -> bool:

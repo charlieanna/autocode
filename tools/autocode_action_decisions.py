@@ -52,6 +52,7 @@ try:
     from . import autocode_run_records as records
     from . import autocode_source_scope as source_scope
     from . import autocode_stage_gate as stage_gate
+    from . import autocode_stop as stop
     from . import autocode_support as support
     from . import autopilot
     from .autocode_action_resolver import OPERATIONAL_NOT_ANSWER
@@ -84,6 +85,7 @@ except ImportError:
     import autocode_run_records as records
     import autocode_source_scope as source_scope
     import autocode_stage_gate as stage_gate
+    import autocode_stop as stop
     import autocode_support as support
     import autopilot
     from autocode_action_resolver import OPERATIONAL_NOT_ANSWER
@@ -279,6 +281,11 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
                 return 2 if args.approve_goal else 0
     status_before = state.get("status")
     runner.normalize_human_boundary(state, run_dir)
+    if stop.outcome(state) is not None:
+        # The writer just settled a proposal retained by an older run. Save before admission.
+        runner.write_json(state_path, state)
+        print(state["stop_reason"])
+        return 2
     if args.approve_goal and (reason := deferred_approval(status_before, state)):
         # The writer boundary sent the plan back to planning instead of asking (the checkout moved under
         # the reviewed plan, for example). Every save makes the same decision, so keep it rather than
