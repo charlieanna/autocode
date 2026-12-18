@@ -16,6 +16,7 @@ try:
     from . import autocode_brief_evidence as brief_evidence
     from . import autocode_command_receipt as command_receipt
     from . import autocode_design_coverage as design_coverage
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_git_delivery as git_delivery
     from . import autocode_protected_oracles as protected_oracles
     from . import autocode_review_only as review_only
@@ -29,6 +30,7 @@ except ImportError:
     import autocode_brief_evidence as brief_evidence
     import autocode_command_receipt as command_receipt
     import autocode_design_coverage as design_coverage
+    import autocode_discussion_scope as discussion_scope
     import autocode_git_delivery as git_delivery
     import autocode_protected_oracles as protected_oracles
     import autocode_review_only as review_only
@@ -56,6 +58,8 @@ def rejection(state: RunState) -> str:
     A live ladder-20 run (Claude models, 2026-09-30) reached the plain refusal twice: the last
     milestone's validation left out the accepted milestone's criteria, and the Completion Owner
     could not tell what was missing or how to ask for it."""
+    if missing := discussion_scope.output_refusal(state):
+        return missing
     if review_only.enabled(state):
         try:
             outside = review_only.rejection(state, source_scope.snapshot(state["workspace"], state))
@@ -182,6 +186,8 @@ def stale_validation(state: RunState, current):
 def completion_ready(
     state: RunState, decision, current, *, require_human_reviews=True, require_independent=True, require_delivery=True
 ):
+    if discussion_scope.output_refusal(state, current):
+        return False
     if require_delivery and not git_delivery.ready(state, current):
         return False
     if not review_only.ready(state, current):  # a Review only run changed a file outside review/

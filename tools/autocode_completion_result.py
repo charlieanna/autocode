@@ -353,23 +353,32 @@ def _reconcile_proof_finding(state: RunState, workspace):
 
 
 def _send_back_unproven(state: RunState, current, record, regression_complete):
-    """Fields that return a completion request to review while the runner's proof finding is open, or None."""
+    """Return an unsupported completion to the reviewer with the runner's evidence, once per source."""
     try:
+        from . import autocode_discussion_scope as discussion_scope
         from . import autocode_proof_findings as proof_findings
     except ImportError:
+        import autocode_discussion_scope as discussion_scope
         import autocode_proof_findings as proof_findings
-    if record.get("stage") != "review_completion" or not _proof_routing(state) or not proof_findings.open_rows(state):
+    stage = record.get("stage")
+    if stage not in ("review_completion", "review_checkpoint") or not _proof_routing(state):
         return None
-    note = proof_findings.SEND_BACK_NOTE
-    if regression_complete(state, current["revision"], all_due=False):
-        # A pass after a failure on the same source leaves the finding open; send it back, never stop (#2942).
-        if not proof_findings.intermittent(state, current["revision"]):
+    missing = discussion_scope.output_refusal(state, current)
+    note = missing
+    if not missing:
+        if stage != "review_completion" or not proof_findings.open_rows(state):
             return None
-        note = proof_findings.INTERMITTENT_NOTE
+        note = proof_findings.SEND_BACK_NOTE
+        if regression_complete(state, current["revision"], all_due=False):
+            # A pass after a failure on the same source leaves the finding open; send it back, never stop (#2942).
+            if not proof_findings.intermittent(state, current["revision"]):
+                return None
+            note = proof_findings.INTERMITTENT_NOTE
     return {
-        "next_stage": "review_completion",
+        "next_stage": stage,
         "iteration": state.get("iteration", 0) + 1,
         **proof_findings.send_back(state, current["revision"], note),
+        **({"stop_reason": missing} if missing else {}),
     }
 
 

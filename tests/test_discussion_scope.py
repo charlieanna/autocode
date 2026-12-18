@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_completion_result as completion_result
 import autocode_conversation as conversation
 import autocode_discussion_scope as discussion_scope
 import autocode_follow_up as follow_up
@@ -177,6 +178,153 @@ class ReadOnlyDiscussionScopeTests(unittest.TestCase):
                 ["Explain how app/cache.py writes entries to disk without modifying files."]
             )
         )
+
+    def test_write_targets_do_not_depend_on_how_the_artifact_is_described(self):
+        for task in (
+            "Write a short report to docs/cache.md.",
+            "Save your recommendation to `docs/cache.md`.",
+            "Record the most important trade-offs in 'decisions/overview.adoc'.",
+            "Explain how to update app/cache.py and save a brief rationale as notes.md.",
+            "Explain whether to update app/cache.py and save summary to docs/note.md.",
+            "Write a one-page summary of app/cache.py to docs/summary.md.",
+            "Save the pros and cons to the file docs/notes.json.",
+            "Write report docs/summary.md.",
+        ):
+            with self.subTest(task=task):
+                self.assertTrue(discussion_scope.requests_workspace_write([task]))
+        for task in (
+            "Explain how to update app/cache.py.",
+            "Describe how to write a short report to docs/cache.md.",
+            "Do not save your recommendation to docs/cache.md.",
+            "Write a reply about app/cache.py in chat.",
+            "Explain the update in app/cache.py.",
+            "Should we save your recommendation to docs/cache.md?",
+        ):
+            with self.subTest(task=task):
+                self.assertFalse(discussion_scope.requests_workspace_write([task]))
+
+    def test_requested_files_are_current_literal_destinations_without_source_references(self):
+        self.assertEqual(
+            {"notes.md", "docs/findings.json"},
+            discussion_scope.requested_files(
+                [
+                    "Explain how to edit app/cache.py and save your recommendation to ./notes.md.",
+                    "Write a report about app/cache.py to `docs/findings.json`.",
+                ]
+            ),
+        )
+        self.assertEqual(set(), discussion_scope.requested_files(["Write notes.md.", "No file changes."]))
+        self.assertEqual({"audit.jsonl"}, discussion_scope.requested_files(["Save a short audit to audit.jsonl."]))
+
+    def test_missing_file_refusal_is_turn_and_workflow_scoped(self):
+        state = _base_state(Path.cwd(), task="Write notes.md.")
+        self.assertIn("notes.md", discussion_scope.output_refusal(state, {"files": {}}))
+        state["workflow"]["kind"] = "build"
+        self.assertFalse(discussion_scope.output_refusal(state, {"files": {}}))
+        state["workflow"]["kind"] = "discuss"
+        state["turns"] = [{"say": "Explain how to update notes.md."}]
+        self.assertFalse(discussion_scope.output_refusal(state, {"files": {}}))
+
+    def test_named_output_directory_accepts_a_file_below_it_only(self):
+        state = _base_state(Path.cwd(), task="Write a short report under docs/.")
+        current = {"files": {"docs-other/findings.md": "a" * 64}}
+        self.assertIn("docs/", discussion_scope.output_refusal(state, current))
+        current["files"]["docs/notes/findings.md"] = "a" * 64
+        self.assertFalse(discussion_scope.output_refusal(state, current))
+
+    def test_question_about_a_dotted_symbol_does_not_require_a_file(self):
+        for task in (
+            "Explain why we update sys.path.",
+            "How should I update cache.strategy?",
+            "Describe how we update sys.path.",
+        ):
+            with self.subTest(task=task):
+                self.assertFalse(discussion_scope.requests_workspace_write([task]))
+                self.assertFalse(discussion_scope.output_refusal(_base_state(Path.cwd(), task=task), {"files": {}}))
+
+    def test_missing_output_goes_back_for_rework_with_the_existing_bound(self):
+        for stage in ("review_completion", "review_checkpoint"):
+            with self.subTest(stage=stage):
+                state = _base_state(Path.cwd(), task="Write a short report to notes.md.")
+                state["version"] = 3
+                current = {"revision": "verified", "files": {}}
+                record = {"stage": stage}
+                sent = completion_result._send_back_unproven(state, current, record, mock.Mock())
+                self.assertEqual(("RUNNING", stage), (sent["status"], sent["next_stage"]))
+                self.assertIn("notes.md", sent["stop_reason"])
+                self.assertIn("REWORK", sent["stop_reason"])
+                again = completion_result._send_back_unproven(state, current, record, mock.Mock())
+                self.assertEqual("PAUSED_COMPLETION_REVIEW", again["status"])
+                self.assertIn("notes.md", again["stop_reason"])
+
+    def test_explicit_no_file_edits_beats_an_edit_in_the_requirements_report(self):
+        report = {"required_behaviors": ["Update app/cache.py."], "acceptance_tests": ["Write app/test.py."]}
+        for constraint in ("Do not change any files.", "Don't edit files.", "No file changes."):
+            with self.subTest(constraint=constraint):
+                task = f"Explain how to update app/cache.py and edit app/config.py. {constraint}"
+                self.assertFalse(discussion_scope.discussion_requests_write(report, user_texts=[task]))
+                state = _base_state(Path.cwd(), task=task)
+                state["requirements_handoff"] = {"report": report}
+                with self.assertRaisesRegex(ValueError, "empty change set"):
+                    lifecycle.validate_body(
+                        state, _plan_body(affected_paths=["app/cache.py"], initial_kind="implement")
+                    )
+
+    def test_an_explicit_output_exception_does_not_become_a_blanket_file_ban(self):
+        task = "Do not edit any files except docs/cache.md. Write a short report to docs/cache.md."
+        self.assertTrue(discussion_scope.discussion_requests_write({}, user_texts=[task]))
+
+    def test_evidenced_handoff_preserves_user_requested_file_or_explanation_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "cache.py").write_text("CACHE = {}\n")
+            for task, write in (
+                ("Explain cache.py and write a short report to docs/cache.md.", True),
+                ("Explain cache.py and save your recommendation to docs/cache.md.", True),
+                ("Explain how to update cache.py. Do not change any files.", False),
+            ):
+                with self.subTest(task=task):
+                    state = _base_state(workspace, kind=None, task=task)
+                    state["workflow"] = {"kind": None, "then": "draft_plan"}
+                    report = {
+                        "job": "discuss",
+                        "summary": "The cache lives in process.",
+                        "intended_outcome": task,
+                        "required_behaviors": [],
+                        "constraints": [],
+                        "acceptance_tests": [],
+                        "source_refs": ["cache.py:1", "task"],
+                        "proposed_assumptions": [],
+                        "open_questions": [],
+                        "requirements": [{"id": "R1", "text": task, "source_quote": task}],
+                        "ignored_statements": [],
+                        "conflicts": [],
+                        "proposed_reframes": [],
+                        "findings": [
+                            {
+                                "requirement_ids": ["R1"],
+                                "kind": "finding",
+                                "statement": "cache.py declares a module-level CACHE dictionary on line 1.",
+                                "evidence": ["cache.py:1"],
+                                "would_settle": "",
+                            }
+                        ],
+                    }
+                    requirements_handoff.accept(
+                        state, report, {"output": "req.json"}, check_code_refs=mock.Mock(), queue=mock.Mock()
+                    )
+                    self.assertEqual("RUNNING" if write else "TASK_COMPLETE", state["status"])
+                    self.assertEqual("draft_plan" if write else None, state["next_stage"])
+                    self.assertEqual(not write, discussion_scope.is_read_only_discussion(state))
+                    if write:
+                        self.assertFalse(
+                            discussion_scope.complete_evidenced_draft(state, _plan_body(affected_paths=[]))
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "empty change set"):
+                            lifecycle.validate_body(
+                                state, _plan_body(affected_paths=["cache.py"], initial_kind="implement")
+                            )
 
     def test_source_files_marked_editable_rejected_for_readonly_discussion_pre_approval_and_in_report_check(self):
         with tempfile.TemporaryDirectory() as directory:

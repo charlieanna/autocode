@@ -91,6 +91,34 @@ class CompletionGateProperties(unittest.TestCase):
     def test_the_unmutated_state_completes(self):
         self.assertTrue(self.ready())
 
+    def test_discussion_requires_the_named_file_in_the_verified_snapshot(self):
+        self.state.update(workflow={"kind": "discuss"}, task="Save a short summary of app/cache.py to `docs/cache.md`.")
+        output = self.root / "docs/cache.md"
+        output.parent.mkdir()
+        for kind in ("missing", "link", "file", "deleted"):
+            with self.subTest(kind=kind):
+                if kind == "link":
+                    output.symlink_to(self.evidence)
+                elif kind == "file":
+                    output.unlink()
+                    output.write_text("The cache lives in process.")
+                elif kind == "deleted":
+                    subprocess.run(["git", "add", "docs/cache.md"], cwd=self.root, check=True)
+                    output.unlink()
+                self.current = s.snapshot(self.root)
+                self.state["validation"]["source_revision"] = self.current["revision"]
+                self.assertEqual(kind == "file", self.ready())
+
+    def test_missing_discussion_output_is_named_even_if_another_report_exists(self):
+        (self.root / "summary.md").write_text("Overview")
+        self.state.update(
+            workflow={"kind": "discuss"}, task="Write summary.md and save a full explanation to docs/cache.md."
+        )
+        reason = completion_gate.rejection(self.state)
+        self.assertIn("docs/cache.md", reason)
+        self.assertNotIn("summary.md", reason)
+        self.assertIn("REWORK", reason)
+
     def test_a_note_naming_no_criterion_does_not_refuse_a_passing_validation(self):
         # A Tester records a tool it could not run in unverified_criteria (#4557); every criterion still passed.
         for entry in (

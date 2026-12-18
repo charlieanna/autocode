@@ -63,13 +63,14 @@ _AND_BREAK = re.compile(r"\band\b", re.IGNORECASE)
 _POLITE_REQUEST = re.compile(r"\b(?:can|could|would|will|please)\s+you\b", re.IGNORECASE)
 _HYPOTHETICAL_PREFIX = re.compile(
     r"\b(?:should\s+we|would\s+we|could\s+we|if\s+we|whether\s+(?:we|to)|"
-    r"why\s+(?:does|do|did)|how\s+(?:does|do|did)|does\s+[A-Za-z0-9_./-]+)\b",
+    r"(?:explain|describe)\s+(?:how|why)|why\s+(?:does|do|did)|how\s+(?:does|do|did|to)|"
+    r"does\s+[A-Za-z0-9_./-]+)\b",
     re.IGNORECASE,
 )
 _FILE_TARGET = (
-    r"[`'\"]?(?:"
+    r"[`'\"]?(?P<path>"
     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]*"
-    r"|[A-Za-z0-9_.-]+\.(?:md|json|txt|ya?ml|toml|py|go|ts|tsx|js|jsx|rs|rb|java|rst|csv|html|xml|sql|sh)"
+    r"|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_-]*"
     r")[`'\"]?"
 )
 _WRITE_VERBS = (
@@ -77,12 +78,22 @@ _WRITE_VERBS = (
     r"write|create|save|update|edit|modify|generate|record|store|emit|dump|output|persist|produce|add"
     r")\b"
 )
-_WRITE_FILLER = (
-    r"(?:\s+(?:the|a|an|this|that|your|our|what|you|we|find|found|findings?|report|summary|analysis|"
-    r"answer|answers|result|results|notes?|decision|output|file|artifact|document|doc|markdown|json|"
-    r"it|them|out|down|back|to|in|into|at|under|as|is|only)){0,10}"
+# Match the destination, not a vocabulary of possible descriptions of the artifact.
+# A source reference in "write a response about src/foo.py" is not a destination.
+_WRITE_FILE_RE = re.compile(
+    _WRITE_VERBS
+    + r"(?:(?:\s+(?!"
+    + _CLAUSE_NEGATION.pattern
+    + r")[^,\s]+)*?\s+(?:to|in|into|at|under|as|is))??"
+    + r"(?:\s+(?:the|a|an|only|file|report)){0,3}\s+"
+    + _FILE_TARGET,
+    re.IGNORECASE,
 )
-_WRITE_FILE_RE = re.compile(_WRITE_VERBS + _WRITE_FILLER + r"\s+" + _FILE_TARGET, re.IGNORECASE)
+_NO_FILE_EDITS = re.compile(
+    rf"(?:{_CLAUSE_NEGATION.pattern}\s+(?:change|edit|modify|create|write)\s+(?:any\s+)?files?"
+    r"|\bno\s+file\s+(?:changes|edits))(?=\s*(?:[.!?;,]|$))",
+    re.IGNORECASE,
+)
 _CLAUSE_SPLIT = re.compile(
     r"[;:\n]+|(?<=[.!?])\s+|,\s+(?=(?:and|then|but|however|while|so|instead|just)\b)",
     re.IGNORECASE,
@@ -110,6 +121,8 @@ def _is_negated(prefix: str, suffix: str = "") -> bool:
 
 
 def _is_non_directive_question(clause: str, prefix: str) -> bool:
+    if re.search(r"\b(?:the|an?)\s+$", prefix, re.IGNORECASE):  # "the update in ...", not an imperative
+        return True
     if clause.rstrip().endswith("?") and not _POLITE_REQUEST.search(clause):
         return True
     hyp = None
@@ -118,22 +131,28 @@ def _is_non_directive_question(clause: str, prefix: str) -> bool:
     if hyp is None:
         return False
     tail = prefix[hyp:]
-    return "," not in tail and len(tail.split()) <= 6
+    return "," not in tail and not _AND_BREAK.search(tail) and len(tail.split()) <= 6
 
 
-def requests_workspace_write(texts: list[str] | tuple[str, ...]) -> bool:
-    """True when any non-negated directive clause in ``texts`` requests writing/editing a repository file."""
+def requested_files(texts: list[str] | tuple[str, ...]) -> set[str]:
+    """Literal file destinations. A later instruction to leave files alone clears earlier requests."""
+    outputs: set[str] = set()
     for raw in texts:
         text = str(raw or "").strip()
-        if not text:
+        if _NO_FILE_EDITS.search(text):
+            outputs.clear()
             continue
         for clause in _CLAUSE_SPLIT.split(text):
             for match in _WRITE_FILE_RE.finditer(clause):
                 prefix = clause[: match.start()]
                 if _is_negated(prefix, clause[match.end() :]) or _is_non_directive_question(clause, prefix):
                     continue
-                return True
-    return False
+                outputs.add(match["path"].removeprefix("./").rstrip("."))
+    return outputs
+
+
+def requests_workspace_write(texts: list[str] | tuple[str, ...]) -> bool:
+    return bool(requested_files(texts))
 
 
 _NON_USER_ANSWER_KINDS = frozenset({"delegated", "permission", "checkpoint_answer"})
@@ -189,14 +208,42 @@ def user_texts(state: RunState) -> list[str]:
 
 
 def discussion_requests_write(report: dict[str, Any] | None, *, user_texts: list[str] | tuple[str, ...] = ()) -> bool:
-    """One shared predicate: True when current-turn user texts or report behaviors/tests ask to write files."""
-    texts = [str(item).strip() for item in user_texts if str(item).strip()]
+    """An explicit file instruction from the person takes precedence over suggested edits in a report."""
+    texts = []
     if isinstance(report, dict):
         for key in ("required_behaviors", "acceptance_tests"):
             for item in report.get(key) or []:
                 if isinstance(item, str) and item.strip():
                     texts.append(item.strip())
-    return requests_workspace_write(texts)
+    return requests_workspace_write([*texts, *user_texts])
+
+
+def output_refusal(state: RunState, current: dict | None = None) -> str:
+    """Check the person's named outputs against the verified tree, never a model's claim or a link target."""
+    if (state.get("workflow") or {}).get("kind") != "discuss":
+        return ""
+    outputs = requested_files(user_texts(state))
+    if not outputs:
+        return ""
+    if current is None:
+        current = source_scope.snapshot(state["workspace"], state)
+    files = current.get("files") or {}
+    missing = []
+    for name in sorted(outputs):
+        candidates = (
+            (value for path, value in files.items() if path.startswith(name))
+            if name.endswith("/")
+            else (files.get(name, ""),)
+        )
+        if not any(re.fullmatch(r"(?:executable:)?[0-9a-f]{64}", value) for value in candidates):
+            missing.append(name)
+    if not missing:
+        return ""
+    return (
+        "Completion rejected: the verified source is missing requested discussion files: "
+        + ", ".join(missing)
+        + ". Return REWORK to produce and verify the requested output."
+    )
 
 
 def is_read_only_discussion(state: RunState) -> bool:
