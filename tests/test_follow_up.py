@@ -412,6 +412,8 @@ class FollowUpTests(unittest.TestCase):
         workflows.from_requirements(self.state, {"job": "build"})
         prompt, _ = autoplanner.context(self.state, "draft_plan", self.workspace / "state.json")
         self.assertIn(autoplanner.REVIEW_FINDINGS_RULE, prompt)
+        self.assertIn("technical_approach", autoplanner.REVIEW_FINDINGS_RULE)
+        self.assertIn("<change_patch> applied as the proof baseline", prompt)
         self.assertIn('"review_findings"', prompt)
         self.assertIn("Timeout resends without asking the registry", prompt)
         workflows.from_requirements(self.state, {"job": "discuss"})

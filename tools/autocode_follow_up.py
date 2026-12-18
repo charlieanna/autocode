@@ -75,13 +75,18 @@ except ImportError:
 
 import hashlib
 import json
+import posixpath
+import re
 import subprocess
 import uuid
 from pathlib import Path
 
 try:
+    from . import autocode_acceptance_provenance as provenance
     from . import autocode_agent_context as agent_context
+    from . import autocode_code_checkpoints as checkpoints
     from . import autocode_contract_identity as identity
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_planning_cycle as planning_cycle
     from . import autocode_runner_files as runner_files
     from . import autocode_source_log as source_log
@@ -89,8 +94,11 @@ try:
     from . import autocode_util as util
     from . import autocode_workflows as workflows
 except ImportError:
+    import autocode_acceptance_provenance as provenance
     import autocode_agent_context as agent_context
+    import autocode_code_checkpoints as checkpoints
     import autocode_contract_identity as identity
+    import autocode_discussion_scope as discussion_scope
     import autocode_planning_cycle as planning_cycle
     import autocode_runner_files as runner_files
     import autocode_source_log as source_log
@@ -478,14 +486,160 @@ def plan_afresh(state: RunState) -> None:
     turn["fresh_plan"] = {"archived": archived, "contract": contract, "findings": findings}
 
 
-def review_findings(state: RunState) -> dict | None:
+PATCH = re.compile(r"(?<![\w./-])[\w./-]+\.(?:patch|diff)(?![\w/-]|\.[\w./-])", re.I)
+PATCH_REFERENCE = re.compile(PATCH.pattern + r"|\bpatch\b", re.I)
+PROOF_BASELINE = re.compile(r"\bproof\s+baseline\b", re.I)
+PATCH_BASELINE = re.compile(r"Use the seed with (" + PATCH.pattern + r") applied as the proof baseline\.?", re.I)
+
+
+def _patch_review(state: RunState, previous, workspace):
+    """The Planner gets verified context. Only the new approved plan can select a proof baseline."""
+    turn = state["turns"][-1]
+    prior = provenance.prior_contract({"contract_history": [], **state})
+    plan = state.get("goal_contract") or {}
+    selected = None
+    if not identity.approved(state) or (prior and plan["hash"] == prior["hash"]):
+        if workspace is not None:
+            raise ValueError("the review follow-up has no approved plan")
+    else:
+        # Decide whether this plan needs the review before asking for any prior artifacts.
+        body = plan["body"]
+        steps = body.get("technical_approach", [])
+        candidates = [
+            step
+            for step in steps
+            if any(PATCH.search(c) and PROOF_BASELINE.search(c) for c in discussion_scope._CLAUSE_SPLIT.split(step))
+        ]
+        if not candidates:
+            return None
+        # Only the whole approved instruction selects a baseline. Quoting it as an option is insufficient.
+        match = PATCH_BASELINE.fullmatch(candidates[0].strip())
+        if not match or len(PROOF_BASELINE.findall("\n".join(steps))) != 1:
+            raise ValueError("the approved plan does not designate one reviewed patch as its proof baseline")
+        selected = str(Path(match[1]))
+        excluded = PATCH.findall("\n".join(body.get("scope_exclusions", [])))
+        instructions = "\n".join([*steps, *discussion_scope.user_texts(state)])
+        events = state["user_events"]
+        if (
+            not prior
+            or (workspace is not None and Path(workspace).resolve() != Path(state["workspace"]).resolve())
+            or events.index(plan["approval_event"])
+            <= next(i for i, event in enumerate(events) if event.get("id") == turn["event_id"])
+            or not any(
+                source["source_id"] == "feedback:" + turn["event_id"]
+                and source["quote"]
+                and source["quote"] in turn["say"]
+                for row in body["acceptance_criteria"]
+                for source in row.get("sources", [])
+            )
+            or selected in map(posixpath.normpath, excluded)
+            # An exclusion can precede the reference or directly follow it ("the patch must not ...").
+            or any(
+                (target[0].lower() == "patch" or posixpath.normpath(target[0]) == selected)
+                and (
+                    discussion_scope._CLAUSE_NEGATION.search(clause, 0, target.start())
+                    or (
+                        (neg := discussion_scope._CLAUSE_NEGATION.match(clause[target.end() :].lstrip("`'\" ")))
+                        and neg[0].lower() != "without"
+                    )
+                )
+                for clause in discussion_scope._CLAUSE_SPLIT.split(instructions)
+                for target in PATCH_REFERENCE.finditer(clause)
+            )
+        ):
+            raise ValueError("the reviewed proof baseline conflicts with the follow-up or approval")
+
+    records = [row for row in source_log.records(state) or [] if row["id"].startswith("task:")]
+    tasks = {row["id"]: row["text"] for row in records}
+    quotes = [
+        (citation["source_id"], citation["quote"])
+        for row in (prior["body"]["acceptance_criteria"] if prior else [])
+        for citation in row.get("sources", [])
+        if citation["source_id"].startswith("task:") and PATCH.search(citation["quote"])
+    ]
+    targets = {str(Path(name)) for task in tasks.values() for name in PATCH.findall(task)}
+    if (
+        not prior
+        or len(state["turns"]) != 1
+        or records != source_log.task_records(previous["task"])
+        or (state.get("settings") or {}).get("review_only")
+    ):
+        raise ValueError("the completed review request or approval cannot be verified")
+    if (
+        len(targets) != 1
+        or (selected is not None and selected not in targets)
+        or targets != {str(Path(path)) for _, quote in quotes for path in PATCH.findall(quote)}
+        or any(quote not in tasks[source] for source, quote in quotes)
+        or any(
+            discussion_scope._is_negated(task[: m.start()], task[m.end() :])
+            for task in tasks.values()
+            for m in PATCH.finditer(task)
+        )
+    ):
+        raise ValueError("the request and approved plan do not identify one reviewed patch")
+    root = Path(state["workspace"])
+    name = targets.pop()
+    [report] = previous["review_artifacts"]
+    origin = report["provenance"]
+    path = report["path"]
+    if (
+        origin["source"] != "validated_turn"
+        or origin["contract_hash"] != prior["hash"]
+        or runner_files._verified_turn_entries(state).get(path) != (report["sha256"], report["mode"])
+        or not runner_files._matched_artifact(root, path, report["sha256"], report["mode"])
+    ):
+        raise ValueError("the approved review report cannot be verified")
+    raw = (root / path).read_bytes()
+    data = json.loads(raw)
+    if hashlib.sha256(raw).hexdigest() != report["sha256"]:
+        raise ValueError("the validated review report changed")
+    # A Builder-written report cannot confer runner-only pre-existing dispositions.
+    findings = [{k: f[k] for k in FINDING_FIELDS if k in f and k != "disposition"} for f in data["findings"]]
+    blocking = [f for f in findings if f["severity"] == "blocking"]
+    if not blocking or data.get("verdict") != "request_changes":
+        raise ValueError("the review report does not identify blocking changes")
+    run = Path(state["run_dir"])
+    before = runner_files._load_snapshot(origin["before_ref"], run, run.resolve())
+    after = runner_files._load_snapshot(origin["after_ref"], run, run.resolve())
+    base = state["base_commit"]
+    if (
+        not before
+        or not after
+        or before["head"] != base
+        or after["head"] != base
+        or before["files"] != checkpoints.tree_files(root, base)
+        or util.changed_paths(before, after) != [path]
+        or not runner_files._matched_artifact(root, name, before["files"][name], None)
+    ):
+        raise ValueError("the reviewed patch or its Git base changed")
+    return {
+        "report_path": path,
+        "change_under_review": name,
+        "change_patch": name,
+        "patch_sha256": before["files"][name],
+        "source_revision": origin["source_revision"],
+        "blocking": blocking,
+        "advisory": [f for f in findings if f["severity"] == "advisory"],
+    }
+
+
+def review_findings(state: RunState, *, workspace=None) -> dict | None:
     """The review findings the Planner plans a fix from, or None.
 
     Present when the newest turn follows up a review with blocking findings and the job
     named for it builds or fixes code."""
-    turn = current(state)
-    review = (turn or {}).get("previous", {}).get("review")
-    if not review or not review["blocking"] or workflows.kind(state) not in ("build", "bugfix"):
+    previous = (current(state) or {}).get("previous", {})
+    review = previous.get("review")
+    if workflows.kind(state) not in ("build", "bugfix"):
+        return None
+    if not review and previous.get("workflow") == "review":
+        try:
+            return _patch_review(state, previous, workspace)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+            if workspace is not None:
+                raise ValueError(f"Reviewed change cannot be verified: {error}") from error
+            return None
+    if not review or not review["blocking"]:
         return None
     effective = [f for f in review["blocking"] if review_attribution.blocking({"severity": "blocking", **f})]
     if not effective:
@@ -495,3 +649,17 @@ def review_findings(state: RunState) -> dict | None:
         "blocking": effective,
         **({"pre_existing": review["pre_existing"]} if "pre_existing" in review else {}),
     }
+
+
+def reviewed_patch(state: RunState, workspace) -> Path | None:
+    """Only legacy reports may locate the reviewed patch in a separate project checkout."""
+    reviewed = review_findings(state, workspace=workspace) or {}
+    name = str(reviewed.get("change_patch") or "").strip()
+    if not name:
+        return None
+    path = Path(workspace) / name
+    if not reviewed.get("patch_sha256") and not path.is_file() and state.get("project_workspace"):
+        other = Path(state["project_workspace"]) / name
+        if other.is_file():
+            return other
+    return path

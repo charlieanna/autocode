@@ -18,6 +18,7 @@ try:
     from . import autocode_code_checkpoints as checkpoints
     from . import autocode_command_receipt as command_receipt
     from . import autocode_contract_identity as contracts
+    from . import autocode_follow_up as follow_up
     from . import autocode_scratch_location as scratch_location
     from . import autocode_source_binding as source_binding
     from . import autocode_test_cases as test_cases
@@ -27,6 +28,7 @@ except ImportError:
     import autocode_code_checkpoints as checkpoints
     import autocode_command_receipt as command_receipt
     import autocode_contract_identity as contracts
+    import autocode_follow_up as follow_up
     import autocode_scratch_location as scratch_location
     import autocode_source_binding as source_binding
     import autocode_test_cases as test_cases
@@ -48,6 +50,17 @@ def context(state: RunState, workspace, run_dir, cases):
         return None
     result = {"cases": guards, "previous_contract": contracts.token(previous)}
     try:
+        review = follow_up.review_findings(state, workspace=workspace)
+        if review and review.get("patch_sha256"):
+            if Path(run_dir).resolve() != Path(state["run_dir"]).resolve():
+                raise ValueError("review belongs to another run")
+            return {
+                **result,
+                "commit": state["base_commit"],
+                "source_revision": review["source_revision"],
+                "patch_sha256": review["patch_sha256"],
+                "patch": str(Path(workspace) / review["change_patch"]),
+            }
         turn = state["turns"][-1]
         stages = state.get("stages", [])[: turn["stage_index"]]
         last = next(row["source_revision"] for row in reversed(stages) if row.get("source_revision"))
@@ -87,6 +100,12 @@ def collect(context, workspace, out, result, framework, *, verify, dependencies,
     """Run today's tests on prior delivered source; unrelated new tests may fail."""
     if context.get("error"):
         return {"error": context["error"]}
+    if context.get("patch_sha256"):
+        # Today's regression command already ran these tests on the exact reviewed change.
+        receipt = result.get("checks", {}).get("regression_on_base")
+        if receipt and result.get("base") == context["commit"] and result.get("base_patch") == context["patch"]:
+            return receipt
+        return {"error": "No fresh regression results on the reviewed change"}
     if framework is None:
         return {"error": "Follow-up preservation needs a named-test framework"}
     tests = result.get("test_files") or []

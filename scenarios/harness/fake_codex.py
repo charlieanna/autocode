@@ -858,6 +858,9 @@ def outcome() -> str:
 
 def approach() -> list[str]:
     """The fix the saved diagnosis proposes when there is one; otherwise the request itself."""
+    review = DATA.get("review_findings") or {}
+    if review.get("patch_sha256"):
+        return [f"Use the seed with {review['change_patch']} applied as the proof baseline."]
     notes = sorted((Path(CONFIG["reference"]) / "docs" / "bugs").glob("*.json"))
     fix = json.loads(notes[0].read_text()).get("fix", "") if notes else ""
     return [fix or f"Implement the requested change: {outcome()}"]
