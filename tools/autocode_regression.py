@@ -528,7 +528,7 @@ def suite_timeout(state: RunState):
 reviewed_patch = follow_up.reviewed_patch
 
 
-def _review_reference_current(state, workspace, proof):
+def _review_reference_current(state: RunState, workspace, proof):
     """A saved PASS cannot stand in for a missing or different reviewed reference."""
     previous = (follow_up.current(state) or {}).get("previous", {})
     if previous.get("workflow") != "review" or previous.get("review"):

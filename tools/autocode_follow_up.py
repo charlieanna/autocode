@@ -495,7 +495,7 @@ PATCH_BASELINE = re.compile(
 )
 
 
-def _patch_review(state, previous, workspace):
+def _patch_review(state: RunState, previous, workspace):
     """The Planner gets verified context. Only the new approved plan can select a proof baseline."""
     turn = state["turns"][-1]
     prior = provenance.prior_contract({"contract_history": [], **state})
