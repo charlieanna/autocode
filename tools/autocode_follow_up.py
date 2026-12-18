@@ -487,12 +487,7 @@ def plan_afresh(state: RunState) -> None:
 
 PATCH = re.compile(r"(?<![\w./-])[\w./-]+\.(?:patch|diff)(?![\w/-]|\.[\w./-])", re.I)
 PROOF_BASELINE = re.compile(r"\bproof\s+baseline\b", re.I)
-PATCH_BASELINE = re.compile(
-    r"\buses?\s+the\s+seed\s+with\s+[`'\"]?("
-    + PATCH.pattern
-    + r")[`'\"]?\s+applied\s+as\s+(?:the|its)\s+proof\s+baseline\.?\s*$",
-    re.I,
-)
+PATCH_BASELINE = re.compile(r"Use the seed with (" + PATCH.pattern + r") applied as the proof baseline\.?", re.I)
 
 
 def _patch_review(state: RunState, previous, workspace):
@@ -507,13 +502,17 @@ def _patch_review(state: RunState, previous, workspace):
     else:
         # Decide whether this plan needs the review before asking for any prior artifacts.
         body = plan["body"]
-        approach = "\n".join(body.get("technical_approach", []))
-        clauses = discussion_scope._CLAUSE_SPLIT.split(approach)
-        candidates = [c for c in clauses if PATCH.search(c) and PROOF_BASELINE.search(c)]
+        steps = body.get("technical_approach", [])
+        candidates = [
+            step
+            for step in steps
+            if any(PATCH.search(c) and PROOF_BASELINE.search(c) for c in discussion_scope._CLAUSE_SPLIT.split(step))
+        ]
         if not candidates:
             return None
-        match = PATCH_BASELINE.search(candidates[0])
-        if not match or len(PROOF_BASELINE.findall(approach)) != 1 or len(PATCH.findall(candidates[0])) != 1:
+        # Only the whole approved instruction selects a baseline. Quoting it as an option is insufficient.
+        match = PATCH_BASELINE.fullmatch(candidates[0].strip())
+        if not match or len(PROOF_BASELINE.findall("\n".join(steps))) != 1:
             raise ValueError("the approved plan does not designate one reviewed patch as its proof baseline")
         selected = match[1]
         events = state["user_events"]
@@ -531,7 +530,7 @@ def _patch_review(state: RunState, previous, workspace):
             or selected in PATCH.findall("\n".join(body.get("scope_exclusions", [])))
             or any(
                 selected in PATCH.findall(clause) and discussion_scope._CLAUSE_NEGATION.search(clause)
-                for clause in [*clauses, *discussion_scope._CLAUSE_SPLIT.split(turn["say"])]
+                for clause in discussion_scope._CLAUSE_SPLIT.split("\n".join([*steps, turn["say"]]))
             )
         ):
             raise ValueError("the reviewed proof baseline conflicts with the follow-up or approval")

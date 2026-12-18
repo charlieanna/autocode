@@ -56,9 +56,7 @@ FIXED = {
     "        self.assertEqual(1, attempts('de'))\n",
 }
 DE_TEST = "test_rates.RateTests.test_de_is_never_retried"
-BASELINE = (
-    "Before implementation, confirm that the runner uses the seed with change.patch applied as its proof baseline."
-)
+BASELINE = "Use the seed with change.patch applied as the proof baseline."
 
 
 def git(cwd, *args):
@@ -469,6 +467,30 @@ class ReviewedPatchProofTests(unittest.TestCase):
             approach="Use the seed with change.patch applied as the proof baseline.",
         )
         self.assertEqual(self.root / "change.patch", regression.reviewed_patch(state, self.root))
+
+    def test_confirming_an_assumption_does_not_designate_an_approved_baseline(self):
+        state = self.reviewed(
+            approach="Before implementation, confirm that the runner uses the seed with change.patch applied as its proof baseline."
+        )
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_question_cannot_select_the_reference(self):
+        state = self.reviewed(approach="Ask whether to use the seed with change.patch applied as the proof baseline.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_a_condition_cannot_select_the_reference(self):
+        state = self.reviewed(
+            approach="Only if the owner agrees, use the seed with change.patch applied as the proof baseline."
+        )
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
+
+    def test_an_option_cannot_select_the_reference(self):
+        state = self.reviewed(approach="Possible option: Use the seed with change.patch applied as the proof baseline.")
+        with self.assertRaisesRegex(ValueError, "[Rr]eview"):
+            regression.reviewed_patch(state, self.root)
 
     def test_two_approved_proof_baselines_are_ambiguous(self):
         state = self.reviewed(approach=BASELINE + " Use master as the proof baseline.")

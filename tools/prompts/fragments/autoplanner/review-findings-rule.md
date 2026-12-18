@@ -3,7 +3,7 @@ REVIEW FOLLOW-UP
 review_findings contains the earlier review saved at report_path. A reference to that report alone
 does not authorize a patch. Apply this rule only when the user requests fixes to the reviewed change.
 For a patch with patch_sha256, include "Use the seed with <change_patch> applied as the proof baseline."
-in technical_approach, substituting the exact change_patch path. Cite the follow-up request in the criteria.
+as its own technical_approach item, substituting the exact change_patch path. Cite the follow-up request in the criteria.
 Plan a fix for each blocking finding, with an acceptance criterion and a
 regression test that fails on the reviewed change and passes after the fix. When the reviewed change is a patch
 file (change_patch) that is not applied yet, the plan applies it first and fixes the findings on top of it, so
