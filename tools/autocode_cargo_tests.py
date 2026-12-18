@@ -344,12 +344,43 @@ def changed_filter(root, changes, base_text):
     ``changes`` maps the changed test files to their status; ``base_text(path)`` reads a file on base.
     """
     files = []
+    standalone = {}
     for path, status in changes.items():
         if path.endswith(".rs") and status != "deleted":
             candidate = Path(root, path)
             after = candidate.read_text(errors="replace") if candidate.is_file() else ""
-            files.append((path, base_text(path) if status != "added" else None, after))
-    if not files:
+            before = base_text(path) if status != "added" else None
+            if current := rust_inline_tests.test_functions(after.encode()):
+                old = rust_inline_tests.test_functions((before or "").encode())
+                standalone[Path(path)] = {
+                    name for name, body in current.items() if old.get(name, b"").strip() != body.strip()
+                }
+                # No inline module to match by leaf name. Keep the exact top-level names instead.
+                if _is_mixed_rust_source(path) and len(current) == len(rust_inline_tests.test_modules(after.encode())):
+                    continue
+            files.append((path, before, after))
+    if not files and not standalone:
         return None
     names = changed_names(files)
-    return lambda test: defined_in(names, test)
+
+    def changed(test):
+        file, _, qualified = test.partition("::")
+        target = Path(file)
+        if qualified in standalone.get(target, ()) or defined_in(names, test):
+            return True
+        # Cargo reports a separate module's tests under the declaring target, not the module file.
+        module, _, function = qualified.partition("::")
+        if not module.isidentifier() or target.suffix != ".rs":
+            return False
+        paths = (target.parent / f"{module}.rs", target.parent / module / "mod.rs")
+        if not any(function in standalone.get(path, ()) for path in paths):
+            return False
+        owner = Path(root, target)
+        return (
+            owner.is_file()
+            and not owner.is_symlink()
+            and sum(Path(root, path).is_file() for path in paths) == 1
+            and module in rust_inline_tests.external_test_modules(owner.read_bytes())
+        )
+
+    return changed

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,103 @@ pub mod inline_suite {
             rust_inline.splice_bytes(BASE_LIB.encode(), b"pub fn no_tests() {}\n")
         with self.assertRaises(ValueError):
             rust_inline.splice_bytes(b"mod other {\n    pub fn f() {}\n}\n", nested_cand)
+
+
+class SeparateModuleTests(unittest.TestCase):
+    LIB = "pub fn round(v: i32) -> i32 { v / 2 }\n#[cfg(test)]\nmod measurements;\n"
+    EVEN = "#[test]\nfn even() { assert_eq!(super::round(4), 2); }\n"
+    ODD = "#[test] fn odd() { assert_eq!(super::round(3), 2); }\n"
+
+    def test_standalone_functions_are_distinct_from_modules_and_product_helpers(self):
+        source = (self.EVEN + self.ODD + "fn helper() {}\n" + BASE_LIB).encode()
+        self.assertEqual({"even": self.EVEN.encode(), "odd": self.ODD.encode()}, rust_inline.test_functions(source))
+        self.assertFalse(rust_inline.tests_kept(source, source))
+
+    def test_only_the_test_functions_move_to_the_original_program(self):
+        product = b"""const TEXT: &str = r#"#[test] fn text() {}"#;
+// #[test] fn comment() {}
+emit!(#[test] fn generated() {});
+fn helper() -> i32 { 1 }
+"""
+        tests = (self.EVEN + self.ODD).encode()
+        after = product.replace(b"{ 1 }", b"{ 2 }") + tests
+        spliced, details = rust_inline.splice_bytes(product + self.EVEN.encode(), after)
+        self.assertEqual(["even", "odd"], [entry["name"] for entry in details])
+        self.assertEqual(product.rstrip(b"\n"), rust_inline.product_bytes(spliced).rstrip(b"\n"))
+        self.assertEqual({5, 6, 7}, rust_inline.test_lines(after))
+        self.assertIn(tests, spliced)
+        self.assertFalse(rust_inline.inline_test_changed(after, product + tests))
+
+    def test_only_unambiguous_external_test_declarations_own_a_file(self):
+        source = b"""
+#[cfg(test)] pub(crate) mod measurements;
+#[cfg(test)] mod inline {}
+mod product;
+#[cfg(test)] #[path = "alternate.rs"] mod redirected;
+#[cfg(test)] mod duplicate;
+#[cfg(other)] mod duplicate {}
+mod outer { #[cfg(test)] mod nested; }
+// #[cfg(test)] mod comment;
+const TEXT: &str = r#"#[cfg(test)] mod text;"#;
+emit!(#[cfg(test)] mod generated;);
+"""
+        self.assertEqual({"measurements"}, rust_inline.external_test_modules(source))
+        self.assertEqual(["inline"], [name for name, _, _ in rust_inline.test_modules(source)])
+        self.assertIn(b"mod measurements;", rust_inline.product_bytes(source))
+
+    def test_cargo_uses_the_declaring_target_module_and_exact_changed_function(self):
+        for module in ("src/measurements.rs", "src/measurements/mod.rs"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / module).parent.mkdir(parents=True)
+                (root / module).write_text(self.EVEN + self.ODD)
+                (root / "src/lib.rs").write_text(self.LIB)
+                (root / "src/main.rs").write_text('#[cfg(test)] #[path="other.rs"] mod measurements;')
+                changed = cargo_tests.changed_filter(root, {module: "modified"}, lambda path: self.EVEN)
+                self.assertTrue(changed("src/lib.rs::measurements::odd"))
+                for other in (
+                    "src/lib.rs::measurements::even",
+                    "src/lib.rs::other::odd",
+                    "src/lib.rs::measurements::inner::odd",
+                    "src/main.rs::measurements::odd",
+                    "other/src/lib.rs::measurements::odd",
+                ):
+                    self.assertFalse(changed(other), other)
+                alternate = root / ("src/measurements.rs" if module.endswith("/mod.rs") else "src/measurements/mod.rs")
+                alternate.parent.mkdir(exist_ok=True)
+                alternate.write_text(self.ODD)
+                ambiguous = cargo_tests.changed_filter(root, {module: "modified"}, lambda path: self.EVEN)
+                self.assertFalse(ambiguous("src/lib.rs::measurements::odd"))
+
+    def test_a_changed_standalone_function_does_not_credit_the_entire_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text(self.LIB + self.EVEN + self.ODD)
+            changed = cargo_tests.changed_filter(root, {"src/lib.rs": "modified"}, lambda path: self.LIB + self.EVEN)
+            self.assertTrue(changed("src/lib.rs::odd"))
+            self.assertFalse(changed("src/lib.rs::even"))
+            self.assertFalse(changed("src/lib.rs::measurements::odd"))
+
+    @unittest.skipUnless(shutil.which("cargo"), "Cargo required")
+    def test_proof_preserves_the_existing_suite_and_rejects_a_broken_candidate(self):
+        project = Project(
+            {
+                "Cargo.toml": '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n',
+                "src/lib.rs": self.LIB,
+                "src/measurements.rs": self.EVEN,
+            }
+        )
+        self.addCleanup(project.close)
+        project.write({"src/measurements.rs": self.EVEN + self.ODD, "src/lib.rs": self.LIB.replace("v /", "(v + 1) /")})
+        proof = project.verify(new_behavior=True)
+        self.assertEqual(verify.PASS, proof["verdict"], proof.get("failures"))
+        self.assertEqual(["src/lib.rs::measurements::odd"], proof["fail_to_pass"])
+        self.assertEqual(["src/lib.rs::measurements::even"], proof["pass_to_pass"])
+        project.write({"src/lib.rs": self.LIB.replace("v /", "(v + 2) /")})
+        broken = project.verify(new_behavior=True)
+        self.assertEqual(verify.FAIL, broken["verdict"])
+        self.assertIn("src/lib.rs::measurements::even", str(broken["failures"]))
 
 
 class KeptTests(unittest.TestCase):
