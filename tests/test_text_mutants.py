@@ -337,6 +337,18 @@ class SelectedResultsTests(unittest.TestCase):
         broken = mutation_results.selected(self.receipt([], build, exit_code=1, uncollected=build), selected)
         self.assertEqual(("not_run", []), mutation_results.outcome(broken, selected))
 
+    def test_a_go_crash_after_an_unselected_test_in_the_same_package_is_ambiguous(self):
+        # Go applies -run to each package. Selecting b::TestA may also launch a::TestA,
+        # whose goroutine may still be running when a::TestB/b is reported as active.
+        selected = ["b::TestA", "a::TestB/b"]
+        for peer, verdict in (("a::TestA", "not_run"), ("c::TestA", "killed")):
+            with self.subTest(peer=peer):
+                rec = self.receipt(["b::TestA", peer], ["a::TestB", "a::TestB/b"], exit_code=1)
+                rec["command"] = "go test -run '^TestA$|^TestB$/^b$' ./..."
+                rec["results"]["crashed_packages"] = ["a"]
+                filtered = mutation_results.for_command(rec, selected)
+                self.assertEqual(verdict, mutation_results.outcome(filtered, selected)[0])
+
     def test_crashed_packages_kills_only_in_crashed_package_without_leaking_across_packages_or_survivors(self):
         selected = ["p::TestA", "p::TestB", "p::TestC"]
         crash_kill = self.receipt(["p::TestA"], ["p::TestB"], exit_code=1)

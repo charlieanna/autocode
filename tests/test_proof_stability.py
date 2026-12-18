@@ -153,15 +153,15 @@ class JudgingTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            "go test -run '^(TestA)$' ./...", stability.narrow("go", "go test ./...", ["example.com/m::TestA/sub"])
+            "go test -run '^TestA$/^sub$' ./...", stability.narrow("go", "go test ./...", ["example.com/m::TestA/sub"])
         )
         self.assertEqual(
-            "go test -run '^(ExampleDecode|FuzzParse|TestA)$' ./...",
+            "go test -run '^ExampleDecode$|^FuzzParse$|^TestA$/^sub$' ./...",
             stability.narrow("go", "go test ./...", ["m::TestA/sub", "m::ExampleDecode", "m::FuzzParse"]),
         )
         # The environment the approved plan gives the detected suite stays on its narrowed run (#4327).
         self.assertEqual(
-            "env GOARCH=amd64 go test -run '^(TestA)$' -json ./...",
+            "env GOARCH=amd64 go test -run '^TestA$/^sub$' -json ./...",
             stability.narrow("go", "env GOARCH=amd64 go test -json ./...", ["example.com/m::TestA/sub"]),
         )
         self.assertIsNone(stability.narrow("go", "go test ./...", ["m::TestA", "m::BenchmarkA"]))
@@ -187,6 +187,16 @@ class JudgingTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(stability.narrow(framework, command, ["t::test_a"]))
         self.assertIsNone(stability.narrow("unittest", "python3 -m unittest -v tests/test_x.py", []))
+
+    def test_go_cannot_override_a_subtest_selection_with_an_existing_run_flag(self):
+        for flag in ("-run", "--run", "-test.run", "--test.run"):
+            with self.subTest(flag=flag):
+                self.assertIsNone(stability.narrow("go", f"go test . {flag}=TestA", ["p::TestA/sub"]))
+
+    def test_go_never_builds_an_empty_or_unreadable_selector(self):
+        for ids in ([], ["p::TestA/x\ny"], ["p::TestA/x\0y"]):
+            with self.subTest(ids=ids):
+                self.assertIsNone(stability.narrow("go", "go test .", iter(ids)))
 
 
 class UnittestDiscoverySelectionTests(unittest.TestCase):

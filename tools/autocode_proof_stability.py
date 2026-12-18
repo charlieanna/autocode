@@ -316,14 +316,17 @@ def narrow(framework_name, command, test_ids, *, directory=None, tree=None) -> s
         return shlex.join([*shlex.split(command), "-k", " or ".join(names)])
     # Read as the Go runner reads it, so an approved `env NAME=value` prefix (#4327) stays on the narrowed run.
     go_invocation = go_tests.parse(command) if framework_name == "go" else None
-    if go_invocation and not any(arg == "-run" or arg.startswith("-run=") for arg in go_invocation.arguments):
-        tops = {test.split("::", 1)[-1].split("/", 1)[0] for test in test_ids}
-        # -run selects tests, examples and fuzz targets alike. A name it cannot select leaves no command:
-        # a narrowed run that silently left a proving test out would not be the run the proof judged.
-        go_names = sorted(tops)
-        if not go_names or not all(re.fullmatch(r"(?:Test|Example|Fuzz)[A-Za-z0-9_]*", name) for name in go_names):
+    if go_invocation and not any(
+        arg.partition("=")[0] in ("-run", "--run", "-test.run", "--test.run") for arg in go_invocation.arguments
+    ):
+        paths = sorted({test.split("::", 1)[-1] for test in test_ids})
+        if not paths or not all(
+            re.fullmatch(r"(?:Test|Example|Fuzz)[A-Za-z0-9_]*(?:/[^\x00\r\n]*)?", path) for path in paths
+        ):
             return None
-        pattern = "^(" + "|".join(go_names) + ")$"
+        # Go splits -run on unescaped | and /, then matches each component separately.
+        # Selecting only the parent also launches siblings whose goroutines can outlive them.
+        pattern = "|".join("/".join(f"^{re.escape(part)}$" for part in path.split("/")) for path in paths)
         return shlex.join(
             [*go_invocation.prefix, go_invocation.executable, "test", "-run", pattern, *go_invocation.arguments]
         )
