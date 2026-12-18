@@ -454,8 +454,13 @@ def product_bytes(data: bytes) -> bytes:
 
 
 def inline_test_text(data: bytes) -> str:
-    """Concatenated UTF-8 source text of inline ``#[cfg(test)]`` modules in ``data``."""
+    """All test items, including standalone functions used by the seam check."""
     return "\n".join(data[span.start : span.end].decode("utf-8", errors="replace") for span in _scan_modules(data))
+
+
+def inline_module_text(data: bytes) -> str:
+    """Only modules. Cargo matches standalone functions separately by their exact name."""
+    return b"\n".join(data[s.start : s.end] for s in _scan_modules(data) if not s.function).decode(errors="replace")
 
 
 def inline_test_changed(before: bytes | None, after: bytes) -> bool:
@@ -486,45 +491,39 @@ def splice_bytes(base_data: bytes, candidate_data: bytes) -> tuple[bytes, list[d
     cand_spans = _scan_modules(candidate_data)
     if not cand_spans:
         raise ValueError("Candidate Rust file contains no inline #[cfg(test)] module")
-    base_spans = _scan_modules(base_data)
-    cand_keys = {(span.depth, span.name) for span in cand_spans}
-    replaced = [span for span in base_spans if (span.depth, span.name) in cand_keys]
-
-    first_pos: int | None = replaced[0].start if replaced else None
-    if first_pos is None and any(span.depth > 0 for span in cand_spans):
-        first_nested = next(span for span in cand_spans if span.depth > 0)
-        prefix = _leading_product_bytes(candidate_data, first_nested.start)
-        if not base_data.startswith(prefix):
-            raise ValueError(f"Nested #[cfg(test)] mod {first_nested.name} has no matching base scope")
-        first_pos = len(prefix)
-        if base_data[first_pos : first_pos + 2] == b"\r\n":
-            first_pos += 2
-        elif base_data[first_pos : first_pos + 1] == b"\n":
-            first_pos += 1
-
-    # Remove replaced spans from base_data, adjusting insert position accordingly.
-    removed_spans = [(span.start, span.end) for span in replaced]
-    if first_pos is None:
-        base_cleaned = base_data
-        insert_at = len(base_cleaned)
-    else:
-        insert_at = first_pos - sum(min(end, first_pos) - start for start, end in removed_spans if start < first_pos)
-        base_cleaned = _excise(base_data, removed_spans)
-
-    chunks = [candidate_data[span.start : span.end] for span in cand_spans]
-    payload = b"".join(chunk if chunk.endswith(b"\n") else chunk + b"\n" for chunk in chunks)
-    before_insert = base_cleaned[:insert_at]
-    after_insert = base_cleaned[insert_at:]
-    if before_insert and not before_insert.endswith(b"\n"):
-        payload = b"\n" + payload
-    if before_insert and insert_at == len(base_cleaned) and not before_insert.endswith(b"\n\n"):
-        if before_insert.endswith(b"\n"):
-            payload = b"\n" + payload
+    # Replace each test in its own scope. A single insertion point moves top-level functions
+    # inside a nested module when its tests happen to come first.
+    existing: dict[tuple[int, str, bool], list[ModuleSpan]] = {}
+    for old in reversed(_scan_modules(base_data)):
+        existing.setdefault((old.depth, old.name, old.function), []).append(old)
+    edits = []
+    for index, span in enumerate(cand_spans):
+        payload = candidate_data[span.start : span.end]
+        matches = existing.get((span.depth, span.name, span.function))
+        if matches:
+            prior = matches.pop()
+            start, end = prior.start, prior.end
+        elif span.depth:
+            prefix = _leading_product_bytes(candidate_data, span.start)
+            if not base_data.startswith(prefix):
+                raise ValueError(f"Nested #[cfg(test)] mod {span.name} has no matching base scope")
+            start = len(prefix)
+            if base_data.startswith(b"\r\n", start):
+                start += 2
+            elif base_data.startswith(b"\n", start):
+                start += 1
+            end = start
         else:
-            payload = b"\n" + payload
-    if after_insert and not after_insert.startswith(b"\n") and not payload.endswith(b"\n"):
-        payload = payload + b"\n"
-    spliced = before_insert + payload + after_insert
+            start = end = len(base_data)
+            if base_data and not base_data.endswith(b"\n"):
+                payload = b"\n" + payload
+        if not payload.endswith(b"\n") and (end == len(base_data) or base_data[end - 1 : end] == b"\n"):
+            payload += b"\n"
+        edits.append((start, end, index, payload))
+
+    spliced = base_data
+    for start, end, _, payload in sorted(edits, reverse=True):
+        spliced = spliced[:start] + payload + spliced[end:]
 
     if product_bytes(spliced).rstrip(b"\r\n") != product_bytes(base_data).rstrip(b"\r\n"):
         raise ValueError("Rust inline test splice altered product bytes")

@@ -251,6 +251,57 @@ emit!(#[cfg(test)] mod generated;);
             self.assertFalse(changed("src/lib.rs::even"))
             self.assertFalse(changed("src/lib.rs::measurements::odd"))
 
+    def test_standalone_and_inline_names_do_not_credit_each_other(self):
+        inline = "#[cfg(test)] mod inner {\n    #[test]\n    fn same() {}\n}\n"
+        single = "#[test] fn unrelated() {}\n"
+        same = "#[test]\nfn same() {}\n"
+        edited = inline.replace("same() {}", "same() { assert!(true); }")
+        short = "#[cfg(test)] mod inner { #[test] fn same() {} }\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src").mkdir()
+            for before, after, expected in (
+                (inline, inline + single, {"unrelated"}),
+                (inline, inline + same, {"same"}),
+                (inline + same, edited + same, {"inner::same"}),
+                (same, inline + same, {"inner::same"}),
+                (same, short + same, {"inner::same"}),
+                (short + same, short.replace("same() {}", "same() { assert!(true); }") + same, {"inner::same"}),
+                (inline + same, inline + same + single, {"unrelated"}),
+            ):
+                with self.subTest(before=before, after=after):
+                    (root / "src/lib.rs").write_text(after)
+                    changed = cargo_tests.changed_filter(root, {"src/lib.rs": "modified"}, lambda path: before)
+                    options = {"same", "unrelated", "inner::same", "bogus::xyz"}
+                    self.assertEqual(expected, {test for test in options if changed("src/lib.rs::" + test)})
+
+    def test_standalone_edits_never_enter_the_module_comparison(self):
+        mixed = BASE_LIB + self.ODD
+        self.assertEqual(BASE_LIB[BASE_LIB.index("#[cfg(test)]") :], rust_inline.inline_module_text(mixed.encode()))
+        self.assertEqual(set(), cargo_tests.changed_names([("src/lib.rs", BASE_LIB, mixed)]))
+        self.assertEqual(set(), cargo_tests.changed_names([("src/lib.rs", mixed, BASE_LIB)]))
+
+    def test_inline_test_functions_can_share_a_line_with_the_module(self):
+        source = "#[cfg(test)] mod inner { #[test] fn same() {} #[test] fn other() {} }"
+        found, rest = cargo_tests.definitions(source)
+        self.assertEqual({"same", "other"}, set(found))
+        self.assertEqual("#[cfg(test)] mod inner { }", rest)
+
+    def test_splice_keeps_standalone_tests_outside_nested_modules(self):
+        base = (
+            b"pub mod api {\n    pub fn value() -> i32 { 1 }\n    #[cfg(test)] mod tests { #[test] fn old() {} }\n}\n"
+        )
+        edited = base.replace(b"{ 1 }", b"{ 2 }").replace(b"old() {}", b"old() { assert!(true); }")
+        for before, after in (
+            (base, base + self.ODD.encode()),
+            (base + self.EVEN.encode(), edited + self.EVEN.encode() + self.ODD.encode()),
+        ):
+            with self.subTest(before=before):
+                spliced, _ = rust_inline.splice_bytes(before, after)
+                self.assertEqual(rust_inline.product_bytes(before), rust_inline.product_bytes(spliced))
+                self.assertEqual(rust_inline.test_functions(after), rust_inline.test_functions(spliced))
+                self.assertIn(after.splitlines()[2], spliced)
+
     @unittest.skipUnless(shutil.which("cargo"), "Cargo required")
     def test_proof_preserves_the_existing_suite_and_rejects_a_broken_candidate(self):
         project = Project(
