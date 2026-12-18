@@ -65,6 +65,7 @@ try:
     from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as command_receipt
     from . import autocode_missing_prerequisite as missing_prerequisite
+    from . import autocode_project_delivery as project_delivery
     from . import autocode_protected_oracles as protected_oracles
     from . import autocode_risk_evidence as risk_evidence
     from . import autocode_run_status as run_status
@@ -82,6 +83,7 @@ except ImportError:
     import autocode_check_outcome as check_outcome
     import autocode_command_receipt as command_receipt
     import autocode_missing_prerequisite as missing_prerequisite
+    import autocode_project_delivery as project_delivery
     import autocode_protected_oracles as protected_oracles
     import autocode_risk_evidence as risk_evidence
     import autocode_run_status as run_status
@@ -275,6 +277,8 @@ def probe(
     base's, as it is in the replay. The failure is ``{"what", "tail"}``; nothing is saved as validation evidence.
     """
     selected = source_scope.paths(state or {})
+    if local_only := project_delivery.verification_excludes(state or {}, workspace):
+        scratch_run = partial(scratch_run, local_only=local_only)
     if selected:
         scratch_run = partial(scratch_run, source_paths=selected)
     out = Path(out)
@@ -353,7 +357,11 @@ def replay(
                 raise ValueError(f"Check `{check['command']}` runs git status." + WORKTREE_STATE_HINT)
         test_quality.require_behavioral_tests(workspace, [check["command"] for check in selected_checks])
         return recorded_checks.replay(selected_checks, approved_state, workspace, record)
-    selected = source_scope.paths(cast("RunState", approved_state or {}))
+    state = cast("RunState", approved_state or {})
+    selected = source_scope.paths(state)
+    local_only = project_delivery.verification_excludes(state, workspace)
+    if local_only:
+        scratch_run = partial(scratch_run, local_only=local_only)
     if selected:
         scratch_run = partial(scratch_run, source_paths=selected)
         if execution_identity:
@@ -368,7 +376,6 @@ def replay(
     stem = Path(record.get("output") or "validation").stem
     out = Path(run_dir) / "check-replay" / f"{stem}-{uuid.uuid4().hex}"
     out.mkdir(parents=True, exist_ok=False)
-    state = cast("RunState", approved_state or {})
     # The original provider execution, not its repaired JSON formatting, owns
     # this obligation. A later Validator or any final check is new work; the
     # protected-test pair is bound to it too, so a report-only repair of the
@@ -385,6 +392,7 @@ def replay(
             "settings_identity": util.digest(state.get("settings") or {}),
             "progressive": progressive_context,
             "purpose": "independent_clean_replay",
+            **({"local_only": local_only} if local_only else {}),
         }
         if (
             execution_identity

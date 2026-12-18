@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 try:
+    from . import autocode_code_checkpoints as trees
     from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_joint_inputs as joint_inputs
     from . import autocode_review_proof as review_proof
@@ -18,6 +19,7 @@ try:
     from . import autocode_test_environment as test_environment
     from . import autocode_util as util
 except ImportError:
+    import autocode_code_checkpoints as trees
     import autocode_dependency_dirs as dependency_dirs
     import autocode_joint_inputs as joint_inputs
     import autocode_review_proof as review_proof
@@ -148,11 +150,13 @@ def validate_protected_policy(enabled, revision, review_mutation=False, acceptan
 
 
 def source_parameters(
-    parameters, revision, review_source, protected_test_snapshot_links=False, protected_data_links=()
+    parameters, revision, review_source, protected_test_snapshot_links=False, protected_data_links=(), local_only=()
 ):
     """Transport the source pin and optional review scope to the owned worker."""
     if protected_data_links and not protected_test_snapshot_links:
         raise ValueError("Protected data links require the protected test link policy")
+    if local_only:
+        parameters["local_only"] = list(local_only)
     if revision is not None:
         parameters["expected_source_revision"] = revision
     if review_source is not None:
@@ -199,6 +203,7 @@ def prepare(
     files=None,
     links=None,
     source_paths=(),
+    local_only=(),
     dependencies_from=None,
     generated_record=None,
     generated_unrecorded=False,
@@ -223,6 +228,8 @@ def prepare(
     if expected_source_revision is not None and before["revision"] != expected_source_revision:
         raise util.Paused("PAUSED_SOURCE_UNAVAILABLE", "Verification source no longer matches its pinned revision")
     expected_files = _source_access(source_snapshot.bound_inventory, workspace, before, paths=source_paths)
+    # Keep the full workspace pinned for drift checks. Only the disposable copy uses the delivery tree.
+    expected_files = trees.delivery_files(workspace, before["head"], expected_files, local_only)
     if unsafe := source_snapshot.first_symlinked_parent(workspace, expected_files):
         raise util.Paused("PAUSED_SOURCE_UNAVAILABLE", "Source path has a symlinked parent: " + unsafe)
     if expected_source_revision is not None and source_snapshot.unbound_symlinks(
@@ -239,6 +246,8 @@ def prepare(
         )
     head = git(workspace, "rev-parse", "HEAD").strip()
     changes = changed_files(workspace, head, source_paths=source_paths)
+    for name in local_only:
+        changes.pop(name, None)
     if any(
         status != "deleted"
         and path not in expected_files

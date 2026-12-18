@@ -10,8 +10,10 @@ import tempfile
 import unittest
 import unittest.mock
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
+import autocode_check_replay as check_replay
 import autocode_contract_identity as identity
 import autocode_follow_up as follow_up
 import autocode_git_delivery as git_delivery
@@ -19,6 +21,7 @@ import autocode_project_delivery as project_delivery
 import autocode_registry as registry
 import autocode_source_scope as source_scope
 import autocode_util as util
+import autocode_verify as verify
 import autocode_workspaces as w
 import autocode_worktrees as worktrees
 from goal_fixtures import body
@@ -180,7 +183,7 @@ class DeliverTests(Fixture):
             "user_events": [review_event],
         }
         report = tree / "review/findings.json"
-        report.parent.mkdir(parents=True)
+        report.parent.mkdir(parents=True, exist_ok=True)
         report_bytes = b'{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n'
         report.write_bytes(report_bytes)
         report.chmod(0o644)
@@ -231,6 +234,59 @@ class DeliverTests(Fixture):
         state["status"] = "TASK_COMPLETE"
         (run / "state.json").write_text(json.dumps(state))
         return data, tree, run, state, report, report_bytes
+
+    def test_default_branch_replay_matches_delivery_with_untracked_and_tracked_reports(self):
+        for tracked in (False, True):
+            with self.subTest(tracked=tracked):
+                if tracked:
+                    prior = self.project / "review/findings.json"
+                    prior.parent.mkdir()
+                    prior.write_text("{}\n")
+                    git(self.project, "add", "review/findings.json")
+                    git(self.project, "commit", "-qm", "Track original findings")
+                data, tree, run, state, report, original = self._two_turn_worktree(atomic=False)
+                revision = source_scope.snapshot(tree, state)["revision"]
+                command = (
+                    "git diff --exit-code HEAD -- review/findings.json" if tracked else "test ! -e review/findings.json"
+                )
+                replay = check_replay.replay(
+                    [{"command": command, "exit_code": 0, "evidence_ref": "event:test"}],
+                    tree,
+                    run,
+                    {"stage": "tester", "source_revision": revision},
+                    partial(verify.scratch_run, expected_source_revision=revision),
+                    approved_state=state,
+                )
+                self.assertEqual("PASS", replay["verdict"])
+                self.assertIn("Delivered on branch", worktrees.deliver(state, tree))
+                self.assertEqual("", git(tree, "diff", "HEAD", data["branch"], "--", "review/findings.json"))
+                self.assertEqual(original, report.read_bytes())
+
+    def test_scratch_project_replay_omits_local_report_but_in_place_replay_keeps_it(self):
+        _, _, _, state, report, original = self._two_turn_worktree(atomic=False)
+        state.pop("task_branch")
+        state.pop("project_workspace")
+        project = w.bootstrap(self.project.parent)
+        (project / "review").mkdir()
+        local = project / "review/findings.json"
+        local.write_bytes(original)
+        local.chmod(stat.S_IMODE(report.stat().st_mode))
+        state.update(
+            workspace=str(project), workspace_bootstrap={"selected": str(self.project.parent), "project": str(project)}
+        )
+        run = project / ".autocode/runs/test"
+        self.assertIsNone(
+            check_replay.probe(
+                "test ! -e review/findings.json", project, run / "scratch", verify.scratch_run, state=state
+            )
+        )
+        state.pop("workspace_bootstrap")
+        self.assertIsNone(
+            check_replay.probe(
+                "test -f review/findings.json", project, run / "in-place", verify.scratch_run, state=state
+            )
+        )
+        self.assertEqual(original, local.read_bytes())
 
     def test_worktree_deliver_assess_and_project_delivery_keep_prior_review_report_local(self):
         # 1) Atomic delivery in a task worktree: worktrees.deliver must NOT detach HEAD or add a second commit

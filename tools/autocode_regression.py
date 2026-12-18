@@ -94,6 +94,7 @@ try:
     from . import autocode_plan_command_roles as plan_roles
     from . import autocode_plan_environment as plan_environment
     from . import autocode_plan_proof_command as plan_command
+    from . import autocode_project_delivery as project_delivery
     from . import autocode_project_suite_health as project_suite_health
     from . import autocode_proof_findings as proof_findings
     from . import autocode_proof_infrastructure as proof_infrastructure
@@ -149,6 +150,7 @@ except ImportError:
     import autocode_plan_command_roles as plan_roles
     import autocode_plan_environment as plan_environment
     import autocode_plan_proof_command as plan_command
+    import autocode_project_delivery as project_delivery
     import autocode_project_suite_health as project_suite_health
     import autocode_proof_findings as proof_findings
     import autocode_proof_infrastructure as proof_infrastructure
@@ -1351,7 +1353,9 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         if base
         else {"reuse_supported": False}
     )
+    local_only = project_delivery.verification_excludes(state, workspace)
     execution_context = {
+        **({"local_only": local_only} if local_only else {}),
         "changed_code_policy": changed_code.VERSION,
         "test_role_policy": role_policy.VERSION,
         "protected_test_binding": ((state.get("settings") or {}).get("protected_tests") or {}).get("binding_hash"),
@@ -2126,6 +2130,7 @@ def _proving(
             regression_command = options.get("test_command")
         guards = test_cases.guard_names(due, framework.name if framework else None)
         ahead = [] if all_due else pending_tests.withheld(state, workspace, due)
+        withheld_paths = [*ahead, *execution_context.get("local_only", ())]
         kept.append(scratch_location.scratch_root(out) / "candidate")
         # A bug fix the approved plan makes in test files alone: a fixture, a helper (autocode_test_support).
         support_planned = goals.task_kind(state) == "bugfix" and test_support.planned(
@@ -2156,7 +2161,7 @@ def _proving(
             candidate_tree=kept[-1],
             package=package_scope.of(state.get("settings")),
             package_exempt=package_writes.exempt(state, workspace, base),
-            withheld=ahead,
+            withheld=withheld_paths,
             replaced=superseded_tests.replaced(state),
             test_side=test_side,
             support_from={"base_suite": base_suite, "planned": support_planned},
@@ -2259,7 +2264,7 @@ def _proving(
                 "source_paths": source_scope.paths(state),
                 "ignored_inputs": inputs,
                 "cases": due,
-                "withheld": ahead,
+                "withheld": withheld_paths,
                 "replaced": superseded_tests.replaced(state),
                 "source_run_dir": run_dir,
             },
@@ -2960,6 +2965,7 @@ def _review_needs_proof(state: RunState, workspace):
         or saved.get("source_revision") != current
         or context.get("contract_identity") != util.digest(state.get("goal_contract"))
         or context.get("cases_identity") != util.digest(cases(state))
+        or context.get("local_only", []) != project_delivery.verification_excludes(state, workspace)
         or bool(context.get("preserve_only")) != preserve_only(state)
     ):
         return True
@@ -3003,6 +3009,8 @@ def complete(state: RunState, current_revision, *, all_due=False, require_change
         or not role_policy.proof_current(
             proof, ((state.get("settings") or {}).get("protected_tests") or {}).get("binding_hash")
         )
+        or (proof.get("execution_context") or {}).get("local_only", [])
+        != project_delivery.verification_excludes(state, state.get("workspace"))
     ):
         return False
     try:

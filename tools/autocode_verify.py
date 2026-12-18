@@ -1519,6 +1519,7 @@ def scratch_run(
     files=None,
     links=None,
     source_paths=(),
+    local_only=(),
     dependencies_from=None,
     generated_record=None,
     generated_unrecorded=False,
@@ -1535,12 +1536,8 @@ def scratch_run(
     check_kind="command",
     source_run_dir=None,
 ) -> dict:
-    """Execute in a copy of HEAD plus current changes and an optional reviewed patch.
-    File/link overlays preserve cited inputs. Review mutation returns a typed
-    observation; it never fabricates a receipt for an absent project command.
-    ``python`` is the run's recorded interpreter (autocode_test_environment.recorded_python); without it
-    the suite is detected with ``python_for``.
-    """
+    """Run on HEAD plus deliverable changes, optional patch and retained inputs.
+    Use the recorded Python or detect it via python_for. Review mutation returns an observation only."""
     scratch_suites.validate_intent(
         check_kind,
         command=command,
@@ -1556,6 +1553,8 @@ def scratch_run(
     native_scope = None
     ownership_uncertain = False
     if native_execution is not None:
+        if local_only:
+            raise ValueError("Native replay cannot certify a copy containing local-only reports")
         review_inputs = (review_mutation, review_mutation_deadline, review_source)
         native_checks.validate_scratch_owner(
             native_execution, review_inputs, preparation.active, protected_test_snapshot_links, protected_data_links
@@ -1575,15 +1574,19 @@ def scratch_run(
             ignored_inputs=ignored_inputs,
             expected_source_revision=expected_source_revision,
         )
-        # All unsupported native inputs are checked before the ordinary Git,
-        # dependency, patch or framework probing path can run.
+        # Native ownership must be settled before probing Git or dependencies.
         tree = native_scope.__enter__()
     else:
         parameters = preparation.scratch_parameters(
             patch, files, links, source_paths, dependencies_from, generated_record, generated_unrecorded, ignored_inputs
         )
         scratch_preparation.source_parameters(
-            parameters, expected_source_revision, review_source, protected_test_snapshot_links, protected_data_links
+            parameters,
+            expected_source_revision,
+            review_source,
+            protected_test_snapshot_links,
+            protected_data_links,
+            local_only,
         )
         if preparation.active():
             answer = preparation.execute(
@@ -2289,11 +2292,8 @@ def verify(
     it, so it may no longer show the ignored code the base had; None compares it with
     ``workspace`` (see _document_only_base, the only reader).
 
-    ``test_only_allowed`` covers a contract whose criteria are all test criteria without
-    saying whether product code must change (a coverage or characterization build): when
-    the diff turns out to be test files alone, the proof runs in that same preserve mode
-    instead of failing "a fix must change product code". A test that does not pass on the
-    base then still blocks it, as a mis-tagged case or a failing regression.
+    For all-test contracts (``test_only_allowed``), a test-only diff runs in preserve mode.
+    Each new test must still pass on the base.
 
     ``suite_repair`` (first_suite.exit_repair_suite): a repair that changes code alone, no test, may be
     shown by the exit-code-only suite failing on the base and passing on the candidate (exit_flip).
@@ -2304,8 +2304,8 @@ def verify(
     ``test_root`` is caller-selected at launch; changes outside it, or outside a run's ``package``
     (autocode_package_scope), remain unverified. Only its independently canonical detected suite may
     establish a first suite. ``package_exempt``: paths outside it that are not the change (package_writes).
-    ``withheld`` test files stay out of the change (autocode_pending_tests); the base run holds ``test_side``
-    (autocode_listed_tests). ``support_from``: {"base_suite", "planned"} (autocode_test_support)."""
+    ``withheld`` leaves pending tests and local reports at their base versions. The base run holds
+    ``test_side`` (autocode_listed_tests). ``support_from`` supplies base_suite and planned (autocode_test_support)."""
     workspace, run_dir = Path(workspace), Path(run_dir)
     test_root = test_roots.normalize(test_root) if test_root is not None else None
     run_dir.mkdir(parents=True, exist_ok=True)

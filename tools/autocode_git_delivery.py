@@ -80,14 +80,7 @@ def _commit_files(state: RunState, workspace, parent, current):
     """
     files = trees.content_files(current)
     local_kept = local_runner_files(state, workspace, scope.paths(state))
-    if not local_kept:
-        return files, set()
-    parent_files = trees.tree_files(workspace, parent)
-    commit_files = {name: value for name, value in files.items() if name not in local_kept}
-    for name in local_kept:
-        if name in parent_files and not util.inventory_excluded(name):
-            commit_files[name] = parent_files[name]
-    return commit_files, local_kept
+    return trees.delivery_files(workspace, parent, files, local_kept), local_kept
 
 
 def _delivered_intact(state: RunState, workspace, receipt, spec, current) -> bool:
