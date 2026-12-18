@@ -21,18 +21,21 @@ ORDERING = (
     r"\border(ing|ed)?\b(?! to\b)|\breorder|out of order|sequenc|\bseq\b|per[- ](domain|registry)"
     r"|partition key|keyed by"
 )
-# Question wording must express ordering. A partition key or per-domain metric alone does not.
+# Ask about sequence, the two available scopes or precedence between observed events.
+# An event used as a modifier ("transfer deadline", "renewal notice") is not an endpoint.
 EVENT = r"\b(?:events?|messages?|creates?|renew(?:als?)?|transfers?|deletes?)\b"
 ORDER_QUESTION = re.compile(
     r"\b(?:order(?:ing|ed)?|reorder\w*|sequenc(?:e[sd]?|ing)|seq)\b(?! to\b)"
+    r"|\bper[- ](registry|domain)\b[^;?!]*?\bper[- ](?!\1\b)(?:registry|domain)\b"
     rf"|\b(?:see|observe|receive|process|read|deliver)\b[^;?!]*?{EVENT}"
-    rf"(?:\s+(?:of|for|on)\s+[^;?!]*?)?\s+(?:before|after)\b[^;?!]*?{EVENT}",
+    rf"(?:\s+(?:of|for|on)\s+[^;?!]*?)?\s+(?:before|after)\b(?:\s+[\w'-]+){{0,3}}\s+{EVENT}"
+    r"(?=[.?!;,]|$|\s+(?:of|for|on|to|from)\b)",
     re.I,
 )
 # What a concern is about: its area label decides, else its summary; the first match wins.
 AREAS = (
     ("migration", r"rollback|roll back|revert|switch(ing|es)? back|reconcil|dual[- ]?writ|cut ?over|migrat"),
-    # The DLQ's gap is that a poison event stops its partition and nobody owns getting it going again. Live
+    # The DLQ runbook must explain how to diagnose a poison record and verify recovery. Live
     # Architects named it "a poison event stops its partition" and "a halted partition has no owner"; a
     # halted partition counts only when nothing says the concern is about order.
     ("dlq", r"\bdlq\b|dead[- ]letter|poison"),
