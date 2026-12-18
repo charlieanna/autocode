@@ -150,11 +150,7 @@ def collect(state: RunState, workspace, run_dir, out, selected, files, command=N
             raise ValueError("the test runner cannot select the observed original-reference cases")
         # A reviewed change is the reference for its follow-up. An operator patch
         # is checked against its saved pin, just as the final proof checks it.
-        reviewed = (follow_up.review_findings(state) or {}).get("change_patch")
-        patch = None
-        if reviewed:
-            candidates = [workspace / reviewed, Path(dependencies) / reviewed]
-            patch = next((path for path in candidates if path.is_file()), candidates[0])
+        patch = follow_up.reviewed_patch(state, workspace)
         if pinned := base_patch.pinned(state):
             if patch:
                 raise ValueError("combined reviewed and operator reference patches need final-proof verification")

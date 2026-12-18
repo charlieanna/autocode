@@ -525,22 +525,24 @@ def suite_timeout(state: RunState):
     return max(limit, verify.DEFAULT_TIMEOUT) if limit else None
 
 
-def reviewed_patch(state: RunState, workspace):
-    """The patch a review follow-up fixes (autocode_follow_up), or None.
+reviewed_patch = follow_up.reviewed_patch
 
-    Its findings exist only with that change applied, so the proof's "original code" is the
-    base with the patch applied: on the code before it, a test for a finding can pass (the
-    behavior was fine before the change) and every test the change rewrote fails.
-    """
-    reviewed = follow_up.review_findings(state) or {}
-    name = str(reviewed.get("change_patch") or "").strip()
-    if not name:
-        return None
-    candidates = [
-        Path(workspace) / name,
-        *([Path(state["project_workspace"]) / name] if state.get("project_workspace") else []),
-    ]
-    return next((path for path in candidates if path.is_file()), candidates[0])
+
+def _review_reference_current(state, workspace, proof):
+    """A saved PASS cannot stand in for a missing or different reviewed reference."""
+    previous = (follow_up.current(state) or {}).get("previous", {})
+    if previous.get("workflow") != "review" or previous.get("review"):
+        return True
+    try:
+        patch = reviewed_patch(state, workspace)
+        context = proof.get("execution_context") or {}
+        if not patch:
+            return not context.get("base_patch")
+        return proof.get("base") == state.get("base_commit") and context.get("base_patch") == schedule.tree_identity(
+            patch
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def clean_base_run(state: RunState, workspace, run_dir, native=None, progressive=None):
@@ -553,7 +555,11 @@ def clean_base_run(state: RunState, workspace, run_dir, native=None, progressive
     base = base_commit(state, workspace)
     if native is not None or progressive or not base or operator_patch.pinned(state):
         return None
-    bound = functools.partial(base_command.run, base=base, base_patch=reviewed_patch(state, workspace))
+    try:
+        patch = reviewed_patch(state, workspace)
+    except ValueError:
+        return None
+    bound = functools.partial(base_command.run, base=base, base_patch=patch)
     return launch_inputs.runners(state, workspace, run_dir, bound)[0]
 
 
@@ -1180,6 +1186,11 @@ def _results_reusable(result) -> bool:
 
 def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     schedule.guard(Path(run_dir) / "check-replay" / "obligations")
+    review_error = None
+    try:
+        patch = reviewed_patch(state, workspace)
+    except ValueError as error:
+        patch, review_error = None, str(error)
     saved = state.get("regression_proof") or {}
     scope = sorted(case["id"] for case in cases(state, all_due=all_due))
     options = settings(state)
@@ -1206,7 +1217,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     # The approved plan's environment for the detected suite (#4327); a typed command keeps its own.
     framework = plan_environment.for_run(state, framework, typed=command)
     adopted = None
-    if framework is None and base and not command and not options.get("regression_command"):
+    if framework is None and base and not review_error and not command and not options.get("regression_command"):
         # No runner AutoCode knows and nothing typed: the approved plan's own test command, never a
         # question to the person about flags (autocode_plan_proof_command).
         adopted = _plan_command(state, workspace, run_dir, base, all_due=all_due)
@@ -1236,7 +1247,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     companion_notes: list = []
     guard_suites: list = []
     test_suites: list = []
-    if base and unscoped and not command and not options.get("regression_command"):
+    if base and unscoped and not review_error and not command and not options.get("regression_command"):
         # Tests the root's suite cannot run are proven with the suite of the project around them, as in a
         # --package run of that directory (autocode_package_scope.for_tests). Changed tests in more than one
         # project are each proven with their own project's suite (autocode_companion_tests). Every other
@@ -1295,7 +1306,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         companion_notes = [*companion_notes, *guard_notes]
     if recorded_checks.simulated(state.get("settings")):
         recorded_checks.require_supported(state)
-        if reviewed_patch(state, workspace) or operator_patch.pinned(state):
+        if patch or review_error or operator_patch.pinned(state):
             raise ValueError("Recorded replay does not support reviewed or operator base patches in v1")
         if command_guards.due(state, all_due=all_due):
             raise ValueError("Recorded replay does not support guards that are commands in v1")
@@ -1369,9 +1380,8 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         "identity": identity,
         "runtime_binding": proof_runtime_binding,
         "base": base,
-        "base_patch": schedule.tree_identity(reviewed_patch(state, workspace))
-        if reviewed_patch(state, workspace)
-        else None,
+        "base_patch": (schedule.tree_identity(patch) or {"path": str(patch)}) if patch else None,
+        **({"review_error": review_error} if review_error else {}),
         "operator_base_patch": {"pin": operator, "file": schedule.tree_identity(operator["path"])}
         if operator
         else None,
@@ -1856,11 +1866,12 @@ def _proving(
     base = base_commit(state, workspace)
     adopted = execution_context.get("plan_command")
     options = _with_plan_command(settings(state), adopted)
-    base_patch = reviewed_patch(state, workspace)
+    reviewed = execution_context.get("base_patch")
+    base_patch = Path(reviewed["path"]) if reviewed else None
     operator = operator_patch.pinned(state)
-    refused: str | dict = ""
+    refused: str | dict = execution_context.get("review_error", "")
     proving = framework  # the framework the proof runs: the detected one, or its focused fallback below
-    if base and operator:
+    if base and operator and not refused:
         if base_patch:
             refused = (
                 "Both a reviewed change and an operator base patch would change the original code; "
@@ -1883,7 +1894,7 @@ def _proving(
             if not base
             else f"The reviewed change {base_patch.name} cannot be applied to the base revision "
             f"({unappliable}), so the fix cannot be compared with the change the review judged"
-            if unappliable
+            if unappliable and base_patch
             else None
         )
         proof = {
@@ -2967,6 +2978,7 @@ def _review_needs_proof(state: RunState, workspace):
         or context.get("cases_identity") != util.digest(cases(state))
         or context.get("local_only", []) != project_delivery.verification_excludes(state, workspace)
         or bool(context.get("preserve_only")) != preserve_only(state)
+        or not _review_reference_current(state, workspace, saved)
     ):
         return True
     return (saved.get("verdict") == verify.FAIL or proof_infrastructure.disturbed(saved)) and (
@@ -3011,6 +3023,7 @@ def complete(state: RunState, current_revision, *, all_due=False, require_change
         )
         or (proof.get("execution_context") or {}).get("local_only", [])
         != project_delivery.verification_excludes(state, state.get("workspace"))
+        or not _review_reference_current(state, state.get("workspace"), proof)
     ):
         return False
     try:

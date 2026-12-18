@@ -75,13 +75,17 @@ except ImportError:
 
 import hashlib
 import json
+import re
 import subprocess
 import uuid
 from pathlib import Path
 
 try:
+    from . import autocode_acceptance_provenance as provenance
     from . import autocode_agent_context as agent_context
+    from . import autocode_code_checkpoints as checkpoints
     from . import autocode_contract_identity as identity
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_planning_cycle as planning_cycle
     from . import autocode_runner_files as runner_files
     from . import autocode_source_log as source_log
@@ -89,8 +93,11 @@ try:
     from . import autocode_util as util
     from . import autocode_workflows as workflows
 except ImportError:
+    import autocode_acceptance_provenance as provenance
     import autocode_agent_context as agent_context
+    import autocode_code_checkpoints as checkpoints
     import autocode_contract_identity as identity
+    import autocode_discussion_scope as discussion_scope
     import autocode_planning_cycle as planning_cycle
     import autocode_runner_files as runner_files
     import autocode_source_log as source_log
@@ -478,14 +485,134 @@ def plan_afresh(state: RunState) -> None:
     turn["fresh_plan"] = {"archived": archived, "contract": contract, "findings": findings}
 
 
-def review_findings(state: RunState) -> dict | None:
+PATCH = re.compile(r"(?<![\w./-])[\w./-]+\.(?:patch|diff)(?![\w/-]|\.[\w./-])", re.I)
+
+
+def _patch_review(state, previous, workspace):
+    """Bind a report-only review to its explicitly requested and approved Git input."""
+    turn = state["turns"][-1]
+    # The Planner can read the approved review before a new plan archives it.
+    prior = provenance.prior_contract({"contract_history": [], **state})
+    records = [row for row in source_log.records(state) or [] if row["id"] == "task:0"]
+    task = records[0]["text"] if records else ""
+    quotes = [
+        citation["quote"]
+        for row in (prior["body"]["acceptance_criteria"] if prior else [])
+        for citation in row.get("sources", [])
+        if citation.get("source_id") == "task:0"
+    ]
+    targets = set(PATCH.findall(task))
+    cited = {name for quote in quotes for name in PATCH.findall(quote)}
+    if not targets and not cited:
+        if not prior and PATCH.search(previous.get("task", "")):
+            raise ValueError("the completed patch review lost its request and approval")
+        return None
+    if (
+        not prior
+        or len(state["turns"]) != 1
+        or records != source_log.task_records(previous["task"])
+        or (state.get("settings") or {}).get("review_only")
+    ):
+        raise ValueError("the completed review request or approval cannot be verified")
+    if (
+        len(targets) != 1
+        or targets != cited
+        or any(quote not in task for quote in quotes if PATCH.search(quote))
+        or any(discussion_scope._is_negated(task[: m.start()], task[m.end() :]) for m in PATCH.finditer(task))
+    ):
+        raise ValueError("the request and approved plan do not identify one reviewed patch")
+    root = Path(state["workspace"])
+    name = targets.pop()
+    [report] = previous["review_artifacts"]
+    origin = report["provenance"]
+    path = report["path"]
+    if (
+        origin["source"] != "validated_turn"
+        or origin["contract_hash"] != prior["hash"]
+        or runner_files._verified_turn_entries(state).get(path) != (report["sha256"], report["mode"])
+        or not runner_files._matched_artifact(root, path, report["sha256"], report["mode"])
+    ):
+        raise ValueError("the approved review report cannot be verified")
+    raw = (root / path).read_bytes()
+    data = json.loads(raw)
+    if hashlib.sha256(raw).hexdigest() != report["sha256"]:
+        raise ValueError("the validated review report changed")
+    # A Builder-written report cannot confer runner-only pre-existing dispositions.
+    findings = [{k: f[k] for k in FINDING_FIELDS if k in f and k != "disposition"} for f in data["findings"]]
+    blocking = [f for f in findings if f["severity"] == "blocking"]
+    plan = state.get("goal_contract") or {}
+    if workspace is None and (not identity.approved(state) or plan["hash"] == prior["hash"]):
+        # Before approval, only an explicit reference identifies the report for the Planner.
+        if path not in turn["say"]:
+            return None
+    else:
+        events = state["user_events"]
+        references = [
+            source["quote"]
+            for row in plan["body"]["acceptance_criteria"]
+            for source in row.get("sources", [])
+            if source["source_id"] == "feedback:" + turn["event_id"]
+            and source["quote"]
+            and source["quote"] in turn["say"]
+        ]
+        if (
+            not identity.approved(state)
+            or events.index(plan["approval_event"])
+            <= next(i for i, event in enumerate(events) if event.get("id") == turn["event_id"])
+            or (workspace is not None and Path(workspace).resolve() != root.resolve())
+        ):
+            raise ValueError("the review follow-up has no matching approved plan and workspace")
+        affected = source_scope.paths(state)
+        if not any(path in quote for quote in references) and not any(
+            runner_files._in_scope(f["file"], affected) for f in blocking
+        ):
+            return None
+        if not references:
+            raise ValueError("the approved plan does not cite the review follow-up")
+    if not blocking or data.get("verdict") != "request_changes":
+        raise ValueError("the review report does not identify blocking changes")
+    run = Path(state["run_dir"])
+    before = runner_files._load_snapshot(origin["before_ref"], run, run.resolve())
+    after = runner_files._load_snapshot(origin["after_ref"], run, run.resolve())
+    base = state["base_commit"]
+    if (
+        not before
+        or not after
+        or before["head"] != base
+        or after["head"] != base
+        or before["files"] != checkpoints.tree_files(root, base)
+        or util.changed_paths(before, after) != [path]
+        or not runner_files._matched_artifact(root, name, before["files"][name], None)
+    ):
+        raise ValueError("the reviewed patch or its Git base changed")
+    return {
+        "report_path": path,
+        "change_under_review": name,
+        "change_patch": name,
+        "patch_sha256": before["files"][name],
+        "source_revision": origin["source_revision"],
+        "blocking": blocking,
+        "advisory": [f for f in findings if f["severity"] == "advisory"],
+    }
+
+
+def review_findings(state: RunState, *, workspace=None) -> dict | None:
     """The review findings the Planner plans a fix from, or None.
 
     Present when the newest turn follows up a review with blocking findings and the job
     named for it builds or fixes code."""
-    turn = current(state)
-    review = (turn or {}).get("previous", {}).get("review")
-    if not review or not review["blocking"] or workflows.kind(state) not in ("build", "bugfix"):
+    previous = (current(state) or {}).get("previous", {})
+    review = previous.get("review")
+    if workflows.kind(state) not in ("build", "bugfix"):
+        return None
+    if not review and previous.get("workflow") == "review":
+        try:
+            return _patch_review(state, previous, workspace)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+            if workspace is not None:
+                raise ValueError(f"Reviewed change cannot be verified: {error}") from error
+            return None
+    if not review or not review["blocking"]:
         return None
     effective = [f for f in review["blocking"] if review_attribution.blocking({"severity": "blocking", **f})]
     if not effective:
@@ -495,3 +622,17 @@ def review_findings(state: RunState) -> dict | None:
         "blocking": effective,
         **({"pre_existing": review["pre_existing"]} if "pre_existing" in review else {}),
     }
+
+
+def reviewed_patch(state: RunState, workspace) -> Path | None:
+    """Only legacy reports may locate the reviewed patch in a separate project checkout."""
+    reviewed = review_findings(state, workspace=workspace) or {}
+    name = str(reviewed.get("change_patch") or "").strip()
+    if not name:
+        return None
+    path = Path(workspace) / name
+    if not reviewed.get("patch_sha256") and not path.is_file() and state.get("project_workspace"):
+        other = Path(state["project_workspace"]) / name
+        if other.is_file():
+            return other
+    return path

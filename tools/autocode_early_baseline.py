@@ -129,19 +129,6 @@ def proof_dependencies(state: RunState, workspace: Path) -> dict[str, Any]:
     }
 
 
-def reviewed_patch(state: RunState, workspace: Path) -> Path | None:
-    reviewed = follow_up.review_findings(state) or {}
-    name = str(reviewed.get("change_patch") or "").strip()
-    if not name:
-        return None
-    project_workspace = state.get("project_workspace")
-    candidates = [
-        Path(workspace) / name,
-        *([Path(str(project_workspace)) / name] if project_workspace else []),
-    ]
-    return next((path for path in candidates if path.is_file()), candidates[0])
-
-
 def select_suite(state: RunState, workspace: Path, run_dir: Path, *, all_due: bool = False):
     """Determine the suite command, framework, and base commit for the base-suite run.
 
@@ -179,7 +166,10 @@ def select_suite(state: RunState, workspace: Path, run_dir: Path, *, all_due: bo
         return None
 
     dependencies = proof_dependencies(state, workspace)
-    base_patch = reviewed_patch(state, workspace)
+    try:
+        base_patch = follow_up.reviewed_patch(state, workspace)
+    except ValueError:
+        return None  # The foreground proof reports the reference refusal.
     inputs = launch_inputs.from_state(state) if hasattr(launch_inputs, "from_state") else None
     return suite, framework, base, dependencies, base_patch, inputs
 
