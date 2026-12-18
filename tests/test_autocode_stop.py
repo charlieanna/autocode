@@ -718,6 +718,21 @@ class StopPersistenceTests(unittest.TestCase):
         self.assertEqual("The check pytest -q kept failing!", stop_policy.ended_sentence(named))
         self.assertEqual("Blocked.", stop_policy.ended_sentence({"reason": "Blocked", "evidence": None}))
 
+    def test_ending_an_older_checkpoint_binds_the_runner_that_stops_it(self):
+        from unittest.mock import patch
+
+        import autocode_stop as stop_policy
+
+        for current in ("current", None):
+            with self.subTest(current=current):
+                state = {"status": "RESOLVER_PENDING", "runner": {"commit": "older"}}
+                with patch.object(stop_policy.util, "runner_identity", return_value={"commit": current}):
+                    stop_policy.end(state, "Proposal rejected", {}, at="now")
+                self.assertEqual(current, stop_policy.applied_stop(state)["runner"])
+                self.assertIsNone(stop_policy.reopen_cause(state, runner="current", source_revision=None))
+                if current:
+                    self.assertIsNotNone(stop_policy.reopen_cause(state, runner="newer", source_revision=None))
+
     def test_a_run_autocode_ends_itself_records_the_outcome_and_stays_stopped(self):
         # #2485: when AutoCode cannot continue, it ends the run with a finished, failed outcome of its
         # own, as a stop receipt, so every rule that keeps a person's stop in force keeps this one.

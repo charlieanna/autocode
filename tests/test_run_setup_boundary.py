@@ -345,6 +345,8 @@ class RunSetupBoundaryTests(unittest.TestCase):
             "PAUSED_INVALID_OUTPUT",
             "Acceptance verification retry could not finish: The bounded acceptance verification retry is exhausted",
         )
+        self.state["runner"] = {"commit": "older"}
+        self.runtime.util.runner_identity.return_value = {"commit": "current"}
         self.runtime.build_loop.run.side_effect = error
 
         def conclude(state, raised, workspace, *, at):
@@ -353,12 +355,17 @@ class RunSetupBoundaryTests(unittest.TestCase):
             stop.end(state, "The Tester's saved tests could not be verified.", {}, at=at)
             return True
 
-        with patch.object(setup.acceptance_exhaustion, "conclude_pause", side_effect=conclude) as concluded:
+        with (
+            patch.object(util, "runner_identity", self.runtime.util.runner_identity),
+            patch.object(setup.acceptance_exhaustion, "conclude_pause", side_effect=conclude) as concluded,
+        ):
             self.assertEqual(2, self.run_locked())
         concluded.assert_called_once()
         saved = util.read(self.path)
         self.assertEqual("PAUSED_INTERVENTION", saved["status"])
         self.assertEqual("could_not_finish", stop.applied_stop(saved)["outcome"]["result"])
+        self.assertEqual("current", stop.applied_stop(saved)["runner"])
+        self.popen.assert_not_called()
 
     def test_process_error_pauses_as_process_cleanup_not_invalid_output(self):
         # An uncaught capture-helper ProcessError (e.g. SIGTERM killing a git helper mid-build)
