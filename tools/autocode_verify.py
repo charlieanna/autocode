@@ -1885,8 +1885,7 @@ _Run = schedule.RunInputs
 def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit_project):
     """Regression proof with a targeted command: identical tests, base source versus candidate source.
 
-    The proving tests run on the candidate and, where a base tree with the tests exists, on the base; they
-    repeat for stability, run once under the project's coverage tool, and _judge_regression decides.
+    Repeat the tests for stability and measure coverage before _judge_regression decides.
     """
     workspace, base, run_dir, framework, commands = run.workspace, run.base, run.run_dir, run.framework, run.commands
     changes, cases, timeout = run.changes, run.cases, run.timeout
@@ -1974,6 +1973,7 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         and junit_first.reported_absence(on_base or {}, junit_first.family(commands["suite"])),
         known_failures=lambda: _pre_existing(run, on_candidate),
         seam_names=lambda receipt: _seam_names(workspace, base, changes, receipt, roles=run.roles),
+        ruby_imports=lambda receipt: changed_tests.ruby_imports(run, receipt, _read),
         changed_tests=changed_tests.changed_filter(run, _git, first_go=first_go_proved and on_candidate)
         if new_behavior
         else None,

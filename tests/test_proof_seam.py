@@ -15,11 +15,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+import autocode_changed_tests as changed_tests
 import autocode_proof_seam as proof_seam
 import autocode_regression as regression
 import autocode_verify as verify
 
+from tests.test_proof_named_failures import receipt
 from tests.test_verify import Project
 
 STORE = '''import os
@@ -396,6 +399,132 @@ class GoSeamProofTests(unittest.TestCase):
         result = self.verify(GO_BEHAVIOR_TEST)
         self.assertEqual(verify.PASS, result["verdict"], result["failures"] + result["unverified"])
         self.assertEqual(["store::Test_t1_rename_failure_is_returned"], result["fail_to_pass"])
+
+
+class RubyImportTests(unittest.TestCase):
+    def test_unbound_base_output_cannot_prove_a_ruby_import(self):
+        for record in ({"output": "/tmp/log"}, {"execution_root": "/copy"}):
+            with self.subTest(record=record):
+                self.assertEqual({}, changed_tests.ruby_imports(None, record, verify._read))
+
+    def test_load_error_binds_the_importing_test_and_the_exact_added_source(self):
+        project = Project({"site/lib/old.rb": "class Old; end\n"})
+        self.addCleanup(project.close)
+        project.write(
+            {
+                "site/lib/list.rb": "class List; end\n",
+                "site/lib/old.rb": "class Old; def call; end; end\n",
+                "site/spec/list_spec.rb": "require_relative '../lib/list'\n",
+                "site/spec/sibling_spec.rb": "require_relative '../lib/old'\n",
+            }
+        )
+        changes = verify.changed_files(project.root, project.base)
+        run = SimpleNamespace(
+            workspace=project.root,
+            changes=changes,
+            roles=verify.role_inventory.from_git(project.root, project.base, verify.is_test_path, changes=changes),
+            runnable_tests=["site/spec/list_spec.rb", "site/spec/sibling_spec.rb"],
+        )
+        base = {
+            "execution_root": "/copy",
+            "output": "/evidence/base.log",
+            "command": "cd site && bundle exec rspec",
+            "results": {"collection_errors": ["spec/list_spec.rb::[collection]"]},
+        }
+        log = "LoadError:\n  cannot load such file -- /copy/site/lib/list\n# ./spec/list_spec.rb:1:in `require_relative'\n"
+        expected = {"spec/list_spec.rb": "site/lib/list.rb"}
+
+        def observed(output):
+            return changed_tests.ruby_imports(run, base, lambda _: output)
+
+        self.assertEqual(expected, observed(log))
+        self.assertEqual(expected, observed(log.replace("lib/list", "lib/list.rb")))
+        for output in (
+            log.replace("/copy/site/lib/list", "list"),
+            log.replace("/copy/", "/elsewhere/"),
+            log.replace("/lib/list", "/other/list"),
+            log.replace("/lib/list", "/lib/old"),
+            log.replace("/lib/list", "/spec/sibling_spec"),
+            log.replace("list_spec.rb", "sibling_spec.rb"),
+            log.replace("require_relative", "load"),
+            log.replace("LoadError", "SyntaxError"),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual({}, observed(output))
+        base["results"]["collection_errors"].append("spec/sibling_spec.rb::[collection]")
+        unrelated = log.replace("list_spec.rb", "sibling_spec.rb").replace("/copy/site/lib/list", "list")
+        self.assertEqual(expected, observed(log + unrelated))
+        run.runnable_tests = []
+        self.assertEqual({}, observed(log))
+
+    def test_only_passing_examples_in_the_importing_file_can_prove_a_feature(self):
+        imported = "spec/add_spec.rb::Adder adds"
+        old = "spec/add_spec.rb::Adder exists"
+        other = "spec/other_spec.rb::Other works"
+        failures = ["spec/add_spec.rb::[collection]", "spec/other_spec.rb::[collection]"]
+        base = receipt(failed=failures, exit_code=1)
+        base["results"].update(collection_errors=failures, uncollected=failures)
+        for feature, preserve, expected in ((True, False, [imported]), (False, False, []), (True, True, [])):
+            with self.subTest(feature=feature, preserve=preserve):
+                proof, notes = {}, []
+                verify._judge_regression(
+                    receipt(passed=[imported, other, old]),
+                    base,
+                    [],
+                    [],
+                    notes,
+                    proof,
+                    [],
+                    known_failures=set,
+                    new_behavior=feature,
+                    preserve_only=preserve,
+                    compiled_framework="rspec",
+                    base_suite_passed=lambda: [old],
+                    ruby_imports=lambda _: {"spec/add_spec.rb": "lib/add.rb"},
+                )
+                self.assertEqual(expected, proof["fail_to_pass"])
+
+    @unittest.skipUnless(shutil.which("bundle") and shutil.which("rspec"), "Bundler and RSpec required")
+    def test_rspec_does_not_credit_a_sibling_blocked_by_the_importing_spec(self):
+        project = Project(
+            {
+                "Gemfile": "source 'https://rubygems.org'\ngem 'rspec'\n",
+                "spec/old_spec.rb": "RSpec.describe('old') { it('works') { expect(true).to be(true) } }\n",
+            }
+        )
+        self.addCleanup(project.close)
+        project.write(
+            {
+                "lib/search.rb": "class Search; def hits; 2; end; end\n",
+                "spec/search_spec.rb": "require_relative '../lib/search'\n"
+                "RSpec.describe(Search) { it('counts') { expect(Search.new.hits).to eq(2) } }\n",
+                "spec/other_spec.rb": "RSpec.describe('other') { it('works') { expect(true).to be(true) } }\n",
+            }
+        )
+        proof = project.verify(new_behavior=True)
+        self.assertEqual(verify.PASS, proof["verdict"], proof["failures"])
+        self.assertEqual(["spec/search_spec.rb::Search counts"], proof["fail_to_pass"])
+        self.assertIn("lib/search.rb", " ".join(proof["notes"]))
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby runs Minitest")
+    def test_minitest_reports_the_same_missing_source_in_an_inline_ruby_trace(self):
+        project = Project(
+            {
+                "test/old_test.rb": "require 'minitest/autorun'\nclass OldTest < Minitest::Test\n"
+                "  def test_old; assert_equal 2, 1 + 1; end\nend\n"
+            }
+        )
+        self.addCleanup(project.close)
+        project.write(
+            {
+                "lib/search.rb": "class Search; def hits; 2; end; end\n",
+                "test/search_test.rb": "require 'minitest/autorun'\nrequire_relative '../lib/search'\n"
+                "class SearchTest < Minitest::Test\n  def test_hits; assert_equal 2, Search.new.hits; end\nend\n",
+            }
+        )
+        proof = project.verify(new_behavior=True)
+        self.assertEqual(verify.PASS, proof["verdict"], proof["failures"] + proof["unverified"])
+        self.assertEqual(["test/search_test.rb::SearchTest::test_hits"], proof["fail_to_pass"])
 
 
 class SeamNameTests(unittest.TestCase):
