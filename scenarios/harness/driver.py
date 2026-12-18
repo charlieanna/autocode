@@ -150,6 +150,8 @@ REQUIREMENTS_REVIEW = "requirements-review-"
 
 def _question_answer(question: dict) -> str:
     """Do not mistake an explicit absence of a default for a user decision."""
+    if question.get("delegable") is False and not question["id"].startswith(REQUIREMENTS_REVIEW):
+        raise UserAnswerRequired(f"question {question['id']} needs an explicit answer")
     default = question.get("proposed_default")
     no_default = re.compile(
         r"^\s*no\s+(?:proposed\s+|recommended\s+)?default"
@@ -896,6 +898,7 @@ class Driver:
             # calls would answer once and then fail the token check.
             pairs = []
             answers = []
+            approvals = []
             for question in need["questions"] if use_spec else ():
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
                 if review:
@@ -915,13 +918,15 @@ class Driver:
                         pairs.append(f"{question['id']}={said['correction']}")
                     else:
                         answer = _question_answer(question)
-                        self.approvals.append(
+                        approvals.append(
                             {"gate": "approve_requirements", "question_id": question["id"], "answer": answer}
                         )
                         pairs.append(f"{question['id']}={answer}")
                     continue
                 said = person_model.answer(self.person_spec, question, live=self.person_live)
                 self.person_cost_usd += said["cost_usd"]
+                if question.get("delegable") is False and said["basis"] != "spec":
+                    raise UserAnswerRequired(f"question {question['id']} needs an explicit answer")
                 answers.append(
                     {
                         "id": question["id"],
@@ -960,7 +965,7 @@ class Driver:
                         pairs.append(f"{question['id']}={correction}")
                         continue
                     # A spec-first run's confirmation is a gate, like plan approval: not a question to count.
-                    self.approvals.append(
+                    approvals.append(
                         {
                             "gate": "approve_requirements",
                             "question_id": question["id"],
@@ -996,6 +1001,7 @@ class Driver:
             args = [item for pair in pairs for item in ("--answer", pair)]
             if need.get("resolver_token"):
                 args += ["--resolver-token", need["resolver_token"]]
+            self.approvals.extend(approvals)
             self.answers.extend(answers)
             self.call("answer", *args, action=True)
         elif kind == "review":

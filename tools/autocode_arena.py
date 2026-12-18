@@ -333,6 +333,8 @@ _NO_DEFAULT_RE = re.compile(
 
 def _fallback_question_default(question: dict) -> str | None:
     """Return a concrete proposed default or first option without mistaking 'no default' prose."""
+    if question.get("delegable") is False:
+        return None
     default = question.get("proposed_default")
     if isinstance(default, str) and default.strip() and not _NO_DEFAULT_RE.match(default):
         return default
@@ -365,6 +367,8 @@ def _pick_answer(answers: dict, question: dict, *, exact: bool = False) -> str |
             continue
         if key.lower() in prompt_text.lower():
             return val
+    if question.get("delegable") is False:
+        return None
     ans_default = answers.get("default")
     default = ans_default if isinstance(ans_default, str) else mapping.get("default")
     return default if isinstance(default, str) else None

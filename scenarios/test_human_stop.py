@@ -135,6 +135,53 @@ class HumanQuestionStopTests(unittest.TestCase):
         call.assert_called_once_with("answer", "--answer", "Q1=Stop", "--resolver-token", "request-token", action=True)
         self.assertTrue(self.driver.answers[0]["explicit"])
 
+    def test_nondelegable_question_needs_a_script_even_with_an_option_or_default(self):
+        question = {"id": "Q1", "question": "Which runner?", "options": ["Provide a label."], "delegable": False}
+        review = {"id": "requirements-review-1", "proposed_default": "plan", "delegable": False}
+        for default in ("", "build"):
+            with self.subTest(default=default):
+                questions = [review, {**question, "proposed_default": default}]
+                self.assertFalse(questions_answerable(questions, {}))
+                stopped = self.view({"kind": "answer", "questions": questions})
+                with (
+                    patch.object(self.driver, "view", side_effect=[stopped, self.view(None)]),
+                    patch.object(self.driver, "call") as call,
+                ):
+                    self.assertIs(stopped, self.driver.until_stopped())
+                    call.assert_not_called()
+                self.assertEqual(([], []), (self.driver.answers, self.driver.approvals))
+        self.driver.explicit_answers = {"Q1": "build"}
+        with patch.object(self.driver, "call") as call:
+            self.driver.serve({"kind": "answer", "questions": [review, question]})
+        call.assert_called_once_with(
+            "answer", "--answer", "requirements-review-1=plan", "--answer", "Q1=build", action=True
+        )
+        self.assertTrue(self.driver.answers[0]["explicit"])
+
+    def test_a_spec_can_answer_a_nondelegable_question_only_from_the_spec(self):
+        self.driver.person_spec = "Use the registered queue named build."
+        question = {"id": "queue", "question": "Which queue?", "delegable": False}
+        review = {"id": "requirements-review-1", "proposed_default": "plan", "delegable": False}
+        stopped = self.view({"kind": "answer", "questions": [review, question]})
+        for basis in ("default", "default_fallback", "spec"):
+            reply = {"basis": basis, "answer": "build", "cost_usd": 0.0}
+            with (
+                self.subTest(basis=basis),
+                patch("harness.person_model.answer", return_value=reply),
+                patch.object(self.driver, "view", side_effect=[stopped, self.view(None)]),
+                patch.object(self.driver, "call") as call,
+            ):
+                view = self.driver.until_stopped()
+                if basis == "spec":
+                    call.assert_called_once_with(
+                        "answer", "--answer", "requirements-review-1=plan", "--answer", "queue=build", action=True
+                    )
+                    self.assertEqual(1, len(self.driver.approvals))
+                else:
+                    self.assertEqual(([], []), (self.driver.answers, self.driver.approvals))
+                    self.assertIs(stopped, view)
+                    call.assert_not_called()
+
     def test_mixed_unanswerable_batch_returns_the_public_view_without_partial_replies(self):
         need = {
             "kind": "answer",

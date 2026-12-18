@@ -403,12 +403,15 @@ local base commit. It has no upstream remotes, later commits or copied hooks.
 Issue and oracle snapshots remain outside it. The Arena layer never reads
 TaskRun's private `state.json`; status and approvals go through its public API.
 
-By default the attempt stops at the operator's plan gate. For automated benchmark
-runs, explicitly add `--approve-benchmark-plans`; Arena saves the displayed plan
-and approves its exact current token. This is **benchmark automation**, not human
-acceptance. Questions, review criteria, recovery and quota overrides are never
-automatically answered. `--timeout` bounds each TaskRun CLI invocation, not the
-entire experiment; `--oracle-timeout` bounds each independent evaluation.
+By default the attempt stops at the operator's plan gate. With `--approve-benchmark-plans`,
+Arena confirms Requirements, saves the displayed plan and approves its exact current token.
+It records the plan approval as benchmark automation. For ordinary clarifications, Arena
+can take the proposed default or first option. A clarification marked `delegable: false`
+requires a matching ID or topic in `--answers-file`. A catch-all default cannot answer it.
+Permission requests always need exact IDs and the current Resolver token.
+If any question lacks an answer, Arena leaves the entire batch pending.
+
+`--timeout` bounds each TaskRun CLI invocation. `--oracle-timeout` bounds each independent evaluation.
 
 The attempt directory retains status, checks, content identity, the candidate
 patch (including new files), and result JSON. SQLite retains the authoritative
