@@ -362,8 +362,12 @@ def normalize_human_boundary(state: RunState, run_dir):
             )
     # Restore the pending boundary after an acknowledged pause before checking for a correction.
     state.update({"status": "RESOLVER_PENDING", "phase": "RESOLVING"})
-    if disposition == "reject" and not verification_config.command_correction(state):
-        # A rejected proposal can never be published by repeating the same decision.
+    if (
+        disposition == "reject"
+        and proposal["scope"] in ("blocker", "goal_change")
+        and not verification_config.command_correction(state)
+    ):
+        # A refused blocker or goal change cannot proceed. Stale plan requests still need their token checks.
         # Retain it privately. Only the rejection reason goes into the public outcome.
         rejected = state["resolver"]["human_disposition"]
         rejected["proposal"] = state.pop(resolver_human.PRIVATE)

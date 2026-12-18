@@ -179,6 +179,23 @@ class HumanPublicationTests(unittest.TestCase):
         self.assertNotIn("pending_human_response", self.state["resolver"])
         self.assertFalse(self.state["resolver"].get("human_response_resolutions"))
 
+    def test_rejected_stale_plan_requests_do_not_end_the_run(self):
+        self.contract()
+        self.state["goal_contract"]["approval_status"] = "approved"
+        for scope, fields in (
+            ("goal_approval", {"status": "AWAITING_GOAL_APPROVAL"}),
+            ("clarification", {"questions": [self.question]}),
+        ):
+            with self.subTest(scope=scope):
+                state = copy.deepcopy(self.state)
+                proposal = human.queue(state, scope, {"stage": "draft_plan"}, **fields)
+                runner.normalize_human_boundary(state, Path(state["run_dir"]))
+                self.assertEqual("reject", state["resolver"]["human_disposition"]["action"])
+                self.assertIsNone(runner.stop_policy.applied_stop(state))
+                self.assertIsNone(human.current(state))
+                self.assertEqual(proposal, state[human.PRIVATE])
+                self.assertEqual(self.state["goal_contract"], state["goal_contract"])
+
     def test_rejected_question_ends_once_with_the_original_reason(self):
         run = Path(self.state["run_dir"])
         for scope, question in (
