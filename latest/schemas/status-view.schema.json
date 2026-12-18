@@ -136,6 +136,7 @@
                   "why": {"type": ["string", "null"]},
                   "options": {"type": ["array", "null"], "items": {"type": "string"}},
                   "proposed_default": {"type": ["string", "null"]},
+                  "delegable": {"type": "boolean", "description": "When false, this question requires an explicit decision. Older questions may omit this field."},
                   "allow_custom": {"type": "boolean", "description": "True when custom free-text is accepted via --answer ID=TEXT beyond the offered options (#3650); false for strict operational, route, effort, scope and rewording choices."}
                 }
               }

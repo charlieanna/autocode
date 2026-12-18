@@ -1896,7 +1896,7 @@
 
 
 <h1 id="task-run-interface">Task-run interface<a class="headerlink" href="#task-run-interface" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/d8aeae93403a853eb4efbae51cf92d5d02d09c8f/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/abe01c801e7335dd06aedb5e1f821063aba25567/README.md">← Back to README</a></p>
 <p>How a program drives one AutoCode task run: start it, read where it stands,
 answer what it asks, and let it continue. This is the only supported way for
 code outside the runner (the scenario harness, <code>autocode issue</code>, the
@@ -2279,8 +2279,8 @@ it from <code>view.workspace</code>. The message follows the first approved plan
 point the run writes files: a chat that only talks (a greeting, a question, a
 review) says nothing about folders. It names the selected folder; a private scratch
 project's own path stays in <code>view.workspace</code>.</p>
-<p>This example accepts the displayed plan and chooses question defaults or the first
-listed option. An interactive client should collect the person’s answer instead,
+<p>This example accepts the displayed plan and uses defaults for questions marked
+delegable. An interactive client should collect the person’s answer instead,
 using the token from the view they saw. Operational recovery needs a separate decision.</p>
 <pre><code class="language-python">from autocode_cli.autocode_taskrun import TaskRun, TaskRunError
 
@@ -2298,9 +2298,9 @@ while not view[&quot;done&quot;]:
         # One question per pass: an answer consumes the request, and the questions
         # left come back in the returned view under a new resolver_token.
         question = need[&quot;questions&quot;][0]
-        # Decision questions may have no default; choose among their options.
-        view = run.answer(question[&quot;id&quot;], question[&quot;proposed_default&quot;] or question[&quot;options&quot;][0],
-                          resolver_token=need.get(&quot;resolver_token&quot;))
+        if not question.get(&quot;delegable&quot;) or not question.get(&quot;proposed_default&quot;):
+            break
+        view = run.answer(question[&quot;id&quot;], question[&quot;proposed_default&quot;], resolver_token=need.get(&quot;resolver_token&quot;))
     elif need[&quot;kind&quot;] == &quot;continue&quot;:
         view = run.advance_until_input()
     else:
@@ -3324,7 +3324,7 @@ attempts' elapsed over the deliveries). An early stop therefore never counts as 
 <h2 id="canonical-completion-evidence">Canonical completion evidence<a class="headerlink" href="#canonical-completion-evidence" title="Permanent link">&para;</a></h2>
 <p>Every newly completed task publishes <code>evidence.json</code> and <code>evidence.md</code> beside
 its <code>state.json</code>. The version 1 JSON schema is
-<a href="https://github.com/charlieanna/autocode/blob/d8aeae93403a853eb4efbae51cf92d5d02d09c8f/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
+<a href="https://github.com/charlieanna/autocode/blob/abe01c801e7335dd06aedb5e1f821063aba25567/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
 Markdown is rendered deterministically from that document. The report records
 the approved plan, checked source snapshot, criterion results, independent
 commands and their exit codes, artifact paths and hashes, roles/models and
@@ -3587,7 +3587,10 @@ after checking that the request lists the question. When a person chose the
 answer, pass the token of the view they saw, so it cannot apply to a request
 they never saw. When multiple questions are open, <code>next_command</code> emits one
 <code>--answer ID=ANSWER</code> slot per pending question so clients and <code>TaskRun.answer_many()</code>
-submit the batch in one invocation (#3650). Each projected question carries boolean
+submit the batch in one invocation (#3650). When a question declares <code>delegable</code>,
+the view keeps that boolean. A value of <code>false</code> requires an explicit decision even
+when the question suggests a default. Older questions may omit the field.
+Each projected question carries boolean
 <code>allow_custom</code>: product and assumption clarifications set <code>allow_custom: true</code> and
 accept custom free-text directly through <code>--answer ID=TEXT</code> without wiping sibling
 pending questions, while operational, route, effort, scope and rewording questions
@@ -4203,7 +4206,7 @@ blocking finding. Identical failures only support that exemption when the cited
 file and line range are verified unchanged in the actual applied scratch source;
 changed, unknown and out-of-range locations retain the blocker. Legacy findings
 and reviews without an explicit patch retain blocking behavior. This attribution
-applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/d8aeae93403a853eb4efbae51cf92d5d02d09c8f/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
+applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/abe01c801e7335dd06aedb5e1f821063aba25567/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
 <p><code>proof_stability</code> is the proving tests' repeats: <code>repeats</code>, <code>unstable</code> (each
 test, which side, its kind and the run outcomes), <code>unrepeated</code>, <code>next_step</code> when
 a test disagreed, and <code>note</code>; <code>null</code> when the proof did not repeat tests.
@@ -4967,7 +4970,7 @@ run is waiting for:</p>
 <tr>
 <td><code>answer</code></td>
 <td>answers to clarifying questions or a decision</td>
-<td><code>questions</code> (id, question, why, options, proposed_default, allow_custom), <code>request_kind</code>; for a question Resolver published, also <code>resolver_request_id</code>, <code>resolver_token</code> and <code>resolver_scope</code>; with <code>resolver_scope</code> <code>blocker</code> or <code>operational_exhaustion</code> (and no <code>route</code>), <code>action</code> is the response command; when <code>pause_origin</code> is <code>PAUSED_NO_PROGRESS</code> because a repeated incident was held, also <code>retry_action</code> (<code>--resume-paused --retry-failed-stage</code>), the one scoped retry the hold admits after inspection</td>
+<td><code>questions</code> (id, question, why, options, proposed_default, allow_custom, optional delegable), <code>request_kind</code>; for a question Resolver published, also <code>resolver_request_id</code>, <code>resolver_token</code> and <code>resolver_scope</code>; with <code>resolver_scope</code> <code>blocker</code> or <code>operational_exhaustion</code> (and no <code>route</code>), <code>action</code> is the response command; when <code>pause_origin</code> is <code>PAUSED_NO_PROGRESS</code> because a repeated incident was held, also <code>retry_action</code> (<code>--resume-paused --retry-failed-stage</code>), the one scoped retry the hold admits after inspection</td>
 <td>Answer, with the current <code>resolver_token</code> (<code>next_command</code> lists every open <code>--answer ID=ANSWER</code>); remaining questions return under a new token. A question with <code>options</code> accepts free text when <code>allow_custom</code> is <code>true</code>, and otherwise takes one of those labels or its <code>proposed_default</code>. A <code>blocker</code> or <code>operational_exhaustion</code> request refuses <code>--answer</code> and takes <code>action</code> (<code>respond_operational()</code>), or, after inspection, <code>retry_action</code> (<code>retry_failed_stage()</code>)</td>
 </tr>
 <tr>
