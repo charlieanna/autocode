@@ -534,6 +534,47 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertEqual("prepared", util.read(self.run / "git-delivery.json")["phase"])
         self.assertFalse((self.root / ".git/index.lock").exists())
 
+    def _seed_editor_settings(self):
+        (self.root / "app.py").write_text("old\n")
+        (self.root / "test_app.py").unlink()
+        settings = self.root / ".vscode"
+        settings.mkdir()
+        (settings / "settings.json").write_text("shared settings\n")
+        (settings / "launch.json").write_text("shared launch\n")
+        (settings / "keybindings.json").write_text("shared keybindings\n")
+        (settings / "launch.json").chmod(0o755)
+        self.git("add", ".vscode")
+        self.git("commit", "-qm", "Track editor settings")
+        self.parent = self.git("rev-parse", "HEAD")
+        self.state["base_commit"] = self.parent
+        (self.root / "app.py").write_text("new\n")
+        (self.root / "test_app.py").write_text("tests\n")
+        return settings
+
+    def test_delivery_retains_tracked_editor_settings_at_parent_bytes(self):
+        settings = self._seed_editor_settings()
+        (settings / "settings.json").write_text("local edit\n")
+        (settings / "keybindings.json").unlink()
+        (settings / "extensions.json").write_text("local only\n")
+        editor_tree = self.git("ls-tree", "-r", self.parent, "--", ".vscode")
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        self.assertEqual(editor_tree, self.git("ls-tree", "-r", "HEAD", "--", ".vscode"))
+        self.assertEqual("app.py\ntest_app.py", self.git("diff", "--name-only", self.parent, "HEAD"))
+        self.assertEqual("local edit\n", (settings / "settings.json").read_text())
+        self.assertFalse((settings / "keybindings.json").exists())
+        self.assertEqual("local only\n", (settings / "extensions.json").read_text())
+
+    def test_delivery_refuses_a_staged_editor_settings_change(self):
+        settings = self._seed_editor_settings()
+        (settings / "settings.json").write_text("staged edit\n")
+        self.git("add", ".vscode/settings.json")
+        index = (self.root / ".git/index").read_bytes()
+        with self.assertRaisesRegex(ValueError, "Staged work must be reconciled"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        self.assertEqual(index, (self.root / ".git/index").read_bytes())
+        self.assertEqual(self.parent, self.git("rev-parse", "HEAD"))
+
     def test_tracked_bytecode_caches_are_not_unapproved_delivery_changes(self):
         # A repository that ever committed __pycache__ files (the live bugfix fixture did) must
         # not have them counted as out-of-scope source changes: the inventory treats bytecode

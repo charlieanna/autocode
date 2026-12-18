@@ -106,10 +106,10 @@ def _read_blob_identity(output, oid, mode):
     )
 
 
-def tree_files(workspace, revision):
+def tree_files(workspace, revision, *, paths=()):
     """Compare actual blobs, modes and links through one streamed Git batch."""
     entries = []
-    for entry in git(workspace, "ls-tree", "-rz", revision).split(b"\0"):
+    for entry in git(workspace, "--literal-pathspecs", "ls-tree", "-rz", revision, "--", *paths).split(b"\0"):
         if not entry:
             continue
         meta, name = entry.split(b"\t", 1)
