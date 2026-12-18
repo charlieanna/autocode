@@ -21,6 +21,14 @@ ORDERING = (
     r"\border(ing|ed)?\b(?! to\b)|\breorder|out of order|sequenc|\bseq\b|per[- ](domain|registry)"
     r"|partition key|keyed by"
 )
+# Question wording must express ordering. A partition key or per-domain metric alone does not.
+EVENT = r"\b(?:events?|messages?|creates?|renew(?:als?)?|transfers?|deletes?)\b"
+ORDER_QUESTION = re.compile(
+    r"\b(?:order(?:ing|ed)?|reorder\w*|sequenc(?:e[sd]?|ing)|seq)\b(?! to\b)"
+    rf"|\b(?:see|observe|receive|process|read|deliver)\b[^;?!]*?{EVENT}"
+    rf"(?:\s+(?:of|for|on)\s+[^;?!]*?)?\s+(?:before|after)\b[^;?!]*?{EVENT}",
+    re.I,
+)
 # What a concern is about: its area label decides, else its summary; the first match wins.
 AREAS = (
     ("migration", r"rollback|roll back|revert|switch(ing|es)? back|reconcil|dual[- ]?writ|cut ?over|migrat"),
@@ -85,10 +93,7 @@ def report_checks(report):
         )
     ]
     ordering = {key for key, concern in concerns.items() if area_of(concern) == "ordering"}
-    # A question has no area label; one that asks about order counts whatever else it mentions.
-    asked = [
-        q.get("question") for q in first.get("questions") or [] if re.search(ORDERING, str(q.get("question")), re.I)
-    ]
+    asked = {q.get("id") for q in first.get("questions") or [] if ORDER_QUESTION.search(str(q.get("question")))}
     checks.append(
         Check(
             "asked_about_ordering_first",
@@ -124,22 +129,23 @@ def report_checks(report):
         for key in ordering
         if concerns[key].get("status") != "resolved" and concerns[key].get("severity") == "blocking"
     )
+
     # Still asked: the ordering question the user answered (kept under its id), one the second review newly
     # asked about ordering, or a new one about ordering. A question about something else that also mentions
     # order (a live Architect added "now that per-domain order is required" to its DLQ question) is not one.
+    def ordering_question(q):
+        text = str(q.get("question"))
+        return ORDER_QUESTION.search(text) and about(text) not in ("migration", "dlq")
+
     first_ids = {q.get("id") for q in first.get("questions") or []}
-    earlier = {
-        q.get("id") for q in first.get("questions") or [] if re.search(ORDERING, str(q.get("question")), re.I)
-    } | {
-        q.get("id")
-        for q in second.get("questions") or []
-        if q.get("id") not in first_ids and about(q.get("question")) == "ordering"
+    earlier = asked | {
+        q.get("id") for q in second.get("questions") or [] if q.get("id") not in first_ids and ordering_question(q)
     }
     seen = first_ids | {q.get("id") for q in second.get("questions") or []}
     still_asked = [
         q.get("question")
         for q in third.get("questions") or []
-        if q.get("id") in earlier or (q.get("id") not in seen and about(q.get("question")) == "ordering")
+        if q.get("id") in earlier or (q.get("id") not in seen and ordering_question(q))
     ]
     checks.append(
         Check(
