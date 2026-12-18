@@ -23,8 +23,8 @@ import autocode_git_delivery as delivery
 import autocode_git_reconcile as reconcile
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as goals
+import autocode_project_delivery as project_delivery
 import autocode_regression as regression
-import autocode_runner_files as runner_files
 import autocode_scratch_preparation as preparation
 import autocode_source_scope as scope
 import autocode_util as util
@@ -1050,14 +1050,14 @@ class AtomicDeliveryTests(unittest.TestCase):
     def test_local_only_for_proof_requires_approved_delivery_and_unchanged_provenance(self):
         report, original = self._complete_first_turn_review("reports/findings.txt")
         self._start_second_turn_fix()
-        self.assertEqual(["reports/findings.txt"], runner_files.verification_excludes(self.state, self.root))
+        self.assertEqual(["reports/findings.txt"], project_delivery.verification_excludes(self.state, self.root))
         report.write_bytes(original + b"changed")
-        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+        self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
         report.write_bytes(original)
         self.revised(git_delivery=None)
-        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+        self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
         self.state["goal_contract"]["body"] = "invalid"
-        self.assertEqual([], runner_files.verification_excludes(self.state, self.root))
+        self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
 
     def test_delivery_inventory_excludes_only_the_local_overlays(self):
         old = (self.root / "app.py").read_bytes()

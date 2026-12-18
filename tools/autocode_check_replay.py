@@ -65,10 +65,10 @@ try:
     from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as command_receipt
     from . import autocode_missing_prerequisite as missing_prerequisite
+    from . import autocode_project_delivery as project_delivery
     from . import autocode_protected_oracles as protected_oracles
     from . import autocode_risk_evidence as risk_evidence
     from . import autocode_run_status as run_status
-    from . import autocode_runner_files as runner_files
     from . import autocode_source_binding as source_binding
     from . import autocode_test_quality as test_quality
     from . import autocode_util as util
@@ -83,10 +83,10 @@ except ImportError:
     import autocode_check_outcome as check_outcome
     import autocode_command_receipt as command_receipt
     import autocode_missing_prerequisite as missing_prerequisite
+    import autocode_project_delivery as project_delivery
     import autocode_protected_oracles as protected_oracles
     import autocode_risk_evidence as risk_evidence
     import autocode_run_status as run_status
-    import autocode_runner_files as runner_files
     import autocode_source_binding as source_binding
     import autocode_test_quality as test_quality
     import autocode_util as util
@@ -277,7 +277,7 @@ def probe(
     base's, as it is in the replay. The failure is ``{"what", "tail"}``; nothing is saved as validation evidence.
     """
     selected = source_scope.paths(state or {})
-    if local_only := runner_files.verification_excludes(state or {}, workspace):
+    if local_only := project_delivery.verification_excludes(state or {}, workspace):
         scratch_run = partial(scratch_run, local_only=local_only)
     if selected:
         scratch_run = partial(scratch_run, source_paths=selected)
@@ -359,7 +359,7 @@ def replay(
         return recorded_checks.replay(selected_checks, approved_state, workspace, record)
     state = cast("RunState", approved_state or {})
     selected = source_scope.paths(state)
-    local_only = runner_files.verification_excludes(state, workspace)
+    local_only = project_delivery.verification_excludes(state, workspace)
     if local_only:
         scratch_run = partial(scratch_run, local_only=local_only)
     if selected:

@@ -94,6 +94,7 @@ try:
     from . import autocode_plan_command_roles as plan_roles
     from . import autocode_plan_environment as plan_environment
     from . import autocode_plan_proof_command as plan_command
+    from . import autocode_project_delivery as project_delivery
     from . import autocode_project_suite_health as project_suite_health
     from . import autocode_proof_findings as proof_findings
     from . import autocode_proof_infrastructure as proof_infrastructure
@@ -104,7 +105,6 @@ try:
     from . import autocode_roles as roles
     from . import autocode_run_base as run_base
     from . import autocode_runner_check as runner_check
-    from . import autocode_runner_files as runner_files
     from . import autocode_scratch_location as scratch_location
     from . import autocode_status as status
     from . import autocode_test_cases as test_cases
@@ -150,6 +150,7 @@ except ImportError:
     import autocode_plan_command_roles as plan_roles
     import autocode_plan_environment as plan_environment
     import autocode_plan_proof_command as plan_command
+    import autocode_project_delivery as project_delivery
     import autocode_project_suite_health as project_suite_health
     import autocode_proof_findings as proof_findings
     import autocode_proof_infrastructure as proof_infrastructure
@@ -160,7 +161,6 @@ except ImportError:
     import autocode_roles as roles
     import autocode_run_base as run_base
     import autocode_runner_check as runner_check
-    import autocode_runner_files as runner_files
     import autocode_scratch_location as scratch_location
     import autocode_status as status
     import autocode_test_cases as test_cases
@@ -1353,7 +1353,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         if base
         else {"reuse_supported": False}
     )
-    local_only = runner_files.verification_excludes(state, workspace)
+    local_only = project_delivery.verification_excludes(state, workspace)
     execution_context = {
         **({"local_only": local_only} if local_only else {}),
         "changed_code_policy": changed_code.VERSION,
@@ -2965,7 +2965,7 @@ def _review_needs_proof(state: RunState, workspace):
         or saved.get("source_revision") != current
         or context.get("contract_identity") != util.digest(state.get("goal_contract"))
         or context.get("cases_identity") != util.digest(cases(state))
-        or context.get("local_only", []) != runner_files.verification_excludes(state, workspace)
+        or context.get("local_only", []) != project_delivery.verification_excludes(state, workspace)
         or bool(context.get("preserve_only")) != preserve_only(state)
     ):
         return True
@@ -3010,7 +3010,7 @@ def complete(state: RunState, current_revision, *, all_due=False, require_change
             proof, ((state.get("settings") or {}).get("protected_tests") or {}).get("binding_hash")
         )
         or (proof.get("execution_context") or {}).get("local_only", [])
-        != runner_files.verification_excludes(state, state.get("workspace"))
+        != project_delivery.verification_excludes(state, state.get("workspace"))
     ):
         return False
     try:

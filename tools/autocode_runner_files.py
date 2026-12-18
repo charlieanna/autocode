@@ -440,11 +440,3 @@ def local_only(state: RunState, workspace, approved_paths) -> set[str]:
     """Authenticated unchanged runner/prior-review files outside ``approved_paths`` to keep local."""
     _, unchanged = runner_files(state, workspace)
     return {name for name in unchanged if not _in_scope(name, approved_paths)}
-
-
-def verification_excludes(state: RunState, workspace) -> list[str]:
-    """Local overlays omitted by the approved atomic commit, sorted for receipt binding."""
-    paths = source_scope.paths(state)
-    if not paths or not cast(dict, state["goal_contract"])["body"].get("git_delivery"):
-        return []
-    return sorted(local_only(state, workspace, paths))

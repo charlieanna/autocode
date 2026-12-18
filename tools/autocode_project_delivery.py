@@ -40,10 +40,12 @@ from pathlib import Path
 
 try:
     from . import autocode_scratch_projects as scratch_projects
+    from . import autocode_source_scope as source_scope
     from . import autocode_util as util
     from . import autocode_worktrees as worktrees
 except ImportError:
     import autocode_scratch_projects as scratch_projects
+    import autocode_source_scope as source_scope
     import autocode_util as util
     import autocode_worktrees as worktrees
 
@@ -77,6 +79,18 @@ def _selected(state: RunState, workspace) -> Path | None:
     if Path(project) != Path(workspace).resolve() or not scratch_projects.is_scratch(selected, project):
         return None
     return Path(selected)
+
+
+def verification_excludes(state: RunState, workspace) -> list[str]:
+    """Bind verification to the reports that delivery leaves local. In-place edits keep their files."""
+    if not workspace or not source_scope.paths(state):
+        return []
+    local = worktrees.local_excludes(workspace, state=state)
+    if not local:
+        return []
+    atomic = (state.get("goal_contract") or {})["body"].get("git_delivery")
+    scratch = (state.get("workflow") or {}).get("kind", "build") in DELIVERING and _selected(state, workspace)
+    return sorted(local) if atomic or scratch or worktrees._task_branch(workspace, state=state) else []
 
 
 def name(text: str) -> str:
