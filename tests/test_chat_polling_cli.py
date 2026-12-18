@@ -266,7 +266,10 @@ with (root / 'commands.jsonl').open('a') as out:
     out.write(json.dumps(sys.argv[1:]) + '\\n')
 if '--status' not in sys.argv:
     sys.exit('No action was offered to this viewer')
-phase = (root / 'phase').read_text() if (root / 'phase').exists() else 'waiting'
+# Separate markers keep every poll on a complete phase, even during an external resume.
+phase = 'running' if (root / 'running').exists() else 'waiting'
+if (root / 'done').exists():
+    phase = 'done'
 view = {'workspace': str(root), 'run_dir': str(root / 'saved-run'), 'done': phase == 'done'}
 if phase == 'waiting':
     view.update(status='PAUSED_JOB', needs={'kind': 'answer', 'questions': [{'id':'route-tester', 'question':'Choose the recovery model'}], 'route': {'question_id':'route-tester', 'role':'tester', 'job':'Tester', 'cause':'timeout', 'stopped_model':'kept-model'}}, next_command='autocode --answer route-tester=MODEL')
@@ -304,7 +307,7 @@ raise SystemExit(result)
             screen.wait_for("? Which model should the Tester continue on?", timeout=15)
             screen.type("unsent draft")
             screen.wait_for(lambda shown: "unsent draft" in shown and "? Which model" in shown, timeout=10)
-            (root / "phase").write_text("running")
+            (root / "running").touch()
             shown = screen.wait_for(
                 lambda shown: (
                     "RUNNING" in shown
@@ -316,7 +319,7 @@ raise SystemExit(result)
                 what="working view without the retired model question",
             )
             self.assertNotIn("? Which model", shown)
-            (root / "phase").write_text("done")
+            (root / "done").touch()
             self.assertEqual(0, screen.exit_status(timeout=15))
             import json
 
