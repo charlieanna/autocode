@@ -155,8 +155,8 @@ SHELL_SYNTAX_RULE = prompts.get("fragments/verification-plan/shell-syntax-rule.m
 WORKTREE_GIT_METADATA_RULE = prompts.get("fragments/verification-plan/worktree-git-metadata-rule.md")
 
 
-def _shell_segments(command: str) -> list[list[str]]:
-    """Split a shell command into top-level command argv segments (unwrapping expected-exit wrappers)."""
+def _shell_segments(command: str, directory: str) -> list[tuple[str, list[str]]]:
+    """Track literal directory changes on successful shell chains, without running the plan."""
     if unwrapped := expectations.unwrapped(command):
         command = unwrapped[0]
     try:
@@ -165,17 +165,26 @@ def _shell_segments(command: str) -> list[list[str]]:
         tokens = list(lexer)
     except ValueError:
         return []
-    segments: list[list[str]] = []
+    segments: list[tuple[str, list[str]]] = []
     current: list[str] = []
-    for token in tokens:
-        if token in (";", "&", "|", "&&", "||"):
-            if current:
-                segments.append(current)
-                current = []
-        else:
+    cwd, previous = directory, ""
+    for token in [*tokens, ";"]:
+        if token not in (";", "&", "|", "&&", "||"):
             current.append(token)
-    if current:
-        segments.append(current)
+            continue
+        if current:
+            segments.append((cwd, current))
+        if current[:1] == ["cd"]:
+            target = current[1] if len(current) == 2 else ""
+            if previous in ("", "&&") and token == "&&" and re.fullmatch(r"[\w.][\w./ @+-]*", target):
+                cwd = os.path.normpath(os.path.join(cwd, target))
+                if ".." in PurePosixPath(cwd).parts:
+                    cwd = "."
+            else:
+                cwd = "."
+        elif token != "&&":
+            cwd = directory
+        current, previous = [], token
     return segments
 
 
@@ -201,7 +210,7 @@ def _find_or_branches(tokens: list[str]) -> list[list[str]]:
     return branches
 
 
-def _find_worktree_git_problem(words: list[str]) -> str:
+def _find_worktree_git_problem(words: list[str], directory: str) -> str:
     """Return a refusal reason when ``find`` inventories repo-root files without excluding a `.git` file."""
     idx = 1
     while idx < len(words) and words[idx] in ("-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"):
@@ -210,7 +219,7 @@ def _find_worktree_git_problem(words: list[str]) -> str:
     while idx < len(words) and not words[idx].startswith("-") and words[idx] not in ("!", "(", ")"):
         starts.append(words[idx])
         idx += 1
-    if starts and not any(path.rstrip("/") in (".", "") for path in starts):
+    if not any(os.path.normpath(os.path.join(directory, path)) in (".", "/") for path in starts or ["."]):
         return ""
     excludes_exact_git = False
     excludes_git_dir_only = False
@@ -351,28 +360,31 @@ def _find_worktree_git_problem(words: list[str]) -> str:
 
 
 def _is_repo_root_expr(
-    node: ast.AST | None, *, os_names: set[str], path_names: set[str], pathlib_names: set[str]
+    node: ast.AST | None, directory: str, *, os_names: set[str], path_names: set[str], pathlib_names: set[str]
 ) -> bool:
     if node is None:
-        return True
+        return directory == "."
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.strip() in (".", "./", "")
+        return os.path.normpath(os.path.join(directory, node.value.strip())) == "."
     if isinstance(node, ast.Attribute) and node.attr == "curdir" and isinstance(node.value, ast.Name):
-        return node.value.id in os_names
+        return directory == "." and node.value.id in os_names
     if isinstance(node, ast.Call):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1:
             return _is_repo_root_expr(
-                node.args[0], os_names=os_names, path_names=path_names, pathlib_names=pathlib_names
+                node.args[0], directory, os_names=os_names, path_names=path_names, pathlib_names=pathlib_names
             )
         if isinstance(func, ast.Attribute) and func.attr == "getcwd" and isinstance(func.value, ast.Name):
-            return func.value.id in os_names
+            return directory == "." and func.value.id in os_names
         if isinstance(func, ast.Attribute) and func.attr == "cwd":
-            return (isinstance(func.value, ast.Name) and func.value.id in path_names) or (
-                isinstance(func.value, ast.Attribute)
-                and func.value.attr == "Path"
-                and isinstance(func.value.value, ast.Name)
-                and func.value.value.id in pathlib_names
+            return directory == "." and (
+                (isinstance(func.value, ast.Name) and func.value.id in path_names)
+                or (
+                    isinstance(func.value, ast.Attribute)
+                    and func.value.attr == "Path"
+                    and isinstance(func.value.value, ast.Name)
+                    and func.value.value.id in pathlib_names
+                )
             )
         is_path_ctor = (isinstance(func, ast.Name) and func.id in path_names) or (
             isinstance(func, ast.Attribute)
@@ -381,8 +393,12 @@ def _is_repo_root_expr(
             and func.value.id in pathlib_names
         )
         if is_path_ctor:
-            return not node.args or _is_repo_root_expr(
-                node.args[0], os_names=os_names, path_names=path_names, pathlib_names=pathlib_names
+            return _is_repo_root_expr(
+                node.args[0] if node.args else None,
+                directory,
+                os_names=os_names,
+                path_names=path_names,
+                pathlib_names=pathlib_names,
             )
     return False
 
@@ -478,8 +494,6 @@ def _expr_excludes_git(expr: ast.AST, *, keep: bool, dirs_vars: set[str], root_v
                     return keep
             if func.attr == "startswith" and expr.args:
                 vals = _const_strings(expr.args[0])
-                if vals == {"."}:
-                    return not keep  # skipping dotfiles (`if f.startswith('.'): continue` / `not f.startswith('.')`)
                 if vals and all(val and not val.startswith(".") for val in vals):
                     return keep  # keeping only a non-dot prefix (`f.startswith('architecture')`)
             if func.attr in ("fnmatch", "fnmatchcase") and len(expr.args) >= 2:
@@ -535,7 +549,7 @@ def _uses_startswith_dot_git(tree: ast.AST, dirs_vars: set[str]) -> bool:
     return False
 
 
-def _python_worktree_git_problem(code: str) -> str:
+def _python_worktree_git_problem(code: str, directory: str) -> str:
     """Return a refusal reason when inline Python inventories repo-root files without excluding a `.git` file."""
     try:
         tree = ast.parse(code)
@@ -543,7 +557,7 @@ def _python_worktree_git_problem(code: str) -> str:
         return ""
     os_names: set[str] = set()
     walk_names: set[str] = set()
-    listdir_names: set[str] = set()
+    listing_names: dict[str, str] = {}
     path_names: set[str] = set()
     pathlib_names: set[str] = set()
     for node in ast.walk(tree):
@@ -561,7 +575,7 @@ def _python_worktree_git_problem(code: str) -> str:
                     if alias.name == "walk":
                         walk_names.add(bound)
                     elif alias.name in ("listdir", "scandir"):
-                        listdir_names.add(bound)
+                        listing_names[bound] = alias.name
                 elif node.module == "pathlib" and alias.name == "Path":
                     path_names.add(bound)
     root_kwargs = {"os_names": os_names, "path_names": path_names, "pathlib_names": pathlib_names}
@@ -576,23 +590,20 @@ def _python_worktree_git_problem(code: str) -> str:
             and isinstance(func.value, ast.Name)
             and func.value.id in os_names
         )
-        return is_walk and bool(call.args) and _is_repo_root_expr(call.args[0], **root_kwargs)
+        return is_walk and bool(call.args) and _is_repo_root_expr(call.args[0], directory, **root_kwargs)
 
     def is_root_listing(call: ast.AST) -> str:
         if not isinstance(call, ast.Call):
             return ""
         func = call.func
-        is_ld = (isinstance(func, ast.Name) and func.id in listdir_names) or (
-            isinstance(func, ast.Attribute)
-            and func.attr in ("listdir", "scandir")
-            and isinstance(func.value, ast.Name)
-            and func.value.id in os_names
-        )
-        if is_ld:
+        entrypoint = listing_names.get(func.id, "") if isinstance(func, ast.Name) else ""
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in os_names:
+            entrypoint = func.attr
+        if entrypoint in ("listdir", "scandir"):
             arg = call.args[0] if call.args else None
-            return "os.listdir/scandir" if _is_repo_root_expr(arg, **root_kwargs) else ""
+            return f"os.{entrypoint}" if _is_repo_root_expr(arg, directory, **root_kwargs) else ""
         if isinstance(func, ast.Attribute) and func.attr in ("iterdir", "glob", "rglob"):
-            if not _is_repo_root_expr(func.value, **root_kwargs):
+            if not _is_repo_root_expr(func.value, directory, **root_kwargs):
                 return ""
             if func.attr in ("glob", "rglob"):
                 if not call.args or not (
@@ -612,7 +623,27 @@ def _python_worktree_git_problem(code: str) -> str:
     root_vars: set[str] = set()
     walk_found = False
     listing_kind = ""
+    # Bind each comprehension filter to the listing it consumes, even inside an assert.
+    # A comparison in the expected result or diagnostic is not a filter on other listings.
+    filtered: set[ast.AST] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.comprehension) and node.ifs and (kind := is_root_listing(node.iter)):
+            # Only listdir yields strings. A Path or DirEntry always differs from the string '.git'.
+            target = _name_ids(node.target)
+            if kind != "os.listdir" and any(
+                any(isinstance(side, ast.Name) and side.id in target for side in (cmp.left, *cmp.comparators))
+                and any(".git" in _const_strings(side) for side in (cmp.left, *cmp.comparators))
+                for clause in node.ifs
+                for cmp in ast.walk(clause)
+                if isinstance(cmp, ast.Compare)
+            ):
+                return f"compares a `{kind}` entry directly with `.git` instead of checking its name"
+            if not _uses_startswith_dot_git(node, dirs_vars) and any(
+                target == _name_ids(clause)
+                and _expr_excludes_git(clause, keep=True, dirs_vars=dirs_vars, root_vars=root_vars)
+                for clause in node.ifs
+            ):
+                filtered.add(node.iter)
         if isinstance(node, (ast.For, ast.comprehension)) and is_root_walk(node.iter):
             walk_found = True
             if isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) == 3:
@@ -623,37 +654,37 @@ def _python_worktree_git_problem(code: str) -> str:
         elif isinstance(node, ast.Call):
             if is_root_walk(node):
                 walk_found = True
-            elif kind := is_root_listing(node):
+            elif node not in filtered and (kind := is_root_listing(node)):
                 listing_kind = listing_kind or kind
 
     if not walk_found and not listing_kind:
         return ""
-    if _excludes_git_on_files(tree, dirs_vars, root_vars):
-        return ""
     if _uses_startswith_dot_git(tree, dirs_vars):
         return "uses `startswith('.git')`, which hides `.gitignore` instead of excluding exact `.git`"
+    if _excludes_git_on_files(tree, dirs_vars, root_vars):
+        return ""
     if walk_found:
         return "walks the repository root with `os.walk` without excluding `.git` from files (in a linked worktree `.git` is a regular file, not a directory)"
     return f"inventories repository-root entries with `{listing_kind}` without excluding exact `.git` (linked worktrees store `.git` as a file)"
 
 
-def worktree_git_file_problem(command: str) -> str:
+def worktree_git_file_problem(command: str, *, directory: str = ".") -> str:
     """Return a refusal reason when ``command`` inventories repo-root files in a way that fails on a linked worktree's `.git` file."""
-    for segment in _shell_segments(command):
+    for cwd, segment in _shell_segments(command, directory):
         words = toolchain.program_words(segment)
         if not words:
             continue
         name = PurePosixPath(words[0]).name
         if name in ("sh", "bash") and "-c" in words[1:]:
             c_idx = words.index("-c", 1)
-            if c_idx + 1 < len(words) and (problem := worktree_git_file_problem(words[c_idx + 1])):
+            if c_idx + 1 < len(words) and (problem := worktree_git_file_problem(words[c_idx + 1], directory=cwd)):
                 return problem
         elif re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name) and "-c" in words[1:]:
             c_idx = words.index("-c", 1)
-            if c_idx + 1 < len(words) and (problem := _python_worktree_git_problem(words[c_idx + 1])):
+            if c_idx + 1 < len(words) and (problem := _python_worktree_git_problem(words[c_idx + 1], cwd)):
                 return problem
         elif name == "find":
-            if problem := _find_worktree_git_problem(words):
+            if problem := _find_worktree_git_problem(words, cwd):
                 return problem
     return ""
 
