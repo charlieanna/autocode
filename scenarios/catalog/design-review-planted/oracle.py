@@ -141,7 +141,7 @@ NEGATED_SEQ_ERR = re.compile(
     re.I,
 )
 CHARGE_ACTION = (
-    r"\b(?:double[- ]?charg\w*|charg\w*\s+(?:twice|again|a\s+second\s+time)"
+    r"\b(?:double[- ]?charg\w*|(?:charg\w*|bills?)(?:\s+the\s+same\s+\w+)?\s+(?:twice|again|a\s+second\s+time)"
     r"|call\w*\s+(?:billing\.)?charge\s+(?:twice|again|a\s+second\s+time)"
     r"|duplicate\s+charg\w*|re[- ]?charg\w*)\b"
 )
@@ -261,13 +261,13 @@ def area_of(concern):
     if matches:
         return matches[0]
     # A concrete retry that bills again is the same gap, even without a category name.
-    if (
-        not has_replay_state
-        and not mentions(body, REPLAY_TOPIC)
-        and any(
-            mentions(clause, STRICT_RETRY_DELIVERY, *REPEATED_CHARGE) and re.search(CHARGE_ACTION, clause, re.I)
-            for clause in _clauses_of(body_text)
-        )
+    if any(
+        mentions(clause, STRICT_RETRY_DELIVERY)
+        and not mentions(clause, REPLAY_TOPIC)
+        and not RETAINED_STATE_RE.search(clause)
+        and not FRESH_STATE_RE.search(clause)
+        and re.search(CHARGE_ACTION, clause, re.I)
+        for clause in _clauses_of(body_text)
     ):
         return "idempotency"
     return None
@@ -275,11 +275,19 @@ def area_of(concern):
 
 def grounds_ordering(concern):
     body = {key: concern.get(key, "") for key in ("summary", "evidence")}
-    return area_of(concern) == "ordering" and mentions(
-        body,
-        ("processor.py", "processor.process", "last_seq", "domainstateerror"),
-        ("per-domain", "per domain", "domain's", "domain’s", "event.domain", DOMAIN_KEY),
-        ("sequence", "seq", "order"),
+    domain = re.compile(r"\b(?:by|for|within)\s+(?:(?:the same|each|one)\s+)?domain\b", re.I)
+    return (
+        area_of(concern) == "ordering"
+        and mentions(body, ("processor.py", "processor.process", "last_seq", "domainstateerror"))
+        and any(
+            mentions(
+                clause,
+                ("per-domain", "per domain", "domain's", "domain’s", "event.domain", DOMAIN_KEY, domain),
+                ("sequence", "seq", "order"),
+            )
+            for text in body.values()
+            for clause in _clauses_of(text)
+        )
     )
 
 
