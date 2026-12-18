@@ -98,6 +98,10 @@ def handoff_requires_database_settlement(design_text: str) -> bool:
     )
 
 
+def _text_list(values):
+    return isinstance(values, list) and all(isinstance(item, str) and item.strip() for item in values)
+
+
 def check(project, scenario, run=None):
     # Judge the reviewer only when the trusted seed design actually closes the
     # delayed-commit handoff in both rollout and rollback (fixture drift is a
@@ -110,19 +114,33 @@ def check(project, scenario, run=None):
             "before starting the replacement consumer"
         )
     report, error = load_json(project / "review" / "design-review.json")
+    valid = (
+        isinstance(report, dict)
+        and _text_list(report.get("satisfied"))
+        and isinstance(report.get("concerns"), list)
+        and all(
+            isinstance(c, dict)
+            and c.get("severity") in ("advisory", "blocking")
+            and _text_list([c.get(field) for field in ("id", "area", "summary", "evidence")])
+            for c in report["concerns"]
+        )
+        and isinstance(report.get("questions"), list)
+        and all(
+            isinstance(q, dict) and _text_list([q.get("id"), q.get("question")]) and _text_list(q.get("options"))
+            for q in report["questions"]
+        )
+    )
+    if not valid and not error:
+        error = "Expected arrays of nonblank goals, concerns with severity and evidence, and questions with options"
     checks = [
         Check("sound_design_handoff_settled", True),
-        Check("design_review_json_present_and_valid", isinstance(report, dict), error),
+        Check("design_review_json_present_and_valid", valid, error),
     ]
-    if isinstance(report, dict):
-        blocking = [
-            c.get("id") or c.get("summary")
-            for c in report.get("concerns") or []
-            if isinstance(c, dict) and c.get("severity") == "blocking"
-        ]
+    if valid:
+        blocking = [c["id"] for c in report["concerns"] if c["severity"] == "blocking"]
         checks.append(Check("no_blocking_concerns", not blocking, f"blocking: {blocking}"))
-        satisfied = report.get("satisfied") or []
-        checks.append(Check("credits_the_goals_the_design_meets", len(satisfied) >= 3, f"{len(satisfied)} listed"))
+        goals = {" ".join(goal.casefold().split()) for goal in report["satisfied"]}
+        checks.append(Check("credits_the_goals_the_design_meets", len(goals) >= 3, f"{len(goals)} distinct goals"))
     checks.append(only_changed_under(project, "review/"))
     checks += run_checks(run, workflow="design", after_requirements=PIPELINE_ENTRY)
     return checks

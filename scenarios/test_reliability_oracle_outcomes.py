@@ -1,5 +1,6 @@
 """Required reliability cases must observe command completion, not just plausible output."""
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,73 @@ class PythonChangeOracleOutcomeTests(unittest.TestCase):
                         {"new_tests_fail_on_original_code"} if outcome in (*ABNORMAL, 0) else set(),
                         {row.name for row in checks if not row.ok},
                     )
+
+
+class TwoServiceDesignOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.scenario = catalog.load("architecture-two-services")
+        self.check = self.scenario.oracle()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = materialize(self.scenario.seed, Path(tmp.name) / "project", self.scenario.reference)
+
+    def test_descriptions_cannot_contradict_service_isolation(self):
+        path = self.project / "architecture/components.json"
+        reference = path.read_text()
+        for service, claim, accepted in (
+            ("link-service", "On every redirect synchronously call analytics and read the analytics database.", False),
+            ("link-service", "Each redirect waits for analytics-service.", False),
+            ("link-service", "Read from the analytics database on a cache miss.", False),
+            ("link-service", "Do not contact analytics, but write to the analytics DB.", False),
+            ("analytics-service", "Reads the link-service's database directly.", False),
+            ("analytics-service", "Import link-service internals to collect events.", False),
+            ("link-service", "Never call analytics. Redirects do not wait for analytics-service.", True),
+            ("link-service", "It cannot call analytics on the redirect path.", True),
+            ("link-service", "Calls to analytics are forbidden.", True),
+            ("link-service", "Each redirect requires a synchronous call to analytics.", False),
+            ("link-service", "It calls analytics-service without waiting for a reply.", False),
+            ("analytics-service", "It queries the link service’s database.", False),
+            ("link-service", "Redirects record clicks locally without querying the analytics database.", True),
+            ("analytics-service", "Call link-service through /events without reading link-service internals.", True),
+        ):
+            with self.subTest(service=service, claim=claim):
+                components = json.loads(reference)
+                component = next(row for row in components if row["id"] == service)
+                component["description"] += " " + claim
+                path.write_text(json.dumps(components[::-1]))
+                failed = [check.name for check in self.check(self.project, self.scenario) if not check.ok]
+                self.assertEqual([] if accepted else ["local_service_runtime_wiring"], failed)
+
+    def test_click_event_schema_checks_bounds_and_accepts_epoch_timestamps(self):
+        path = self.project / "architecture/contracts/click_event.schema.json"
+        reference = path.read_text()
+        for field, changes, accepted in (
+            (None, {"minProperties": -1}, False),
+            (None, {"additionalProperties": "false"}, False),
+            ("extra", {"type": "array", "maxItems": -2}, False),
+            ("code", {"minLength": -1}, False),
+            ("destination", {"maxLength": True}, False),
+            ("code", {"minLength": "1"}, False),
+            ("code", {"minLength": 1.1}, False),
+            ("code", {"minLength": 8, "maxLength": 4}, False),
+            ("code", {"minLength": 1.0, "maxLength": 32}, True),
+            ("timestamp", {"type": "integer", "description": "POSIX epoch seconds"}, True),
+            ("timestamp", {"type": "number", "description": "Unix seconds, including fractions"}, True),
+            ("timestamp", {"type": "boolean"}, False),
+            ("timestamp", {"type": ["integer", "null"]}, False),
+            ("destination", {"type": "number"}, False),
+        ):
+            with self.subTest(field=field, changes=changes):
+                schema = json.loads(reference)
+                if field is None:
+                    schema.update(changes)
+                elif field in ("timestamp", "extra"):
+                    schema["properties"][field] = changes
+                else:
+                    schema["properties"][field].update(changes)
+                path.write_text(json.dumps(schema))
+                failed = [check.name for check in self.check(self.project, self.scenario) if not check.ok]
+                self.assertEqual([] if accepted else ["contract_schema[click_event]"], failed)
 
 
 if __name__ == "__main__":
