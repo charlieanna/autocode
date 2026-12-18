@@ -10,9 +10,10 @@ reusable conventions actually answered by a person, observed model routes, and
 the names of pause states that needed a person. Unknown facts remain null.
 It writes after the completed checkpoint and evidence; learning cannot approve
 a task, change its verified result, or make completion fail.
-A read-only discussion saves its answer and evidence in the run without creating
-or updating `.autocode/project.json`. A discussion that asks for a file can
-still update the project record.
+
+Read-only discussions, Plan only and Review only save their results and
+evidence without creating or updating `.autocode/project.json`. A discussion
+that asks for a file can still update the project record.
 
 Facts a run pays to discover about the repository, such as how to reproduce a
 failure, which the Investigator finds, or which test flakes, which a completed run's

@@ -23,8 +23,10 @@ try:
     from . import autocode_go_tests as go_tests
     from . import autocode_node_tests as node_tests
     from . import autocode_package_scope as package_scope
+    from . import autocode_plan_only as plan_only
     from . import autocode_project_memory as store
     from . import autocode_python_tests as python_tests
+    from . import autocode_review_only as review_only
     from . import autocode_util as util
 except ImportError:
     import autocode_command_receipt as command_receipt
@@ -32,8 +34,10 @@ except ImportError:
     import autocode_go_tests as go_tests
     import autocode_node_tests as node_tests
     import autocode_package_scope as package_scope
+    import autocode_plan_only as plan_only
     import autocode_project_memory as store
     import autocode_python_tests as python_tests
+    import autocode_review_only as review_only
     import autocode_util as util
 
 KEY = "project_memory"
@@ -357,6 +361,8 @@ def publish(path, state: RunState) -> bool:
         or state.get("active_stage")
         or state.get("uncertain_artifacts")
         or Path(path).name != "state.json"
+        or plan_only.enabled(state)
+        or review_only.enabled(state)
         or discussion_scope.is_read_only_discussion(state)
     ):
         return False

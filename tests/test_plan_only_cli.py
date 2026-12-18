@@ -100,6 +100,7 @@ class PlanOnlyCliTests(unittest.TestCase):
             [row["stage"] for row in skipped if row["stage"] in plan_only.NOT_BUILT],
         )
         self.assertTrue(all("plan-only" in row["reason"] for row in skipped if row["stage"] in plan_only.NOT_BUILT))
+        self.assertFalse((self.workspace / ".autocode/project.json").exists())
         # Nothing the plan names was written.
         for name in ("greet.py", "test_greet.py", "README.md"):
             self.assertFalse((Path(again["workspace"]) / name).exists(), name)

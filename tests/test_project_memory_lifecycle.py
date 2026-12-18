@@ -623,6 +623,16 @@ class ProjectMemoryLifecycleTests(unittest.TestCase):
         self.assertTrue(memory.publish(self.path, self.state))
         self.assertEqual(store.load(self.root)["record"]["framework"], "unittest")
 
+    def test_plan_only_and_review_only_exclude_memory_but_an_ordinary_review_can_publish(self):
+        for mode, workflow in (("plan_only", "build"), ("review_only", "review")):
+            with self.subTest(mode=mode):
+                state = {**self.state, "settings": {mode: True}, "workflow": {"kind": workflow}}
+                with patch.object(store, "write") as write:
+                    memory.publish(self.path, state)
+                    write.assert_not_called()
+        self.state["workflow"] = {"kind": "review"}
+        self.assertTrue(memory.publish(self.path, self.state))
+
     def test_only_successful_parent_runs_publish_to_the_original_shared_project(self):
         for changed in (
             {"status": "RUNNING"},
