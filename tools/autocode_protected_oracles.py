@@ -445,6 +445,32 @@ def _bounded_replay(state: RunState, original, changed, workspace, timeout):
     }
 
 
+def _proven_deletions(state, workspace, revision, changed):
+    """The files the original overlay leaves out and the exact test IDs that proof covered."""
+    files = state["settings"]["protected_tests"]["files"]
+    deleted = superseded_tests.proven_deleted_files(
+        state,
+        workspace,
+        revision,
+        {
+            name: files[name]["sha256"]
+            for name in changed
+            if "symlink" not in files[name] and isinstance(files[name].get("sha256"), str)
+        },
+        retired=False,
+    )
+    # Only a retained regression receipt can explain missing passes in a base comparison.
+    proof = state.get("regression_proof") or {}
+    if not deleted or not (path := proof.get("path")):
+        return deleted, set()
+    if not Path(path).is_file() or util.file_hash(path) != proof.get("receipt_sha256"):
+        return set(), set()
+    evidence = util.read_object(path).get("deleted_test_ids")
+    if evidence != proof["deleted_test_ids"]:
+        return set(), set()
+    return deleted, {test for name in deleted for test in evidence[name]["tests"]}
+
+
 def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=None, base_run=None):
     """Run the changed original tests on the candidate and with the original tests overlaid.
 
@@ -516,17 +542,7 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         # the original tests' own assertions run on the repaired fixture or helper.
         support = [name for name in test_support.proven(state.get("regression_proof"), revision) if name in changed]
         proven_tests = test_support.proven_tests(state.get("regression_proof"), revision)
-        superseded_deleted = superseded_tests.proven_deleted_files(
-            state,
-            workspace,
-            revision,
-            {
-                name: value["sha256"]
-                for name, value in record["files"].items()
-                if name in changed and "symlink" not in value and isinstance(value.get("sha256"), str)
-            },
-            retired=False,
-        )
+        superseded_deleted, omitted = _proven_deletions(state, workspace, revision, changed)
         policy = {
             "binding_hash": record["binding_hash"],
             "command": command,
@@ -649,7 +665,15 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
                 and outcomes["candidate"]["outcome"] == check_outcome.FAILED
             ):
                 preexisting = _preexisting(
-                    result, base_run, workspace, directory, command, timeout, partition=partition, replaced=replaced
+                    result,
+                    base_run,
+                    workspace,
+                    directory,
+                    command,
+                    timeout,
+                    partition=partition,
+                    replaced=replaced,
+                    omitted=omitted,
                 )
                 if preexisting:
                     result["verdict"] = "PASS"
@@ -841,7 +865,7 @@ def _partition_excused(
     return {"superseded": [], "preexisting": sorted(orig_failed), "needs_base": True, "named": False}
 
 
-def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries=()):
+def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries=(), omitted=()):
     """The pre-existing judgment by named test outcome, or None when the base cannot explain the failures."""
     superseded_set = set(superseded_failed)
     failed = _failed_names(original) - superseded_set
@@ -849,7 +873,9 @@ def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries
     if not failed or not failed <= base_failed or base.get("exit_code") != original.get("exit_code"):
         return None
     missing = (set(base["results"]["passed"]) - superseded_set) - set(original["results"]["passed"])
-    if missing:
+    # A fully superseded, proven deletion is deliberately absent from the original overlay.
+    # Only its exact test IDs can be missing. An omission never excuses a failure.
+    if missing.difference(omitted):
         return None
     unsuperseded_base_passed = {
         test
@@ -862,7 +888,7 @@ def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries
         "comparison": "per_test",
         "reason": (
             f"Each of these tests fails on an authenticated run of the unchanged base revision too (exit "
-            f"{base.get('exit_code')}), and every test that passes there passes with the change: the failures "
+            f"{base.get('exit_code')}), and every retained base pass still passes with the change: the failures "
             "were already there before this change."
         ),
         "base_exit_code": base.get("exit_code"),
@@ -876,10 +902,17 @@ def _named_results(row) -> bool:
     return base_attribution.named_results(row)
 
 
-def _base_explains(original, candidate, base, *, superseded_failed=(), edited_entries=()):
+def _base_explains(original, candidate, base, *, superseded_failed=(), edited_entries=(), omitted=()):
     """How the authenticated base run explains the non-superseded failures, or None."""
     if all(_named_results(row) for row in (original, candidate, base)):
-        return _per_test(original, candidate, base, superseded_failed=superseded_failed, edited_entries=edited_entries)
+        return _per_test(
+            original,
+            candidate,
+            base,
+            superseded_failed=superseded_failed,
+            edited_entries=edited_entries,
+            omitted=omitted,
+        )
     if superseded_failed:
         return None
     attribution = base_attribution.judge(original, base, normalize=_strip_runner_timing)
@@ -896,7 +929,7 @@ def _base_explains(original, candidate, base, *, superseded_failed=(), edited_en
     }
 
 
-def _preexisting(result, base_run, workspace, directory, command, timeout, *, partition=None, replaced=()):
+def _preexisting(result, base_run, workspace, directory, command, timeout, *, partition=None, replaced=(), omitted=()):
     """The original half's non-superseded failures when an authenticated execution of the UNCHANGED base has them too."""
     original, candidate = result["original"], result["candidate"]
     changed = result.get("changed_tests") or []
@@ -920,7 +953,12 @@ def _preexisting(result, base_run, workspace, directory, command, timeout, *, pa
         return None
     edited_entries = [entry for entry in replaced or [] if superseded_tests.edited(entry, changed)]
     explained = _base_explains(
-        original, candidate, base, superseded_failed=partition["superseded"], edited_entries=edited_entries
+        original,
+        candidate,
+        base,
+        superseded_failed=partition["superseded"],
+        edited_entries=edited_entries,
+        omitted=omitted,
     )
     if explained is None:
         return None
@@ -949,7 +987,7 @@ def _result_partition(state: RunState, result):
     )
 
 
-def _preexisting_ready(state: RunState, result):
+def _preexisting_ready(state: RunState, result, omitted):
     """Re-verify a PASS receipt's excused pre-existing failures from the retained base evidence and partition."""
     accepted = result.get("preexisting_failures")
     original, candidate = result.get("original"), result.get("candidate")
@@ -980,7 +1018,12 @@ def _preexisting_ready(state: RunState, result):
         return False
     edited_entries = [entry for entry in replaced or [] if superseded_tests.edited(entry, changed)]
     explained = _base_explains(
-        original, candidate, base, superseded_failed=partition["superseded"], edited_entries=edited_entries
+        original,
+        candidate,
+        base,
+        superseded_failed=partition["superseded"],
+        edited_entries=edited_entries,
+        omitted=omitted,
     )
     return explained is not None and explained["comparison"] == accepted.get("comparison", "output")
 
@@ -1005,16 +1048,19 @@ def ready(state: RunState, current_revision):
             ):
                 return False
         if result.get("changed_tests") or any(result.get(name) is not None for name in ("candidate", "original")):
-            preexisting_ok = _preexisting_ready(state, result)
+            deleted, omitted = _proven_deletions(
+                state, state.get("workspace"), current_revision, result.get("changed_tests") or []
+            )
+            accepted_superseded = result.get("superseded") or {}
+            if not isinstance(accepted_superseded, dict) or sorted(deleted) != accepted_superseded.get(
+                "deleted_files", []
+            ):
+                return False
+            preexisting_ok = _preexisting_ready(state, result, omitted)
             superseded_ok = _superseded_ready(state, result)
             if result.get("preexisting_failures") and not preexisting_ok:
                 return False
-            accepted_superseded = result.get("superseded")
-            if (
-                isinstance(accepted_superseded, dict)
-                and accepted_superseded.get("excused_failures")
-                and not superseded_ok
-            ):
+            if accepted_superseded.get("excused_failures") and not superseded_ok:
                 return False
             for name in ("candidate", "original"):
                 row = result.get(name)
