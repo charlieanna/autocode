@@ -597,6 +597,32 @@ class ProjectMemoryLifecycleTests(unittest.TestCase):
             self.assertEqual(first, (self.root / ".autocode/project.json").stat().st_mtime_ns)
         self.assertEqual(before, {key: value for key, value in self.state.items() if key != "project_memory"})
 
+    def test_read_only_discussion_leaves_project_memory_absent(self):
+        self.state.update(workflow={"kind": "discuss"}, task="Do not edit any files. How does the exporter resume?")
+        memory.publish(self.path, self.state)
+        self.assertFalse((self.root / ".autocode/project.json").exists())
+
+    def test_read_only_follow_up_preserves_existing_memory_in_the_original_project(self):
+        project = self.root / "shared-project"
+        project.mkdir()
+        store.write(project, {**record(), "framework": "pytest", "test_command": "pytest"})
+        path = project / ".autocode/project.json"
+        before = path.read_bytes()
+        self.state.update(
+            project_workspace=str(project),
+            workflow={"kind": "discuss"},
+            task="Write docs/decisions.md.",
+            turns=[{"say": "How does the exporter resume?"}],
+        )
+        memory.publish(self.path, self.state)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.root / ".autocode/project.json").exists())
+
+    def test_discussion_requesting_a_file_still_publishes_project_memory(self):
+        self.state.update(workflow={"kind": "discuss"}, task="Write docs/decisions.md.")
+        self.assertTrue(memory.publish(self.path, self.state))
+        self.assertEqual(store.load(self.root)["record"]["framework"], "unittest")
+
     def test_only_successful_parent_runs_publish_to_the_original_shared_project(self):
         for changed in (
             {"status": "RUNNING"},

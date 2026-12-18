@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_command_receipt as command_receipt
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_go_tests as go_tests
     from . import autocode_node_tests as node_tests
     from . import autocode_package_scope as package_scope
@@ -27,6 +28,7 @@ try:
     from . import autocode_util as util
 except ImportError:
     import autocode_command_receipt as command_receipt
+    import autocode_discussion_scope as discussion_scope
     import autocode_go_tests as go_tests
     import autocode_node_tests as node_tests
     import autocode_package_scope as package_scope
@@ -355,6 +357,7 @@ def publish(path, state: RunState) -> bool:
         or state.get("active_stage")
         or state.get("uncertain_artifacts")
         or Path(path).name != "state.json"
+        or discussion_scope.is_read_only_discussion(state)
     ):
         return False
     previous = memory.get("publication")
