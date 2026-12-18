@@ -634,6 +634,35 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertEqual("prepared", util.read(self.run / "git-delivery.json")["phase"])
         self.assertFalse((self.root / ".git/index.lock").exists())
 
+    def test_clean_crlf_checkouts_keep_parent_blobs_and_do_not_widen_delivery_scope(self):
+        (self.root / ".gitattributes").write_text("*.note text=auto eol=crlf\n*.cmd text eol=crlf\n")
+        docs = self.root / "other"
+        docs.mkdir()
+        note = docs / "release note.note"
+        script = docs / "run.cmd"
+        for path in (note, script):
+            path.write_bytes(b"original\r\n")
+        script.chmod(0o755)
+        self.git("add", ".gitattributes", "other")
+        self.git("commit", "-qm", "Set checkout line endings")
+        self.parent = self.state["base_commit"] = self.git("rev-parse", "HEAD")
+        for change in ("content", "mode"):
+            with self.subTest(change=change):
+                if change == "content":
+                    note.write_bytes(b"other\r\n")
+                else:
+                    script.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "approved affected paths"):
+                    delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+                self.assertEqual(self.parent, self.git("rev-parse", "HEAD"))
+                note.write_bytes(b"original\r\n")
+                script.chmod(0o755)
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        self.assertEqual("app.py\ntest_app.py", self.git("diff", "--name-only", self.parent, "HEAD"))
+        self.assertEqual(b"original\r\n", note.read_bytes())
+        self.assertEqual(b"original\n", trees.git(self.root, "show", "HEAD:other/release note.note"))
+
     def _seed_editor_settings(self):
         (self.root / "app.py").write_text("old\n")
         (self.root / "test_app.py").unlink()

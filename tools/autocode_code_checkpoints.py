@@ -73,7 +73,7 @@ def delivery_files(workspace, parent, files, local_only):
     return delivered
 
 
-def _read_blob_identity(output, oid, mode):
+def _read_blob_identity(output, oid, mode, *, crlf=False):
     """Read one length-framed batch reply without retaining a whole regular blob."""
     header = output.readline(256)
     fields = header[:-1].split(b" ")
@@ -94,7 +94,7 @@ def _read_blob_identity(output, oid, mode):
             raise ValueError("Git checkpoint batch returned a truncated blob")
         remaining -= len(data)
         if target is None:
-            digest.update(data)
+            digest.update(data.replace(b"\n", b"\r\n") if crlf else data)
         else:
             target.extend(data)
     if output.read(1) != b"\n":
@@ -107,7 +107,7 @@ def _read_blob_identity(output, oid, mode):
 
 
 def tree_files(workspace, revision, *, paths=()):
-    """Compare actual blobs, modes and links through one streamed Git batch."""
+    """Hash the revision as checked out, preserving mode, link and binary identities."""
     entries = []
     for entry in git(workspace, "--literal-pathspecs", "ls-tree", "-rz", revision, "--", *paths).split(b"\0"):
         if not entry:
@@ -120,6 +120,30 @@ def tree_files(workspace, revision, *, paths=()):
     result = {}
     if not entries:
         return result
+    crlf = set()
+    if paths or any(Path(name).name == ".gitattributes" for name, _, _ in entries):
+        # Ask Git about this revision in an empty worktree. A local attribute edit
+        # must not change an earlier checkpoint. Only expand pure LF text blobs.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+            git(workspace, "read-tree", revision, env=env)
+            git_dir = git(workspace, "rev-parse", "--absolute-git-dir").decode().rstrip("\n")
+            eols = git(
+                tmp,
+                f"--git-dir={git_dir}",
+                f"--work-tree={tmp}",
+                "--literal-pathspecs",
+                "ls-files",
+                "--eol",
+                "-z",
+                "--",
+                *paths,
+                env=env,
+            )
+        for row in eols.split(b"\0"):
+            meta, _, filename = row.partition(b"\t")
+            if meta.startswith(b"i/lf ") and b"eol=crlf" in meta:
+                crlf.add(filename.decode())
     # One request and response at a time avoids full-tree buffering and pipe
     # backpressure. Stderr uses a file so it cannot block a large stdout reply.
     with tempfile.TemporaryFile() as errors:
@@ -130,7 +154,7 @@ def tree_files(workspace, revision, *, paths=()):
             for name, mode, oid in entries:
                 proc.stdin.write(oid.encode() + b"\n")
                 proc.stdin.flush()
-                result[name] = _read_blob_identity(proc.stdout, oid, mode)
+                result[name] = _read_blob_identity(proc.stdout, oid, mode, crlf=name in crlf)
             proc.stdin.close()
             if proc.stdout.read(1):
                 raise ValueError("Git checkpoint batch returned unexpected trailing output")
