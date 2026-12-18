@@ -166,11 +166,12 @@ def results(text, *, build=None):
         if outcome.get(key) != "failed" and not (outcome.get(key) == "passed" and status == "skipped"):
             outcome[key] = status
 
-    def close(summary=None):
+    def close():
         """End the open binary: its lines count only when they agree with its own summary."""
-        nonlocal block, complete
+        nonlocal block, complete, container, owner
         if block is None:
             return
+        summary = block.get("summary")
         counted = {status: sum(1 for _, found in block["tests"] if found == status) for status in _STATUS.values()}
         observed = (counted["passed"], counted["failed"], counted["skipped"], block["measured"])
         agrees = (
@@ -188,6 +189,8 @@ def results(text, *, build=None):
         if not agrees:
             complete = False
             broken.append(f"{container or '[unknown]'}{NO_RESULT}")
+        if summary is not None:
+            container, owner = None, None
         block = None
 
     for raw in _ANSI.sub("", text or "").splitlines():
@@ -211,9 +214,11 @@ def results(text, *, build=None):
             continue
         if block is None:
             continue
+        # A child can print its own summary. Wait for the binary boundary before crediting any passes.
+        if "summary" in block and (line.startswith("test result:") or _TEST.match(line) or _BENCH.match(line)):
+            block["malformed"] = True
         if found := _SUMMARY.match(line):
-            close(found)
-            container, owner = None, None
+            block["summary"] = found
             continue
         if not block["open"]:
             continue

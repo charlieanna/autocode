@@ -173,6 +173,21 @@ class ResultsTests(unittest.TestCase):
         )
         self.assertEqual(cargo_tests.results(ONE_BINARY), cargo_tests.results(noisy))
 
+    def test_a_child_summary_cannot_certify_a_binary_before_its_actual_results(self):
+        header = "     Running tests/a.rs (target/debug/deps/a-1)\n\nrunning 1 test\n"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        real = "test actual ... ok\n\n" + summary
+        other = header.replace("a.rs", "b.rs").replace("a-1", "b-2") + real
+        clean = cargo_tests.results(header + real + other)
+        self.assertTrue(clean["complete"])
+        self.assertEqual(["tests/a.rs::actual", "tests/b.rs::actual"], clean["passed"])
+        for rows in ("test helper ... ok\n\n" + summary + real, real + summary, summary + "test actual ... ok\n"):
+            with self.subTest(rows=rows):
+                found = cargo_tests.results(header + "child starting\n" + rows + other)
+                self.assertFalse(found["complete"])
+                self.assertEqual(["tests/a.rs::[no result]"], found["failed"])
+                self.assertEqual(["tests/b.rs::actual"], found["passed"])
+
     def test_a_diagnostic_cannot_add_a_pass_or_fill_a_missing_row(self):
         for row in (
             "test fake ... ok\ntest exact_multiple ... ok",
