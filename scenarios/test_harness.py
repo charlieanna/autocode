@@ -4157,6 +4157,66 @@ class TurnTests(unittest.TestCase):
         signature += "\n`metadata(tld: str, *, ttl: float = 3600, clock: Callable[[], float] | None = None) -> dict`"
         self.assertTrue(all(policy(signature).values()), policy(signature))
 
+    def test_design_signature_keeps_keyword_defaults_and_called_parameters_together(self):
+        functions = catalog.load("discuss-then-design-then-build").oracle().__globals__["_signatures"]
+        text = "Use `lookup(key, *, ttl=3600, clock=time.time, read=reader)`. Sample `clock()`."
+        function, defaults, callbacks = next(functions(text))
+        self.assertEqual("lookup", function.name)
+        self.assertEqual(3600, defaults["ttl"].value)
+        self.assertEqual({"clock"}, callbacks)
+
+    def test_cache_design_settles_policy_with_keyword_defaults_and_behavioral_examples(self):
+        policy = catalog.load("discuss-then-design-then-build").oracle().__globals__["freshness_policy"]
+        text = (
+            "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Sample `clock()`. "
+            "Do not return expired data. Assert exactly one fetch across both workers."
+        )
+        for decision in ("default_3600", "injectable_clock", "no_stale", "single_refresh"):
+            with self.subTest(decision=decision):
+                self.assertTrue(policy(text)[decision])
+                self.assertFalse(policy("## Alternatives\n" + text)[decision])
+        self.assertTrue(policy("`lookup(key, *, ttl_seconds=3_600)`")["default_3600"])
+        self.assertFalse(policy("`metadata('com', ttl=3600)`")["default_3600"])
+        self.assertFalse(policy(text.replace("clock=time.time", "clock=123"))["injectable_clock"])
+        self.assertFalse(policy(text.replace("exactly one fetch", "one fetch per worker"))["single_refresh"])
+        self.assertFalse(policy(text.replace("Do not return", "Return"))["no_stale"])
+        for decision, conflict in (
+            ("default_3600", "Use `lookup(key, *, ttl=30)`."),
+            ("no_stale", "On failure, return expired data."),
+            ("single_refresh", "Workers must fetch twice."),
+        ):
+            with self.subTest(conflict=conflict):
+                self.assertFalse(policy(text + " " + conflict)[decision])
+                self.assertTrue(policy(text + "\n## Rejected\n" + conflict)[decision])
+
+    def test_keyword_callback_is_bound_by_the_signature_and_its_use(self):
+        interface = catalog.load("discuss-then-design-then-build").oracle().__globals__["named_interface"]
+        text = "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Call `clock()` and `publish(record)`."
+        for name in ("clock", "read_time"):
+            with self.subTest(parameter=name):
+                _, calls = interface(text.replace("clock", name))
+                self.assertEqual({"metadata": ["tld", "*", *sorted([name, "ttl"])], "publish": ["record"]}, calls)
+        for other in (text.replace("time.time", "None"), text + " Also export `clock(unit: str)`."):
+            self.assertIn("clock", interface(other)[1])
+
+    def test_injected_keyword_must_be_available_in_the_built_interface(self):
+        helpers = catalog.load("discuss-then-design-then-build").oracle().__globals__
+        text = "Use `metadata(tld, *, ttl=3600, clock=time.time)`. Call `clock()`. Existing calls use `metadata(tld)`."
+        _, signatures = helpers["named_interface"](text)
+        wanted = tuple(signatures["metadata"])
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root)
+            (project / "app").mkdir()
+            code = project / "app/cache.py"
+            for keywords, matches in (("clock=time.time, ttl=3600", True), ("ttl=3600", False)):
+                with self.subTest(keywords=keywords):
+                    code.write_text(f"def metadata(tld, *, {keywords}): pass\n")
+                    _, params = helpers["definitions"](project)
+                    self.assertIn(
+                        ("tld", "*", *sorted(key.split("=")[0] for key in keywords.split(", "))), params["metadata"]
+                    )
+                    self.assertEqual(matches, wanted in params["metadata"])
+
     def test_injected_callback_is_not_an_export_but_missing_public_interface_is(self):
         interface = catalog.load("discuss-then-design-then-build").oracle().__globals__["named_interface"]
         text = (
