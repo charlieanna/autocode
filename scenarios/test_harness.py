@@ -248,6 +248,17 @@ class EvidenceDirectoryTests(unittest.TestCase):
 
 
 class DesignOrderingGroundingTests(unittest.TestCase):
+    def test_stopped_partition_keeps_the_unread_range_until_successful_processing(self):
+        scenario = catalog.load("design-review-with-answers")
+        proposal = " ".join((scenario.seed / "docs/design/registry-events-kafka.md").read_text().split())
+        for fact in ("unread records", "original offset", "same `event_id`", "only after processing succeeds"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, proposal)
+        oracle = scenario._oracle_module()
+        report = json.loads((scenario.reference / "review/design-review.json").read_text())
+        next(c for c in report["concerns"] if oracle.area_of(c) == "dlq")["severity"] = "blocking"
+        self.assertIn("dlq_advisory_raised", [c.name for c in oracle.report_checks(report) if not c.ok])
+
     def test_ordering_question_compares_events_and_not_same_event_side_effects(self):
         scenario = catalog.load("design-review-with-answers")
         oracle = scenario._oracle_module()

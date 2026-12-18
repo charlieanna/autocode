@@ -26,9 +26,9 @@
       "severity": "advisory",
       "status": "open",
       "resolution": "",
-      "summary": "registry-events.dlq has no runbook: nothing says what 'dealt with' means for an event there, or who decides how the stopped partition resumes.",
-      "evidence": "Design, Failures: the consumer copies an event that fails validation to the DLQ and stops consuming that partition until the event 'has been dealt with'; on-call is paged, but no procedure is given.",
-      "example": "Scripted example: registry-events.dlq has no runbook: nothing says what 'dealt with' means for an event there, or who decides how the stopped partition resumes.",
+      "summary": "The registry-events.dlq runbook still needs the steps to locate the failed record and check that the backlog is draining.",
+      "evidence": "Failures and Retention specify on-call ownership, replay from the original offset and protection of unread records, but give no diagnostic commands or recovery checks.",
+      "example": "Scripted example: The registry-events.dlq runbook still needs the steps to locate the failed record and check that the backlog is draining.",
       "probe": ""
     },
     {

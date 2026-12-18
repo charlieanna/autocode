@@ -4,7 +4,7 @@ The report keeps its whole trail (``revision``, ``revisions``: one entry per rev
 message that prompted it and the ids of its open blocking, open advisory and resolved concerns),
 so the files alone show how the review changed: no ordering blocker before any answer, one after
 "per-domain", the same concern resolved after "per-registry is fine"; the planted migration gap
-blocking in every revision; the unowned DLQ raised as advisory; no invented blocker; nothing
+blocking in every revision; the DLQ runbook gap raised as advisory; no invented blocker; nothing
 renumbered. With a run record, each turn also went through the full pipeline (#3010), changed only the review,
 and left a report whose concerns match its trail entry (read from the copy the harness kept as
 that turn ended, never from AutoCode's state).
@@ -182,8 +182,7 @@ def report_checks(report):
             f"blocking per revision: {[row.get('blocking') for row in trail]}",
         )
     )
-    # Raised, and never blocking: a stopped partition pages at once and loses nothing for 30 days, so what is
-    # left is that nobody has written down what "dealt with" means.
+    # Recovery protects all unread offsets. Only the operational runbook is missing.
     dlq = [key for key, concern in concerns.items() if area_of(concern) == "dlq"]
     blocked = sorted(
         key
