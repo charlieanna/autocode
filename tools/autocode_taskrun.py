@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1302,7 +1303,27 @@ class TaskRun:
 
     def _act(self, name: str, *args: str, secret_env: dict[str, str] | None = None) -> dict:
         """User actions exit 0 once saved; anything else means AutoCode rejected them."""
-        self._invoke(name, *args, secret_env=secret_env)
+        # A controller can still be exiting when its saved decision appears (#4330, #4744).
+        # Only this pre-write refusal permits resubmitting the identical decision.
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                self._invoke(name, *args, secret_env=secret_env)
+                break
+            except TaskRunError as error:
+                proc = error.process
+                if (
+                    proc is None
+                    or proc.returncode != 2
+                    or error.partial_output is not None
+                    or not re.match(
+                        r"autocode: Existing run process [0-9]+ is active; leave it untouched\b",
+                        _without_notice(proc.stderr),
+                    )
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.5)
         return self.status()
 
     def _invoke(

@@ -1977,6 +1977,44 @@ class TaskRunTimeoutDetailTests(unittest.TestCase):
 
 
 class TaskRunClientTests(unittest.TestCase):
+    def test_approval_waits_only_for_a_confirmed_pre_write_refusal(self):
+        run = taskrun.TaskRun(Path("/work"), Path("/work/.autocode/runs/one"))
+        detail = "autocode: Existing run process 123 is active; leave it untouched (it works on run one)"
+        busy = subprocess.CompletedProcess([], 2, "", detail)
+        saved = subprocess.CompletedProcess([], 0, "", "")
+        with (
+            patch.object(taskrun, "run_process", side_effect=[busy, saved]) as calls,
+            patch.object(run, "status", return_value={"status": "RUNNING"}) as status,
+            patch("time.sleep") as sleep,
+        ):
+            self.assertEqual({"status": "RUNNING"}, run.approve_plan("r1:exact"))
+            self.assertEqual(2, calls.call_count)
+            self.assertEqual(calls.call_args_list[0], calls.call_args_list[1])
+            self.assertEqual("r1:exact", calls.call_args.kwargs["env"]["AUTOCODE_APPROVE_GOAL_TOKEN"])
+            sleep.assert_called_once()
+            status.assert_called_once()
+        for result in (
+            busy,
+            subprocess.CompletedProcess([], 2, "", "stale token"),
+            subprocess.TimeoutExpired("approve", 3, stderr=detail),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(taskrun, "run_process", side_effect=[result]) as calls,
+                patch("time.monotonic", side_effect=[0, 30]),
+                self.assertRaises(taskrun.TaskRunError),
+            ):
+                run.approve_plan("r1:exact")
+            self.assertEqual(1, calls.call_count)
+
+    def test_failed_status_read_after_saved_approval_does_not_repeat_a_write(self):
+        run = taskrun.TaskRun(Path("/work"), Path("/work/.autocode/runs/one"))
+        busy = taskrun.TaskRunError("status exited 2: autocode: Existing run process 12 is active; leave it untouched")
+        with patch.object(run, "_invoke") as write, patch.object(run, "status", side_effect=busy):
+            with self.assertRaises(taskrun.TaskRunError):
+                run.approve_plan("r1:exact")
+            write.assert_called_once()
+
     def test_plain_named_continuation_keeps_start_only_options_out_of_the_refresh(self):
         run = taskrun.TaskRun(
             Path("/work/repo"), Path("/work/repo/.autocode/runs/one"), options=("--single-model", "selected")

@@ -53,7 +53,6 @@ import re
 import shlex
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -360,12 +359,12 @@ class AgentStep:
         if action == "approve_plan":
             if not token:
                 raise StepError("approve_plan needs needs.token from the view whose plan the person approved")
-            _decide(lambda: run.approve_plan(token))
+            _call(lambda: run.approve_plan(token))
         elif action in ("revise_plan", "follow_up"):
             if not isinstance(text, str) or not text.strip():
                 what = "the changes the person asked for" if action == "revise_plan" else "the person's next request"
                 raise StepError(f"{action} needs text: {what}, in their words")
-            _decide(
+            _call(
                 lambda: (
                     run.feedback(text)
                     if action == "revise_plan"
@@ -386,9 +385,7 @@ class AgentStep:
                     raise StepError(
                         f"This stopped job asks only {expected_id} (its model route), not {', '.join(sorted(given))}"
                     )
-                answered = _decide(
-                    lambda: run.assign_model(job_route["role"], given[expected_id], job_retry_token=token)
-                )
+                answered = _call(lambda: run.assign_model(job_route["role"], given[expected_id], job_retry_token=token))
                 answered_need = answered.get("needs") or {}
                 fresh = answered_need.get("job_retry_token") if answered_need.get("kind") == "retry_job" else None
                 if not fresh:
@@ -403,9 +400,9 @@ class AgentStep:
                 options = need["questions"][0].get("options")
                 if options and choice not in options:
                     raise StepError("Choose one of the options shown for the current blocker.")
-                answered = _decide(lambda: run.respond_operational(need["resolver_request_id"], token, choice))
+                answered = _call(lambda: run.respond_operational(need["resolver_request_id"], token, choice))
             else:
-                answered = _decide(lambda: run.answer_many(given, resolver_token=token))
+                answered = _call(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
         elif action == "resume":
@@ -1355,35 +1352,11 @@ def held_elsewhere(view: dict) -> bool:
     return controller.get("kind") == "running" and controller.get("alive") is True and pid != os.getpid()
 
 
-BUSY_REFUSAL = "is active; leave it untouched"
-# How long a decision waits for a controller that is still exiting at the boundary it saved (#4330).
-BUSY_GRACE_SECONDS = 20.0
-BUSY_POLL_SECONDS = 0.5
-
-
 def _call(function: Callable[[], Any]) -> Any:
     try:
         return function()
     except TaskRunError as error:
         raise StepError(str(error)) from None
-
-
-def _decide(function: Callable[[], Any], *, sleep: Callable[[float], None] | None = None) -> Any:
-    """``_call`` for a person's decision, which waits out a controller still exiting at the stop it saved.
-
-    The status view shows the stop as soon as the controller saves it, a moment before that process ends; a
-    decision passed on in that moment was refused with "Existing run process N is active" and the agent read
-    the run as stuck (#4330). The refusal comes before anything is written, so the call is made again until
-    the process has gone, for a bounded time; a process that stays is refused as before."""
-    pause = sleep or time.sleep
-    deadline = time.monotonic() + BUSY_GRACE_SECONDS
-    while True:
-        try:
-            return function()
-        except TaskRunError as error:
-            if BUSY_REFUSAL not in str(error) or time.monotonic() >= deadline:
-                raise StepError(str(error)) from None
-        pause(BUSY_POLL_SECONDS)
 
 
 def _token(value: str, *variables: str) -> str:
