@@ -24,6 +24,7 @@ import autocode_missing_prerequisite as missing_prerequisite
 import autocode_package_scope as package_scope
 import autocode_plan_test_suite as plan_test_suite
 import autocode_regression as regression
+import autocode_result_application as application
 import autocode_run_view as run_view
 import autocode_verify as verify
 import goal_fixtures
@@ -198,6 +199,42 @@ class MissingPrerequisiteTests(unittest.TestCase):
             "tail": "Traceback (most recent call last):\n  File 'test_x.py', line 1\nModuleNotFoundError: No module named 'new_mod'\n",
         }
         self.assertEqual(check_outcome.FAILED, check_outcome.classify(started)["outcome"])
+
+    def test_unavailable_check_survives_nested_report_rollback_without_accepting_the_report(self):
+        command = "python -m mypy --no-incremental -c 'import example'"
+        criterion = {"id": "AC7", "verification_method": f"Run `{command}` with the project's tooling."}
+        state = {"status": "RUNNING", "goal_contract": {"body": {"acceptance_criteria": [criterion]}}}
+        missing = {"exit_code": 1, "tail": "python: No module named mypy", "results": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def replay(candidate):
+                candidate["validation"] = {"verdict": "PASS"}
+                check_replay.replay(
+                    [{"command": command, "exit_code": 0, "evidence_ref": "event:1"}],
+                    root,
+                    root,
+                    {"stage": "tester", "source_revision": "rev1"},
+                    lambda *a, **kw: missing,
+                    approved_state=candidate,
+                )
+
+            with self.assertRaises(check_outcome.CheckUndetermined) as caught:
+                application.prepare(
+                    state,
+                    root,
+                    "review_checkpoint",
+                    lambda outer: application.prepare(outer, root, "tester", replay, persist=mock.Mock()),
+                    persist=mock.Mock(),
+                )
+        self.assertEqual("NOT_VERIFIED", caught.exception.receipt["verdict"])
+        self.assertNotIn("validation", state)
+        view = run_view.view(state)
+        self.assertEqual(
+            [("mypy", command, ["AC7"])],
+            [(e["prerequisite"], e["command"], e["criteria"]) for e in view["missing_prerequisites"]],
+        )
+        self.assertFalse(view["done"])
 
     def test_check_replay_and_command_guards_record_missing_prerequisites_and_not_run(self):
         with tempfile.TemporaryDirectory() as tmp:

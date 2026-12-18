@@ -12,18 +12,23 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
+from contextlib import nullcontext
 from copy import deepcopy
 
 try:
+    from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as receipts
     from . import autocode_command_supervision as commands
     from . import autocode_operational_block as operational_block
+    from . import autocode_run_status as run_status
     from . import autocode_runner_check as runner_check
     from .autocode_util import boundary_pause, source_unavailable
 except ImportError:
+    import autocode_check_outcome as check_outcome
     import autocode_command_receipt as receipts
     import autocode_command_supervision as commands
     import autocode_operational_block as operational_block
+    import autocode_run_status as run_status
     import autocode_runner_check as runner_check
     from autocode_util import boundary_pause, source_unavailable
 
@@ -42,14 +47,21 @@ def raise_if_not_rejected(error):
 
 def prepare(state: RunState, run_dir, stage, apply_candidate, *, persist):
     """Prepare a candidate under the outermost caller's ownership checkpoint."""
-    if run_dir is None or commands.CHECKPOINT.get() is not None:
-        candidate = deepcopy(state)
-        apply_candidate(candidate)
-        return candidate
-    runner_check.clear(state, run_dir, persist)
+    tracking = run_dir is not None and commands.CHECKPOINT.get() is None
+    if tracking:
+        runner_check.clear(state, run_dir, persist)
     candidate = deepcopy(state)
-    with runner_check.track(state, run_dir, stage, "Checking the completed report", persist, deferred=True):
-        apply_candidate(candidate)
+    try:
+        with (
+            runner_check.track(state, run_dir, stage, "Checking the completed report", persist, deferred=True)
+            if tracking
+            else nullcontext()
+        ):
+            apply_candidate(candidate)
+    except check_outcome.CheckUndetermined:
+        # The runner's diagnosis belongs to the pause, even though the report cannot be accepted.
+        run_status.record_missing_prerequisites(state, candidate.get("missing_prerequisites") or [])
+        raise
     return candidate
 
 

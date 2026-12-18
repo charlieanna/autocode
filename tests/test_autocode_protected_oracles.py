@@ -552,6 +552,23 @@ class UndeterminedReplayTests(unittest.TestCase):
         }
         self.assertFalse(guard.ready(self.state, error.receipt["source_revision"]))
 
+    def test_protected_replay_reports_only_the_current_missing_tool_after_rollback(self):
+        import autocode_result_application as application
+
+        missing = {"exit_code": 127, "results": None, "tail": "/bin/sh: bundle: command not found"}
+        for receipt, expected in ((missing, ["bundle"]), (self.timed_out(), [])):
+            with self.subTest(expected=expected):
+                scratch = self.scratch_run({("original", 0): receipt})
+                with self.assertRaises(guard.commands.OriginalGateUndetermined):
+                    application.prepare(
+                        self.state,
+                        self.run_dir,
+                        "tester",
+                        lambda current: guard.replay(current, self.project, self.out, scratch, timeout=10),
+                        persist=guard.util.atomic_json,
+                    )
+                self.assertEqual(expected, [e["prerequisite"] for e in self.state.get("missing_prerequisites", [])])
+
     def test_ac4_protected_replay_undetermined_half_blocks_without_repair_direction(self):
         incomplete = {
             **self.passing(),
