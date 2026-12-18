@@ -944,44 +944,51 @@ class AtomicDeliveryTests(unittest.TestCase):
 
     def _complete_first_turn_review(self, report_path="review/findings.json", report_text=None):
         """Run a genuine Turn 1 review to TASK_COMPLETE and follow up into a limited Turn 2 fix."""
-        # Reset workspace to base_commit before Turn 1 begins.
-        self.git("checkout", "--", "app.py")
-        (self.root / "test_app.py").unlink(missing_ok=True)
-        before_turn1 = util.snapshot(self.root)
-        before_ref = self.run / "turn1-start.before.json"
-        util.atomic_json(before_ref, before_turn1)
+        self.state.update(task="Review pr-184.patch and write review/findings.json.")
+        payload = report_text or json.dumps({"verdict": "request_changes", "findings": [{"id": "F1"}]}) + "\n"
+        return self._complete_document_turn("review", report_path, payload)
+
+    def _complete_document_turn(self, kind, report_path, payload, *, approved_path=None, mode=0o644):
+        revision = len(self.state.get("turns", [])) + 1
+        if revision == 1:
+            self.state.update(user_events=[], stages=[])
+            self.git("checkout", "--", "app.py")
+            (self.root / "test_app.py").unlink(missing_ok=True)
+        else:
+            self.state.setdefault("contract_history", []).append(self.state.pop("goal_contract"))
+            goals.invalidate(self.state, "New turn")
+        before_ref = self.run / f"turn{revision}-start.before.json"
+        util.atomic_json(before_ref, util.snapshot(self.root))
 
         review_plan = body()
         review_plan["git_delivery"] = None
         review_plan["milestones"] = [
             {
                 "id": "M1",
-                "objective": "Review the PR and record findings",
+                "objective": self.state["task"],
                 "acceptance_criteria": ["C1"],
-                "affected_paths": [report_path],
+                "affected_paths": [approved_path or report_path],
             }
         ]
-        review_contract = {"task_id": "task", "revision": 1, "body": review_plan}
+        review_contract = {"task_id": "task", "revision": revision, "body": review_plan}
         review_contract["hash"] = util.digest(review_contract)
         review_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(review_contract)}
         review_contract.update(approval_status="approved", approval_event=review_event, origin="draft_plan")
 
         self.state.update(
-            task="Review pr-184.patch and write review/findings.json.",
-            workflow={"kind": "review", "reason": "review", "signals": [], "source": "model", "then": "draft_plan"},
+            workflow={"kind": kind, "reason": kind, "signals": [], "source": "model", "then": "draft_plan"},
             goal_contract=review_contract,
-            user_events=[review_event],
-            stages=[{"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)}],
             status="RUNNING",
         )
+        self.state["user_events"].append(review_event)
+        self.state["stages"].append({"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)})
         report = self.root / report_path
         report.parent.mkdir(parents=True, exist_ok=True)
-        payload = report_text or json.dumps({"verdict": "request_changes", "findings": [{"id": "F1"}]}) + "\n"
         report.write_text(payload)
-        report.chmod(0o644)
+        report.chmod(mode)
 
         after_turn1 = scope.snapshot(self.root, self.state)
-        after_ref = self.run / "turn1-builder.after.json"
+        after_ref = self.run / f"turn{revision}-builder.after.json"
         util.atomic_json(after_ref, after_turn1)
         self.state["stages"].append(
             {
@@ -1013,8 +1020,9 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertEqual("TASK_COMPLETE", self.state["status"])
         return report, payload.encode()
 
-    def _start_second_turn_fix(self, *, affected_paths=("app.py", "test_app.py")):
-        follow_up.accept(self.state, "Fix them.", self.root, "2026-12-16T00:01:00Z")
+    def _start_second_turn_fix(self, *, affected_paths=("app.py", "test_app.py"), request="Fix them."):
+        follow_up.accept(self.state, request, self.root, "2026-12-16T00:01:00Z")
+        follow_up.plan_afresh(self.state)
         self.state["workflow"] = {
             "kind": "build",
             "reason": "fix",
@@ -1032,7 +1040,7 @@ class AtomicDeliveryTests(unittest.TestCase):
                 "affected_paths": list(affected_paths),
             }
         ]
-        fix_contract = {"task_id": "task", "revision": 2, "body": fix_plan}
+        fix_contract = {"task_id": "task", "revision": len(self.state["turns"]) + 1, "body": fix_plan}
         fix_contract["hash"] = util.digest(fix_contract)
         fix_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(fix_contract)}
         fix_contract.update(approval_status="approved", approval_event=fix_event, origin="revise_plan")
@@ -1046,6 +1054,115 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.state["user_events"].append(fix_event)
         (self.root / "app.py").write_text("fixed\n")
         (self.root / "test_app.py").write_text("regression tests\n")
+
+    def _discuss_design_build(self, *also_deliver):
+        self.state["task"] = "Compare caches and write notes/cache.json."
+        decision = self._complete_document_turn("discuss", "notes/cache.json", '{"recommendation":"shared"}\n')
+        follow_up.accept(self.state, "Design it in proposals/.", self.root, "2026-12-16T00:00:30Z")
+        design = self._complete_document_turn(
+            "design", "proposals/cache.md", "# Shared cache\n", approved_path="proposals/"
+        )
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py", *also_deliver), request="Build it.")
+        return decision, design
+
+    def test_three_turn_build_keeps_validated_decision_and_design_local(self):
+        outputs = self._discuss_design_build()
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(["app.py", "test_app.py"], self.git("diff", "--name-only", self.parent, "HEAD").splitlines())
+        self.assertEqual(
+            ["notes/cache.json", "proposals/cache.md"], project_delivery.verification_excludes(self.state, self.root)
+        )
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        for path, original in outputs:
+            self.assertEqual(original, path.read_bytes())
+            path.chmod(0o600)
+            self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+            path.chmod(0o644)
+            self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_three_turn_build_delivers_only_the_explicitly_approved_prior_document(self):
+        self._discuss_design_build("proposals/cache.md")
+        self.assertEqual(["notes/cache.json"], project_delivery.verification_excludes(self.state, self.root))
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(
+            ["app.py", "proposals/cache.md", "test_app.py"],
+            self.git("diff", "--name-only", self.parent, "HEAD").splitlines(),
+        )
+
+    def test_discussion_handoff_pins_only_the_requested_output_under_an_approved_directory(self):
+        self.state["task"] = "Write notes/cache.json."
+        path, data = self._complete_document_turn("discuss", "notes/cache.json", "{}\n", approved_path="notes/")
+        follow_up.accept(self.state, "Build it.", self.root, "t1")
+        artifacts = self.state["turns"][0]["previous"].get("review_artifacts", [])
+        self.assertEqual([path.relative_to(self.root).as_posix()], [item["path"] for item in artifacts])
+        self.assertEqual(hashlib.sha256(data).hexdigest(), artifacts[0]["sha256"])
+        self.assertEqual("validated_turn", artifacts[0]["provenance"]["source"])
+
+    def test_discussion_note_requested_in_a_clarification_uses_only_its_own_turn(self):
+        self.state.update(task="Compare caches.", answers={"path": {"text": "Write notes/cache.json."}})
+        self._complete_document_turn("discuss", "notes/cache.json", "{}\n", approved_path="notes")
+        self._start_second_turn_fix()
+        self.assertEqual(["notes/cache.json"], project_delivery.verification_excludes(self.state, self.root))
+        self.state["turns"][0]["previous"]["workflow"] = {}
+        self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
+
+    def test_broad_discussion_approval_does_not_hide_an_unrequested_data_file(self):
+        self.state["task"] = "Compare caches and write notes/cache.json."
+        self._complete_document_turn("discuss", "notes/settings.json", "{}\n", approved_path="notes")
+        self._start_second_turn_fix(request="Build it and write notes/settings.json.")
+        self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
+
+    def test_document_turn_needs_intact_provenance_and_unlinked_unchanged_bytes(self):
+        def refused():
+            with self.assertRaisesRegex(ValueError, "wholly within"):
+                delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+            self.assertEqual(self.parent, self.git("rev-parse", "HEAD"))
+
+        outputs = self._discuss_design_build()
+        for index, (path, original) in enumerate(outputs):
+            with self.subTest(path=path):
+                validation = self.state["validation_archive"][index]["validation"]
+                validation["verdict"] = "FAIL"
+                refused()
+                validation["verdict"] = "PASS"
+                previous = self.state["turns"][index]["previous"]
+                artifacts = previous.pop("review_artifacts", None)
+                self.assertIn(path.relative_to(self.root).as_posix(), previous["wrote"])
+                refused()
+                previous["review_artifacts"] = artifacts
+                path.write_bytes(original + b"changed")
+                refused()
+                target = self.run / path.name
+                target.write_bytes(original)
+                path.unlink()
+                path.symlink_to(target)
+                refused()
+                path.unlink()
+                os.link(target, path)
+                refused()
+                target.unlink()
+                path.chmod(0o644)
+                self.assertEqual(2, len(project_delivery.verification_excludes(self.state, self.root)))
+
+    def test_a_validated_turn_cannot_hide_code_executables_or_undeclared_documents(self):
+        for kind, name, approved, mode in (
+            ("design", "notes/cache.py", "notes", 0o644),
+            ("discuss", "notes/cache.sh", "notes", 0o644),
+            ("discuss", "notes/package.json", "notes", 0o644),
+            ("discuss", "tests/cache.json", "tests", 0o644),
+            ("design", "notes/README.md", "notes", 0o644),
+            ("design", "notes/cache.md", "notes", 0o755),
+            ("discuss", "notes/cache.json", "other.json", 0o644),
+            ("build", "notes/cache.md", "notes", 0o644),
+        ):
+            with self.subTest(kind=kind, name=name):
+                self.setUp()
+                self.state["task"] = f"Write {name}."
+                self._complete_document_turn(kind, name, "output", approved_path=approved, mode=mode)
+                self._start_second_turn_fix()
+                self.assertEqual([], project_delivery.verification_excludes(self.state, self.root))
+                with self.assertRaisesRegex(ValueError, "wholly within"):
+                    delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
 
     def test_local_only_for_proof_requires_approved_delivery_and_unchanged_provenance(self):
         report, original = self._complete_first_turn_review("reports/findings.txt")

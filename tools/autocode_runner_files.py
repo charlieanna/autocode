@@ -1,10 +1,10 @@
-"""The runner-written and prior-review files a run recorded, and which still hold what it wrote.
+"""The runner-written and prior-turn documents a run recorded, and which still hold what it wrote.
 
 Shared by the package-write check (autocode_package_writes, #711), follow-up turn handoff
 (autocode_follow_up), atomic Git delivery / completion checks (autocode_git_delivery,
 autocode_git_reconcile) and task-worktree / PR / project delivery (autocode_worktrees,
-autocode_pull_request, autocode_project_delivery): an authenticated runner or prior-review
-report whose exact content, unlinked regular-file type (never a symlink, hardlink or symlinked
+autocode_pull_request, autocode_project_delivery): an authenticated runner report or prior-turn
+document whose exact content, unlinked regular-file type (never a symlink, hardlink or symlinked
 parent) and file mode are unchanged is kept local on disk and excluded from delivery commits
 unless the follow-up plan explicitly approves its path. A recorded file whose bytes, file type
 or mode changed (or any file without verified provenance) stays refused. Files an earlier,
@@ -29,14 +29,22 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_contract_identity as contracts
+    from . import autocode_discussion_scope as discussion_scope
+    from . import autocode_first_suite as first_suite
+    from . import autocode_project_kinds as project_kinds
     from . import autocode_source_scope as source_scope
     from . import autocode_source_snapshot as source_snapshot
     from . import autocode_util as util
+    from . import autocode_workflows as workflows
 except ImportError:
     import autocode_contract_identity as contracts
+    import autocode_discussion_scope as discussion_scope
+    import autocode_first_suite as first_suite
+    import autocode_project_kinds as project_kinds
     import autocode_source_scope as source_scope
     import autocode_source_snapshot as source_snapshot
     import autocode_util as util
+    import autocode_workflows as workflows
 
 # Runner-written files whose content the run recorded: (state key, path field, hash field).
 # Each stays a non-executable, single-link regular file matching its pinned sha256.
@@ -227,33 +235,61 @@ def _validated_turn_snapshots(state: RunState) -> tuple[dict, dict, list[str], d
     return before, completed, approved_paths, provenance
 
 
+def _turn_document(workflow: str, path: str, identity: str) -> bool:
+    """Keep review outputs, proposed designs and discussion notes separate from code and tests."""
+    if workflow == "review":
+        return True
+    if identity.startswith("executable:") or project_kinds.is_test_path(path):
+        return False
+    markdown = path.lower().endswith(".md")
+    if workflow == "design":
+        return markdown and Path(path).name.lower() != "readme.md"
+    return workflow == "discuss" and (markdown or first_suite.data_file(path) and not first_suite.manifest(path))
+
+
 def capture_review_artifacts(state: RunState, workspace) -> list[dict]:
-    """Authenticate regular-file review reports produced by the finished turn now handing off.
+    """Authenticate regular-file documents produced by the finished turn now handing off.
 
     Called by ``autocode_follow_up.accept`` while ``state`` is ``TASK_COMPLETE``. Captures exact
     content digest, POSIX permission mode, regular-file kind and verifiable provenance so later
-    turns can keep unchanged prior review reports local on disk and exclude them from delivery
+    turns can keep unchanged prior documents local on disk and exclude them from delivery
     commits unless explicitly approved. Never authenticates symlinks, hardlinks, symlinked
     parents, unapproved paths or files without provenance.
     """
     if state.get("status") != "TASK_COMPLETE":
         return []
-    kind = (state.get("workflow") or {}).get("kind")
+    kind = workflows.kind(state)
     captured: dict[str, dict] = {}
     if kind == "review":
         if (spec := _pinned_spec(state.get("review"), "report_path", "report_sha256")) and (
             pinned := _matched_artifact(workspace, spec[0], spec[1], None)
         ):
             captured[pinned["path"]] = {**pinned, "provenance": {"source": "review"}}
+    elif kind == "design":
+        design = state.get("design_review")
+        if (
+            isinstance(design, dict)
+            and design.get("mode") == "review"
+            and (spec := _pinned_spec(design, "report_path", "report_sha256"))
+            and (pinned := _matched_artifact(workspace, spec[0], spec[1], None))
+        ):
+            captured[pinned["path"]] = {**pinned, "provenance": {"source": "design_review"}}
+    if isinstance(kind, str) and kind in workflows.NON_BUILD_WORKFLOWS:
         snaps = _validated_turn_snapshots(state)
         if snaps is not None:
             before, completed, approved_paths, provenance = snaps
+            # Only the finished turn sees all its own clarifications without later requests.
+            requested = (
+                discussion_scope.requested_files(discussion_scope.user_texts(state)) if kind == "discuss" else None
+            )
             for path, identity in sorted(completed["files"].items()):
                 if (
                     before["files"].get(path) == identity
                     or util.inventory_excluded(path)
                     or not isinstance(identity, str)
                     or not _in_scope(path, approved_paths)
+                    or (requested is not None and path not in requested)
+                    or not _turn_document(kind, path, identity)
                 ):
                     continue
                 is_exec = identity.startswith("executable:")
@@ -272,20 +308,11 @@ def capture_review_artifacts(state: RunState, workspace) -> list[dict]:
                         "kind": "file",
                         "provenance": dict(provenance),
                     }
-    elif kind == "design":
-        design = state.get("design_review")
-        if (
-            isinstance(design, dict)
-            and design.get("mode") == "review"
-            and (spec := _pinned_spec(design, "report_path", "report_sha256"))
-            and (pinned := _matched_artifact(workspace, spec[0], spec[1], None))
-        ):
-            captured[pinned["path"]] = {**pinned, "provenance": {"source": "design_review"}}
     return [captured[path] for path in sorted(captured)]
 
 
 def _verified_turn_entries(state: RunState) -> dict[str, tuple[str, int]]:
-    """Re-verify every prior review turn's recorded artifacts against runner provenance in ``state``."""
+    """Re-verify prior turns' recorded documents against runner provenance in ``state``."""
     entries: dict[str, tuple[str, int]] = {}
     turns = state.get("turns") or []
     if not isinstance(turns, list):
@@ -318,7 +345,11 @@ def _verified_turn_entries(state: RunState) -> dict[str, tuple[str, int]]:
         if not isinstance(previous, dict):
             continue
         workflow = previous.get("workflow")
-        if workflow not in ("review", "design") or previous.get("status") != "TASK_COMPLETE":
+        if (
+            not isinstance(workflow, str)
+            or workflow not in workflows.NON_BUILD_WORKFLOWS
+            or previous.get("status") != "TASK_COMPLETE"
+        ):
             continue
         artifacts = previous.get("review_artifacts")
         if not isinstance(artifacts, list):
@@ -356,7 +387,7 @@ def _verified_turn_entries(state: RunState) -> dict[str, tuple[str, int]]:
                 ):
                     entries[path] = (cast(str, saved), cast(int, saved_mode))
             elif source == "validated_turn":
-                if workflow != "review" or raw_run_dir is None or resolved_run_dir is None or not turn_stages:
+                if raw_run_dir is None or resolved_run_dir is None or not turn_stages:
                     continue
                 contract_hash = prov.get("contract_hash")
                 source_revision = prov.get("source_revision")
@@ -413,13 +444,14 @@ def _verified_turn_entries(state: RunState) -> dict[str, tuple[str, int]]:
                     before["files"].get(path) != expected_identity
                     and completed["files"].get(path) == expected_identity
                     and not util.inventory_excluded(path)
+                    and _turn_document(workflow, path, expected_identity)
                 ):
                     entries[path] = (cast(str, saved), cast(int, saved_mode))
     return entries
 
 
 def runner_files(state: RunState, workspace) -> tuple[set[str], set[str]]:
-    """(authenticated runner/prior-review files recorded for this run, those still intact on disk)."""
+    """(authenticated runner/prior-turn files recorded for this run, those still intact on disk)."""
     # Historical turns come before current-turn runner reports so a newer report at the same path wins,
     # while a legacy report carried with an identical digest retains its exact recorded file mode.
     entries: dict[str, tuple[str, int | None]] = dict(_verified_turn_entries(state))
@@ -437,6 +469,6 @@ def runner_files(state: RunState, workspace) -> tuple[set[str], set[str]]:
 
 
 def local_only(state: RunState, workspace, approved_paths) -> set[str]:
-    """Authenticated unchanged runner/prior-review files outside ``approved_paths`` to keep local."""
+    """Authenticated unchanged runner/prior-turn files outside ``approved_paths`` to keep local."""
     _, unchanged = runner_files(state, workspace)
     return {name for name in unchanged if not _in_scope(name, approved_paths)}
