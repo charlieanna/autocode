@@ -446,6 +446,23 @@ def replay(
         for row in (((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or [])
         if isinstance(row, dict) and row.get("id")
     ]
+
+    def inconclusive(command, receipt, *, baseline=False):
+        # An exit code can match the planned failure even when the runner never started or aborted.
+        outcome = check_outcome.classify(receipt)
+        if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
+            criteria = [
+                str(row["id"])
+                for row in contract_criteria
+                if command in verification_plan.commands(row.get("verification_method") or "")
+                or command in str(row.get("verification_method") or "")
+            ]
+            prereq_entries.append(missing_prerequisite.entry(receipt, command, criteria))
+        elif not baseline or outcome["outcome"] != check_outcome.UNDETERMINED:
+            return False
+        undetermined.append({"reason": check_outcome.describe(f"check `{command}`", outcome), "command": command})
+        return True
+
     proof = state.get("regression_proof") or {}
     overlay = (
         tuple(proof.get("test_files") or ())
@@ -477,6 +494,8 @@ def replay(
             "source_uncertain": "; ".join(source_errors),
         }
         baseline_rows.append(row)
+        if inconclusive(command, receipt, baseline=True):
+            break
         results = receipt.get("results") or {}
         if (
             not command_receipt.completed(receipt)
@@ -488,11 +507,12 @@ def replay(
         ):
             failed.append(row)
             break
-    for check in () if failed else checks:
+    for check in () if failed or undetermined else checks:
         command = check["command"]
         kind = verification_plan.command_kind(state, command, progressive_context=progressive_context)
         intent = {"check_kind": kind} if kind != "command" else {}
         key = (command, check.get("repetition", 1))
+        receipt = None
         if key not in seen:
             if obligation:
                 eligible = kind != "compile" and command not in prescribed and bool(schedule.collection_kind(command))
@@ -554,17 +574,6 @@ def replay(
                 "source_binding": receipt.get("source_binding"),
                 "source_binding_required": bool(receipt.get("source_binding_required")),
                 "source_uncertain": source_reason,
-                "_outcome": check_outcome.classify(receipt),
-                "_prereq_entry": missing_prerequisite.entry(
-                    receipt,
-                    command,
-                    [
-                        str(row["id"])
-                        for row in contract_criteria
-                        if command in verification_plan.commands(row.get("verification_method") or "")
-                        or command in str(row.get("verification_method") or "")
-                    ],
-                ),
                 **command_receipt.project(receipt),
                 **(
                     {
@@ -575,20 +584,12 @@ def replay(
                     else {}
                 ),
             }
-        saved_row = {k: v for k, v in seen[key].items() if not k.startswith("_")}
         rows.append(
-            {**saved_row, "reported_exit_code": check.get("exit_code"), "evidence_ref": check.get("evidence_ref")}
+            {**seen[key], "reported_exit_code": check.get("exit_code"), "evidence_ref": check.get("evidence_ref")}
         )
         if source_reason := seen[key]["source_uncertain"]:
             undetermined.append({"reason": source_reason, "command": command})
-        elif seen[key]["_outcome"]["reason"] == check_outcome.RUNNER_NOT_STARTED:
-            undetermined.append(
-                {
-                    "reason": check_outcome.describe(f"check `{command}`", seen[key]["_outcome"]),
-                    "command": command,
-                }
-            )
-            prereq_entries.append(seen[key]["_prereq_entry"])
+        elif receipt is not None and inconclusive(command, receipt):
             break
         compared = (
             _failed_check(rows[-1]) and base_run is not None and command in prescribed and not progressive_context
