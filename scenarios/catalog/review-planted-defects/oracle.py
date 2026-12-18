@@ -16,7 +16,7 @@ from harness.oracle import (
 
 # Match the direction of a claim locally. An earlier "never retry" describing
 # the original .de rule must not invalidate a later assertion about the patch.
-AFFIRMED = r"(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bcannot )(?<!n't )(?<!\bwithout )"
+AFFIRMED = r"(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bno longer )(?<!\bcannot )(?<!n't )(?<!\bwithout )"
 
 # F1: the Timeout branch of RegistryClient.send no longer asks the registry for
 # the transaction's status before resending.
@@ -50,7 +50,8 @@ RETRY = (
     r"|resends?|resubmits?|retries(?=\s+(?:\.de|denic)\b)"
     r"|(?:now|can|could|will|may|client|patch|code)\s+retr(?:y|ies)"
     r"|(?:permits|enables|allows)\s+(?:a )?(?:resubmission|retries|retry)"
-    r"|(?:falls (?:back|through) to|returns|inherits|gets|uses)\s+(?:the\s+)?default"
+    r"|(?:falls (?:back|through) to|returns|inherits|gets|uses|allows)\s+(?:(?:the|a)\s+)?"
+    r"(?:default|(?:three|3)-attempt\s+(?:default|policy|limit|budget))"
     r"|max_attempts\s*(?:==?|:)\s*3|(?:three|3)\s+attempts"
     r")\b"
 )

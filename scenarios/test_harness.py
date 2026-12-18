@@ -346,6 +346,27 @@ class ReviewFindingEvidenceTests(unittest.TestCase):
                 for term in (".com", ".net", "SESSION_LIMIT_EXCEEDED", "four attempts", "0.5 seconds", ".org"):
                     self.assertIn(term, brief)
 
+    def test_both_reviews_define_the_supported_interface(self):
+        for case in ("review-planted-defects", "review-then-fix"):
+            brief = catalog.load(case).brief
+            self.assertIn("policy_for", brief)
+            self.assertIn("module-level tables are internal", brief)
+
+    def test_de_attempt_budget_needs_an_affirmative_regression(self):
+        for case in ("review-planted-defects", "review-then-fix"):
+            rule = catalog.load(case)._oracle_module().PLANTED["finds_de_policy_regression"]
+            for claim, expected in (
+                ("DENIC gets the three-attempt default instead of its one-attempt policy.", True),
+                ("The patch allows a 3-attempt policy for .de.", True),
+                ("DENIC no longer uses the three-attempt default.", False),
+                ("The three-attempt policy for .com does not apply to DENIC.", False),
+                ("DENIC does not get a three-attempt policy.", False),
+                ("The patch drops .de. Another registry gets a 3-attempt policy.", False),
+            ):
+                with self.subTest(case=case, claim=claim):
+                    finding = {"file": "regclient/policies.py", "lines": [35, 39], "summary": claim}
+                    self.assertEqual(expected, oracle.finding_matches(finding, **rule))
+
     def test_finding_matches_rejects_location_only_and_vague_findings(self):
         planted = catalog.load("review-planted-defects")._oracle_module()
         vacuous = catalog.load("review-vacuous-tests")._oracle_module()
