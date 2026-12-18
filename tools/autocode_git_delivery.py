@@ -46,6 +46,12 @@ except ImportError:
     from autocode_runner_files import local_only as local_runner_files
 
 
+class GitTimeout(ValueError):
+    """The supervised Git process tree stopped at the deadline."""
+
+    prepared = False
+
+
 def git(workspace, *args, env=None, data=None):
     """Bound Git plus its hooks to an owned process tree; preserve Git configuration."""
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, tempfile.TemporaryFile() as source:
@@ -61,7 +67,7 @@ def git(workspace, *args, env=None, data=None):
         )
         code, expired, _ = processes.wait(child, 60)
         if expired:
-            raise ValueError("Git delivery timed out; inspect the durable receipt and Git state before retrying")
+            raise GitTimeout(f"Git {args[0]} timed out after 60 seconds")
         if code:
             errors.seek(0)
             raise ValueError("Git delivery refused: " + errors.read().decode(errors="replace").strip())
@@ -256,6 +262,35 @@ def commit(workspace, current, spec, path, intent):
     if not index.is_absolute():
         index = Path(workspace) / index
     lock = index.with_name(index.name + ".lock")
+    original_index = util.file_hash(index) if index.exists() else None
+    prior = util.file_hash(path) if path.exists() else None
+    for attempt in range(2):
+        try:
+            return _commit_once(workspace, current, spec, path, intent, index, lock)
+        except GitTimeout as error:
+            head = git(workspace, "rev-parse", "HEAD").decode().strip()
+            unchanged = (util.file_hash(index) if index.exists() else None) == original_index
+            receipt = util.file_hash(path) if path.exists() else None
+            if (
+                attempt
+                or error.prepared
+                or receipt != prior
+                or not unchanged
+                or lock.exists()
+                or head != current["head"]
+                or scope.snapshot(workspace, state) != current
+            ):
+                phase = util.read(path).get("phase") if receipt else "absent"
+                raise ValueError(
+                    f"{error}. HEAD={head}, expected={current['head']}, receipt={phase}, "
+                    f"index unchanged={unchanged}, index lock={lock.exists()}. "
+                    "Check git status and git log -1 before resuming delivery."
+                ) from error
+
+
+def _commit_once(workspace, current, spec, path, intent, index, lock):
+    state = intent["state_scope"]
+    prepared = False
     descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         with (
@@ -304,6 +339,7 @@ def commit(workspace, current, spec, path, intent):
             durable = {key: value for key, value in intent.items() if key != "state_scope"}
             durable.update(tree=tree, phase="prepared")
             util.atomic_json(path, durable)
+            prepared = True
             if git(workspace, "rev-parse", "HEAD").decode().strip() != current["head"]:
                 raise ValueError("Git HEAD changed before atomic delivery")
             if intent["reconciled_commits"]:
@@ -312,6 +348,15 @@ def commit(workspace, current, spec, path, intent):
                 git(workspace, "update-ref", "HEAD", intent["parent"], current["head"])
             try:
                 git(workspace, "commit", "-m", spec["message"], env=environment)
+            except GitTimeout:
+                # A post-commit hook can outlive publication. Never run hooks twice.
+                published = git(workspace, "log", "-1", "--format=%P%n%T%n%B").decode().strip()
+                if (
+                    published != f"{intent['parent']}\n{tree}\n{spec['message'].strip()}"
+                    or util.read(path) != durable
+                    or git(workspace, "write-tree", env=environment).decode().strip() != tree
+                ):
+                    raise
             except ValueError:
                 if (
                     intent["reconciled_commits"]
@@ -337,6 +382,9 @@ def commit(workspace, current, spec, path, intent):
             ) != (commit_files, local_kept):
                 raise ValueError("Source changed in a Git hook; fresh work requires reconciliation before completion")
             return durable
+    except GitTimeout as error:
+        error.prepared = prepared
+        raise
     finally:
         lock.unlink(missing_ok=True)
 
@@ -457,7 +505,11 @@ def prepare(state: RunState, workspace, current):
         if rebound_now:
             receipt = _rebound(state, workspace, path, receipt, spec, current)
         if receipt.get("phase") != "committed":
-            raise ValueError("A prior Git delivery is uncertain; inspect its receipt and Git state before retrying")
+            raise ValueError(
+                f"Unconfirmed Git delivery. HEAD={current['head']}, parent={receipt.get('parent')}, "
+                f"receipt={receipt.get('phase')}, tree={receipt.get('tree')}. "
+                "Check git status and git log -1 before resuming delivery."
+            )
         state["git_delivery"] = {"commit": receipt["commit"], "receipt_sha256": util.file_hash(path)}
         if ready(state, current):
             validation = state.get("validation") or {}
