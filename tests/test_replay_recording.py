@@ -923,6 +923,19 @@ class RevalidatedAdmissionTests(unittest.TestCase):
 
 
 class SemanticActionTests(unittest.TestCase):
+    def test_question_delegation_must_match_when_recorded(self):
+        question = {"id": "Q1", "question": "Which queue?", "allow_custom": True}
+        action = {
+            "kind": "answer",
+            "match": {"kind": "answer", "questions": [question]},
+            "payload": {"question_id": "Q1", "text": "build"},
+        }
+        view = {"needs": {"kind": "answer", "questions": [{**question, "delegable": False}]}}
+        self.assertEqual(action["payload"], recording.match_action(None, action, view))
+        question["delegable"] = True
+        with self.assertRaisesRegex(ValueError, "operator request differs"):
+            recording.match_action(None, action, view)
+
     def test_matching_semantic_question_uses_fresh_public_request_without_copying_old_token(self):
         questions = [{"id": "Q-1", "question": "Use punctuation?"}]
         action = {
@@ -1041,7 +1054,7 @@ class SemanticActionTests(unittest.TestCase):
         # 4: checkpoint_answer projects allow_custom=False matching blocker status-view.
         self.assertEqual(checkpoint_view, actions[4]["match"]["questions"])
 
-        # New 6-key match_action checks allow_custom strictly.
+        # Recorded answer attributes must match.
         live_view = {"needs": {"kind": "answer", "questions": copy.deepcopy(before_q1), "resolver_token": "tok"}}
         self.assertEqual(actions[1]["payload"], recording.match_action(None, actions[1], live_view))
         flipped = copy.deepcopy(actions[1])
@@ -1049,13 +1062,15 @@ class SemanticActionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operator request differs"):
             recording.match_action(None, flipped, live_view)
 
-        # Pre-#3685 5-key recordings (without allow_custom) still match 6-key status-view questions,
+        # Pre-#3685 5-key recordings still match current status-view questions,
         # while still refusing semantic differences in question text, options, or question count.
         legacy_action = {
             "kind": "answer",
             "match": {
                 "kind": "answer",
-                "questions": [{k: v for k, v in row.items() if k != "allow_custom"} for row in before_q1],
+                "questions": [
+                    {k: v for k, v in row.items() if k not in ("allow_custom", "delegable")} for row in before_q1
+                ],
             },
             "payload": {"question_id": "Q1", "text": "Plain text"},
         }

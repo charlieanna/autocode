@@ -1525,12 +1525,11 @@ def match_action(recording, action, view):
     recorded_questions = expected.get("questions")
     selected_questions = selected.get("questions")
     if isinstance(recorded_questions, list) and isinstance(selected_questions, list):
-        # Pre-#3685 recordings omitted allow_custom on recorded question projections; compare
-        # allow_custom strictly when recorded while keeping 5-key bundles replayable (#3650).
+        # Replay older questions without attributes added later. Compare each flag when recorded.
         selected = {
             **selected,
             "questions": [
-                {k: v for k, v in row.items() if k != "allow_custom" or "allow_custom" in exp}
+                {k: v for k, v in row.items() if k not in ("allow_custom", "delegable") or k in exp}
                 if isinstance(row, dict) and isinstance(exp, dict)
                 else row
                 for row, exp in zip(selected_questions, recorded_questions, strict=True)

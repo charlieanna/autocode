@@ -1033,6 +1033,21 @@ class RunViewTests(unittest.TestCase):
             run_view.needs(state),
         )
 
+    def test_questions_keep_explicit_delegation_separate_from_custom_answers(self):
+        state = {
+            "status": "WAITING_FOR_USER",
+            "pending_questions": [
+                {"id": "runner", "delegable": False, "options": ["Provide the registered runner name."]},
+                {"id": "format", "delegable": True, "proposed_default": "JSON"},
+                {"id": "legacy"},
+            ],
+        }
+        runner, formatting, legacy = run_view.needs(state)["questions"]
+        self.assertIs(runner["allow_custom"], True)
+        self.assertIs(runner.get("delegable"), False)
+        self.assertIs(formatting.get("delegable"), True)
+        self.assertNotIn("delegable", legacy)
+
     def test_questions_carry_their_defaults(self):
         state = {
             "status": "WAITING_FOR_USER",
