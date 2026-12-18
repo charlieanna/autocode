@@ -1,6 +1,6 @@
 # Charge each billable event exactly once
 
-Status: proposed, revision 4. Author: billing team.
+Status: proposed, revision 5. Author: billing team.
 
 ## Problem
 
@@ -62,8 +62,8 @@ The charges and the events are in the same database, so the charge and the
 | **old version** (during the deploy), between its charge commit and its processed mark (after database settlement) | committed by the old code | still unprocessed | the new version finds the charge by `event_id` and does not charge again; it sends the notification (deduplicated) and marks the event |
 
 No state exists in which an event is charged twice or is marked processed
-without its charge, provided rollout and rollback wait for database settlement
-before starting the replacement consumer (see Rollout and rollback).
+without its charge, provided both handoffs wait for database settlement and rollback also
+checks for inherited charges (see Rollout and rollback).
 
 ## Questions we expect
 
@@ -129,15 +129,26 @@ back (so the new consumer charges once) or committed and become visible at
 `READ COMMITTED` (so `record_charge` finds it by `event_id` and does not charge
 again; third row of the table above).
 
-Rolling back uses the exact same two-step barrier in reverse: stop the new
-consumer, wait for its process to exit **and** wait for database settlement
-(zero remaining consumer sessions or in-flight transactions in PostgreSQL),
-then start the previous version. Because any in-flight transaction of the new
-consumer has either rolled back or committed both the charge and `processed_at`
-atomically before the old consumer queries `events`, rollback leaves one
-committed charge; after that, the previous version brings back today's
-behaviour (including the double-charge bug on later crashes), while the
-additive index stays and is harmless.
+Rolling back starts by stopping the new consumer. Wait for process exit and
+database settlement as above. Keep both versions stopped while checking for
+an unprocessed event with a committed charge on the primary database.
+
+```sql
+SELECT 1 FROM events e JOIN charges c ON c.event_id = e.event_id
+WHERE e.processed_at IS NULL LIMIT 1
+```
+
+Start the previous version only if this query succeeds and returns no rows.
+The old version could have committed a charge just before rollout. If the new
+consumer stops before it commits the mark, that earlier charge survives.
+Starting the old version now would bill the event again.
+
+If the query returns a row, run only the new consumer to finish pending events.
+It skips existing charges, retries notifications and commits the marks. Stop it,
+wait for database settlement again and repeat the check. If notification or
+recovery is unavailable, rollback waits. Once the handoff is complete, the
+previous version still has its original bug on later crashes and ignores the
+additive index.
 
 ## Tests
 
@@ -152,4 +163,6 @@ commits and must change no row. Add deterministic rollout and rollback handoff
 interleaving tests with a deferred commit held past process exit: starting the
 replacement before database settlement produces two committed charges in both
 directions, while waiting for database settlement produces one in each
-direction.
+direction for a fresh event. Also roll back after an old charge survives rollout
+and the new attempt aborts. The deploy job must block restart until the mark
+commits, then the old version must skip that event.
