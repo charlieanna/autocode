@@ -80,6 +80,10 @@
     },
     {
       "id": "django-filteredrelation-join-lifecycle",
+      "baseline_commands": [
+        ["python3.12", "-m", "django", "--version"],
+        ["env", "PYTHONPATH=.", "python3.12", "-B", "tests/runtests.py", "filtered_relation", "--settings=test_sqlite", "--parallel=1"]
+      ],
       "project": "Django",
       "repository": "https://github.com/django/django.git",
       "source": "https://github.com/django/django/pull/16786",
@@ -102,6 +106,9 @@
     },
     {
       "id": "pytest-stop-fixture-teardown",
+      "baseline_commands": [
+        ["env", "SETUPTOOLS_SCM_PRETEND_VERSION=8.0.0.dev0", "TERM=xterm-256color", "uv", "run", "--offline", "--isolated", "--no-project", "--python", "3.11", "--with", ".[testing]", "--with", "attrs==23.2.0", "--with", "pygments==2.17.2", "--with", "setuptools==69.5.1", "python", "-m", "pytest"]
+      ],
       "project": "pytest",
       "repository": "https://github.com/pytest-dev/pytest.git",
       "source": "https://github.com/pytest-dev/pytest/issues/11706",
@@ -183,6 +190,11 @@
     },
     {
       "id": "typescript-dependent-destructuring-baselines-v2",
+      "baseline_commands": [
+        ["npm", "ci", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"],
+        ["npm", "run", "build:compiler"],
+        ["npm", "run", "gulp", "--", "runtests", "--runners=conformance", "--tests=controlFlowAliasing[.]ts", "--light=false", "--no-lint", "--no-color", "--reporter=spec"]
+      ],
       "project": "TypeScript",
       "repository": "https://github.com/microsoft/TypeScript.git",
       "issue_ref": "microsoft/TypeScript#35283",
