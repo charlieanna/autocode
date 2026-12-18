@@ -816,7 +816,10 @@ def requirements() -> list[dict]:
 
 def source_refs() -> list[str]:
     """AutoCode requires planning to cite real files once the workspace has any."""
-    tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True).stdout.split()
+    # Shared memory can be tracked, but runner files are never source citations.
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", ":(exclude,glob)**/.autocode/**"], capture_output=True, text=True
+    ).stdout.split("\0")[:-1]
     if CONFIG.get("fault") == "host_edit_during_requirements" and Path("host_probe.txt").is_file():
         tracked.append("host_probe.txt")  # the host agent's file is in the folder now
     return tracked[:8] or ["task"]

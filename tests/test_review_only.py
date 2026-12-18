@@ -787,11 +787,19 @@ class ReviewRun(unittest.TestCase):
 
 class ReviewModeCliTests(ReviewRun):
     def test_review_mode_writes_only_its_findings_and_shows_them_as_the_result(self):
+        memory = self.workspace / ".autocode/project.json"
+        memory.parent.mkdir(exist_ok=True)
+        original_memory = json.dumps(
+            dict(version=1, framework=None, test_command=None, conventions=[], routes=[], human_pause_states=[])
+        ).encode()
+        memory.write_bytes(original_memory)
+        subprocess.run(["git", "add", "--force", ".autocode/project.json"], cwd=self.workspace, check=True)
         before = self.tracked()
         run, done = self.approved()
         self.assertEqual("TASK_COMPLETE", done["status"], done.get("stop_reason"))
         self.assertEqual(before, {name: self.tracked()[name] for name in before}, "no project file changed")
         self.assertEqual({review_only.REPORT}, set(self.tracked()) - set(before))
+        self.assertEqual(memory.read_bytes(), original_memory)
         state = json.loads((run.run_dir / "state.json").read_text())
         self.assertEqual(True, state["settings"]["review_only"])
         self.assertEqual(("review", "user"), (state["workflow"]["kind"], state["workflow"]["source"]))
