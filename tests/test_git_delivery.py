@@ -1281,6 +1281,109 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertNotIn("notes/audit.txt", proof["source_files"])
         self.assertEqual(original, report.read_bytes())
 
+    def _seed_input_custody_proof(self):
+        (self.root / "app.py").write_text("def limit(n):\n    return n\n")
+        (self.root / "test_small.py").write_text(
+            "import unittest, app\nclass Original(unittest.TestCase):\n"
+            "    def test_small(self):\n        self.assertEqual(3, app.limit(3))\n"
+        )
+        (self.root / "audit.txt").write_text("base\n")
+        self.git("add", "app.py", "test_small.py", "audit.txt")
+        self.git("commit", "-qm", "tested base")
+        self.parent = self.state["base_commit"] = self.git("rev-parse", "HEAD")
+        self.state["settings"]["regression"] = {"test_command": "python3 -m unittest discover"}
+
+    def _write_limit_fix(self):
+        (self.root / "app.py").write_text("def limit(n):\n    if n > 10:\n        return 9\n    return n\n")
+        (self.root / "test_app.py").write_text(
+            "import unittest, app\nfrom pathlib import Path\nclass Limit(unittest.TestCase):\n"
+            "    def test_limit(self):\n"
+            "        self.assertEqual([10, 9, 9], [app.limit(n) for n in (10, 11, 50)])\n"
+            "        self.assertEqual('base\\n', Path('audit.txt').read_text())\n"
+            "        self.assertFalse(Path('notes/cache.json').exists())\n"
+            "        self.assertFalse(Path('proposals/cache.md').exists())\n"
+        )
+        self.state["next_stage"] = "tester"
+
+    def test_post_commit_input_custody_uses_the_delivered_tree_across_mutation_windows(self):
+        self._seed_input_custody_proof()
+        outputs = self._discuss_design_build()
+        self._write_limit_fix()
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        collect = regression.mutation_check.collect_selected_tests
+
+        def sliced(*args, **kwargs):
+            # End the first window after a few real commands, then finish the rest normally.
+            if kwargs.get("previous"):
+                return collect(*args, **kwargs)
+            elapsed = 0
+
+            def run(*parameters):
+                nonlocal elapsed
+                elapsed += 400
+                return args[-1](*parameters)
+
+            return collect(*args[:-1], run, clock=lambda: elapsed, **kwargs)
+
+        with patch.object(regression.mutation_check, "collect_selected_tests", side_effect=sliced):
+            proof = regression.prove(self.state, self.root, self.run, all_due=True)
+        self.assertEqual("PASS", proof["verdict"], proof.get("failures", []) + proof.get("unverified", []))
+        self.assertEqual([], proof["changed_code_inputs"]["custody_gaps"])
+        self.assertIn("mutation_continuation", proof)
+        self.assertEqual("PASS", proof["changed_code_evidence"]["status"], proof["changed_code_evidence"])
+        for path, original in outputs:
+            self.assertEqual(original, path.read_bytes())
+
+    def test_pre_commit_input_custody_uses_the_tracked_report_base_blob(self):
+        self._seed_input_custody_proof()
+        report, original = self._complete_first_turn_review("audit.txt", "new review\n")
+        self._start_second_turn_fix()
+        self._write_limit_fix()
+        proof = regression.prove(self.state, self.root, self.run, all_due=True)
+        self.assertEqual("PASS", proof["verdict"], proof.get("failures", []) + proof.get("unverified", []))
+        self.assertEqual([], proof["changed_code_inputs"]["custody_gaps"])
+        self.assertEqual("PASS", proof["changed_code_evidence"]["status"], proof["changed_code_evidence"])
+        self.assertEqual(original, report.read_bytes())
+
+    def test_input_custody_rejects_a_claimed_exclusion_without_authenticated_turns(self):
+        tree = self.run / "copy"
+        tree.mkdir()
+        for name in (".gitignore", "app.py", "test_app.py"):
+            shutil.copyfile(self.root / name, tree / name)
+        proof = {"source_revision": self.current["revision"], "verdict": verify.UNVERIFIED}
+        regression.changed_code.collect(
+            proof, {"base": self.parent}, None, self.root, self.run, tree, {"local_only": ["app.py"]}
+        )
+        self.assertTrue(proof["changed_code_inputs"]["custody_gaps"])
+        self.assertEqual("UNVERIFIED", proof["changed_code_evidence"]["status"])
+
+    def test_input_custody_checks_approved_paths_and_the_absence_of_untracked_local_files(self):
+        self._discuss_design_build("proposals/cache.md")
+        tree = self.run / "copy"
+        tree.mkdir()
+        for name in (".gitignore", "app.py", "test_app.py"):
+            shutil.copyfile(self.root / name, tree / name)
+        proof = {"source_revision": scope.snapshot(self.root, self.state)["revision"], "verdict": verify.UNVERIFIED}
+        context = {"local_only": project_delivery.verification_excludes(self.state, self.root)}
+
+        def gaps():
+            regression.changed_code.collect(
+                proof, {"base": self.parent}, None, self.root, self.run, tree, context, state=self.state
+            )
+            return proof["changed_code_inputs"]["custody_gaps"]
+
+        self.assertIn("proposals/cache.md (before checks)", gaps())
+        shutil.copytree(self.root / "proposals", tree / "proposals")
+        self.assertEqual([], gaps())
+        (tree / "app.py").write_text("changed\n")
+        self.assertIn("app.py (after checks)", gaps())
+        shutil.copyfile(self.root / "app.py", tree / "app.py")
+        shutil.copytree(self.root / "notes", tree / "notes")
+        self.assertIn("notes/cache.json (before checks)", gaps())
+        shutil.rmtree(tree / "notes")
+        (self.root / "notes/cache.json").chmod(0o600)
+        self.assertIn("notes/cache.json (before checks)", gaps())
+
     def test_two_turn_review_then_fix_keeps_authenticated_report_local_through_final_delivery(self):
         report, report_bytes = self._complete_first_turn_review()
         expected_mode = stat.S_IMODE(report.lstat().st_mode)

@@ -2424,6 +2424,7 @@ def _proving(
             out if family is None else family,
             kept[-1],
             execution_context,
+            state=state,
             source_paths=source_scope.paths(state),
             previous=saved if family is not None and proof.get("verdict") == verify.PASS else None,
             evidence_dir=out / "mutation-check",
