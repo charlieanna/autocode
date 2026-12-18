@@ -21,6 +21,7 @@ import autocode_resolver_human as human
 import autocode_run_actions as run_actions
 import autocode_run_view as run_view
 import autocode_support as support
+from autocode_taskrun import TaskRun
 
 from . import test_resolver_human, test_subprocess
 from .operational_fixtures import legacy_publication, legacy_response, save_legacy_checkpoint
@@ -177,6 +178,82 @@ class HumanPublicationTests(unittest.TestCase):
         self.assertIsNone(human.current(self.state))
         self.assertNotIn("pending_human_response", self.state["resolver"])
         self.assertFalse(self.state["resolver"].get("human_response_resolutions"))
+
+    def test_rejected_stale_plan_requests_do_not_end_the_run(self):
+        self.contract()
+        self.state["goal_contract"]["approval_status"] = "approved"
+        for scope, fields in (
+            ("goal_approval", {"status": "AWAITING_GOAL_APPROVAL"}),
+            ("clarification", {"questions": [self.question]}),
+        ):
+            with self.subTest(scope=scope):
+                state = copy.deepcopy(self.state)
+                proposal = human.queue(state, scope, {"stage": "draft_plan"}, **fields)
+                runner.normalize_human_boundary(state, Path(state["run_dir"]))
+                self.assertEqual("reject", state["resolver"]["human_disposition"]["action"])
+                self.assertIsNone(runner.stop_policy.applied_stop(state))
+                self.assertIsNone(human.current(state))
+                self.assertEqual(proposal, state[human.PRIVATE])
+                self.assertEqual(self.state["goal_contract"], state["goal_contract"])
+
+    def test_rejected_question_ends_once_with_the_original_reason(self):
+        run = Path(self.state["run_dir"])
+        for scope, question in (
+            ("blocker", "Should we replace the 12 ms wait in a flaky test?"),
+            ("goal_change", "Should formatting work beyond Python's recursion limit?"),
+        ):
+            with self.subTest(scope=scope):
+                state = copy.deepcopy(self.state)
+                proposal = human.queue(
+                    state,
+                    scope,
+                    {"stage": "resolve"},
+                    request={**self.request(), "kind": scope, "decision_needed": question},
+                    next_stage="review_completion",
+                )
+                runner.normalize_human_boundary(state, run)
+                disposition = state["resolver"]["human_disposition"]
+                self.assertEqual("reject", disposition["action"])
+                view = run_view.view(state, run_dir=run, workspace=self.root)
+                self.assertIsNone(view["needs"])
+                self.assertIsNone(view["next_command"])
+                self.assertIsNone(view["chat"]["input"])
+                self.assertFalse(view["done"])
+                outcome = view["recovery"]["outcome"]
+                self.assertEqual("could_not_finish", outcome["result"])
+                self.assertEqual(disposition["reason"], outcome["evidence"]["rejection_reason"])
+                self.assertNotIn(human.PRIVATE, state)
+                self.assertEqual(proposal, disposition["proposal"])
+                before = copy.deepcopy(state)
+                runner.normalize_human_boundary(state, run)
+                self.assertEqual(before, state)
+
+    def test_rejection_keeps_an_existing_correction_and_cannot_end_a_new_question(self):
+        run = Path(self.state["run_dir"])
+        human.queue(
+            self.state,
+            "blocker",
+            {"stage": "resolve"},
+            request={
+                **self.request(),
+                "decision_needed": "Should we replace the 12 ms wait in a flaky test?",
+                "correction": "verification_commands",
+            },
+            next_stage="review_completion",
+        )
+        runner.normalize_human_boundary(self.state, run)
+        self.assertEqual("reject", self.state["resolver"]["human_disposition"]["action"])
+        self.assertEqual({"kind": "continue", "action": "--resume-paused"}, run_view.needs(self.state))
+        runner.stop_policy.boundary_effects(self.state, [{"id": "p", "kind": "pause"}], runner.now)
+        runner.normalize_human_boundary(self.state, run)
+        self.assertEqual("PAUSED_INTERVENTION", self.state["status"])
+        runner.stop_policy.acknowledge_pause(self.state, runner.now())
+        runner.normalize_human_boundary(self.state, run)
+        self.assertEqual({"kind": "continue", "action": "--resume-paused"}, run_view.needs(self.state))
+        self.queue_question()
+        runner.normalize_human_boundary(self.state, run)
+        self.assertEqual([self.question], human.current(self.state)["questions"])
+        self.assertEqual("answer", run_view.needs(self.state)["kind"])
 
     def test_state_persistence_authorizes_before_progress_publication(self):
         self.queue_question()
@@ -347,6 +424,37 @@ class HumanResponseCLITests(unittest.TestCase):
     launch = test_subprocess.SubprocessFlow.launch
     saved = test_subprocess.SubprocessFlow.saved
     new_run_engine_args = ("--engine", "codex")
+
+    def test_saved_rejected_proposal_settles_in_one_public_advance(self):
+        self.launch(["Build greeting", "--no-chat"], 2)
+        directory, state = self.saved()
+        human.queue(
+            state,
+            "blocker",
+            {"stage": "resolve"},
+            request={
+                "kind": "blocker",
+                "decision_needed": "Should we replace the 12 ms wait in a flaky test?",
+                "impact": "The timing test fails intermittently on both base and candidate.",
+            },
+            next_stage="review_completion",
+        )
+        self.assertEqual("reject", human.evaluate(state))
+        state["runner"]["commit"] = "older"  # The archived checkpoint predates this settlement.
+        save_legacy_checkpoint(state, directory)
+        run = TaskRun(self.project, directory, command=self.entry, env=self.env, cwd=self.root, timeout=60)
+        view = run.advance_until_input(max_calls=1)
+        self.assertIsNone(view["needs"])
+        self.assertIsNone(view["next_command"])
+        self.assertFalse(view["done"])
+        self.assertEqual("could_not_finish", view["recovery"]["outcome"]["result"])
+        self.assertEqual(
+            state["resolver"]["human_disposition"]["reason"],
+            view["recovery"]["outcome"]["evidence"]["rejection_reason"],
+        )
+        _, after = self.saved()
+        for key in ("stages", "goal_contract", "settings", "answers", "user_events"):
+            self.assertEqual(state.get(key), after.get(key), key)
 
     def assert_spent_end(self, run, before):
         response = self.launch(["--run-dir", str(run), "--status"], 0)
