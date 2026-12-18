@@ -1979,14 +1979,13 @@ class AgentStepTests(unittest.TestCase):
         # #4330: status showed WAITING_FOR_USER while the controller that saved it was still exiting, and the
         # answer was refused with "Existing run process 13130 is active"; seconds later the same answer worked.
         view = {"status": "WAITING_FOR_USER", "done": False, "needs": {"kind": "answer", "resolver_token": "t"}}
-        busy = taskrun.TaskRunError(
-            "answer exited 2: autocode: Existing run process 13130 is active; leave it untouched", None
-        )
+        detail = "autocode: Existing run process 13130 is active; leave it untouched"
+        busy = taskrun.TaskRunError("answer exited 2: " + detail, subprocess.CompletedProcess([], 2, "", detail))
         left = {**view, "needs": {**view["needs"], "resolver_token": "t2"}}
         with (
-            mock.patch.object(taskrun.TaskRun, "status", return_value=view),
-            mock.patch.object(taskrun.TaskRun, "answer_many", side_effect=[busy, busy, left]) as answered,
-            mock.patch.object(agent_step.time, "sleep") as slept,
+            mock.patch.object(taskrun.TaskRun, "status", side_effect=[view, left]),
+            mock.patch.object(taskrun.TaskRun, "_invoke", side_effect=[busy, busy, None]) as answered,
+            mock.patch.object(taskrun.time, "sleep") as slept,
         ):
             summary = self.step.respond("answer", token="t", question_id="a", text="yes")
         self.assertEqual(3, answered.call_count)
@@ -1998,12 +1997,27 @@ class AgentStepTests(unittest.TestCase):
             with (
                 self.subTest(error=str(error)),
                 mock.patch.object(taskrun.TaskRun, "status", return_value=view),
-                mock.patch.object(taskrun.TaskRun, "answer_many", side_effect=error),
-                mock.patch.object(agent_step.time, "sleep"),
-                mock.patch.object(agent_step.time, "monotonic", side_effect=[0.0, *([999.0] * 5)]),
+                mock.patch.object(taskrun.TaskRun, "_invoke", side_effect=error),
+                mock.patch.object(taskrun.time, "sleep"),
+                mock.patch.object(taskrun.time, "monotonic", side_effect=[0.0, *([999.0] * 5)]),
                 self.assertRaisesRegex(agent_step.StepError, expected),
             ):
                 self.step.respond("answer", token="t", question_id="a", text="yes")
+
+    def test_an_uncertain_decision_never_replays_on_matching_partial_output(self):
+        view = {"status": "WAITING_FOR_USER", "done": False, "needs": {"kind": "answer", "resolver_token": "t"}}
+        error = taskrun.TaskRunError(
+            "timeout: Existing run process 13 is active; leave it untouched",
+            partial_output=("", "is active; leave it untouched"),
+        )
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+            mock.patch.object(taskrun.TaskRun, "answer_many", side_effect=[error, error]) as answer,
+            mock.patch.object(taskrun.time, "sleep"),
+            self.assertRaisesRegex(agent_step.StepError, "timeout"),
+        ):
+            self.step.respond("answer", token="t", question_id="a", text="yes")
+        answer.assert_called_once()
 
     def test_a_finished_run_opens_its_pull_request_only_by_the_views_own_step(self):
         command = ["pr", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--open", "--json"]
