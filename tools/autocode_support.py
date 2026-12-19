@@ -516,11 +516,12 @@ def transport_arguments(settings):
     )
 
 
+TESTER_PROBES = prompts.get("fragments/stage-context/tester-probes.md")
 STABLE = {
     "plan_task": prompts.get("task-plan.md"),
     "review_completion": prompts.get("completion-review.md"),
     "builder": prompts.get("builder.md"),
-    "tester": prompts.get("validator.md"),
+    "tester": prompts.get("validator.md") + TESTER_PROBES,
 }
 REVIEW_DECISIONS = prompts.get("fragments/support/astra-decisions.md")
 MILESTONE_POLICY = prompts.get("fragments/support/milestone-policy.md")
