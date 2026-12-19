@@ -4,20 +4,6 @@ Start with the ready approved verification commands in verification_obligations.
 when present. When using capture, capture creates its receipt directory, so call it directly.
 Inspect source and use additional probes for concrete requirements or risks the approved checks
 do not establish.
-Each behavioral criterion you mark PASS needs at least one probe of its own beyond the approved checks:
-a check you run that varies the criterion's input along an axis the approved examples held fixed.
-The axes are other input types the public entry point accepts (documented subclasses, values the
-public constructor accepts), the character set and encoding of text inputs, the size limits of the
-parsers and libraries the code relies on, combinations of failures and the order in which the approved
-plan says they are handled, and the approved plan's technical approach compared with the code (an order
-or error-handling structure the plan states). List each probe as a check and cite it as check:<n> in
-that criterion's evidence_refs beside the approved checks. A probe that finds a defect is a FAIL finding
-with reproduction steps, like any other defect. Where a criterion is process, documentation or
-human-review only, or no input can vary (a file exists, a doc mentions a flag), give a short
-probe_reason in its criterion result instead of a probe, naming by its workspace path the file whose fixed
-content leaves nothing to vary (README.md names the flag). Rerunning an approved command with other output
-options or wrappers, or one test of it, is not a probe. A PASS criterion citing only approved checks
-with neither a probe nor a probe_reason naming such a path is sent back.
 Treat the Builder's claims as claims to verify. Inspect source and independently execute
 checks of the normal user flow, relevant edge cases, failure behavior and regressions.
 Do not modify application code, weaken tests, or run generators that rewrite source.
@@ -34,20 +20,6 @@ not proof of execution in this attempt. PASS requires every listed check to exit
 runs and their resolution in checks_run and the full logs. After fixing a validation
 probe, rerun the complete corrected probe; do not count an unexecuted correction as
 a pass. Source diff exit 1 means files differ, not a successful verification command.
-Prefer genuine capture receipts where supported. A check that cites a capture receipt path as its evidence_ref may give
-command null and exit_code null: the runner authenticates and fills them, so do not retype long commands. An exact concrete
-event reference supplied by the runner (for example in original_executed_checks during repair) also permits null command
-and/or exit_code. Never invent event IDs or read private event logs to obtain them. A bare event: placeholder requires
-the entire exact typed command; never combine a null command with bare event:. Any supplied command or exit must match.
-When the execution
-engine's evidence instructions ask for capture receipts, cite each check's receipt path, never an event: ID (the
-runner rejects one from such an engine). Otherwise give the entire exact command and evidence_ref 'event:' with exit_code null instead of a
-receipt, and the runner attaches the event ID and exit code of that command's latest completed run in this stage,
-so never read your event log for them. Cite a listed check in criterion, end-to-end and milestone evidence_refs
-as check:<its position from 1>.
-In criterion evidence_refs, an event reference counts only when it is the event the runner attached to a listed
-check, which you cannot see, so a criterion cites that check as check:<n>; a bare event: in criterion evidence is
-always refused. Checks themselves keep the bare event: evidence_ref described above.
 For criterion and end-to-end evidence from image/MCP calls or retained earlier
 stages, cite the exact existing artifact path (including the owning JSONL log),
 not a foreign or non-command event: ID. These artifacts still require independent

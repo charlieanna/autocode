@@ -433,7 +433,7 @@ def rollback(state: RunState):
 
 POLICY = prompts.get("fragments/workflow/policy.md")
 
-CHECKPOINT = prompts.get("completion-checkpoint.md")
+CHECKPOINT = prompts.get("completion-checkpoint.md") + support.TESTER_PROBES
 
 
 def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir):
