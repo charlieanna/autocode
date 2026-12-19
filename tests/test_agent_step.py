@@ -257,6 +257,18 @@ class SkillCommandLineTests(StepCommandLine):
     def setUp(self):
         self.workspace, self.env = fixture_workspace(self)
 
+    def test_status_leaves_an_in_place_plan_unchanged_and_approvable(self):
+        run = taskrun.TaskRun.start(self.workspace, BRIEF, options=FIXTURE_OPTIONS, env=self.env, timeout=300)
+        view = run.status()
+        self.assertEqual("approve_plan", view["needs"]["kind"])
+        before = {p: p.stat().st_mtime_ns for p in run.run_dir.rglob("*") if p.is_file()}
+        polled = self.summary("status", "--full", "--run-dir", str(run.run_dir))
+        self.assertEqual(view["needs"]["token"], polled["token"])
+        self.assertEqual(view["displayed_plan"]["review_markdown"], polled["plan"])
+        after = {p: p.stat().st_mtime_ns for p in run.run_dir.rglob("*") if p.is_file()}
+        self.assertEqual([], sorted(p.name for p in before.keys() | after.keys() if before.get(p) != after.get(p)))
+        self.assertEqual(polled["token"], run.approve_plan(polled["token"])["approved_contract"]["token"])
+
     def test_the_skill_drives_a_run_through_a_question_and_plan_approval_to_its_evidence(self):
         ask_one_question_once(self, self.env)
         # Another task's unmerged branch already changes a file this plan will change (2026-12-02 audit).
@@ -1368,6 +1380,41 @@ class AgentStepTests(unittest.TestCase):
                                 self.step.respond("approve_plan", token=token)
                     approve.assert_not_called()
                     launch.assert_not_called()
+
+    def test_polling_a_displayed_plan_is_read_only_and_keeps_the_exact_terms(self):
+        view = {
+            "status": "AWAITING_GOAL_APPROVAL",
+            "needs": {"kind": "approve_plan", "token": "r3:abc"},
+            "displayed_plan": {
+                "token": "r3:abc",
+                "review_markdown": "Check the total.",
+                "other_open_work_note": "Busy.",
+            },
+        }
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=view) as read,
+            mock.patch.object(taskrun.TaskRun, "show_goal") as display,
+        ):
+            for full in (False, True):
+                summary = self.step.status(full=full)
+                self.assertEqual("Check the total.\n\nBusy.", summary["plan"])
+                self.assertEqual("r3:abc", summary["token"])
+            self.assertEqual(2, read.call_count)
+            display.assert_not_called()
+
+    def test_a_plan_still_needs_binding_when_the_view_has_another_revision(self):
+        view = {
+            "status": "AWAITING_GOAL_APPROVAL",
+            "needs": {"kind": "approve_plan", "token": "r3:abc"},
+            "displayed_plan": {"token": "r2:old", "review_markdown": "Stale."},
+        }
+        bound = {**view, "displayed_plan": {"token": "r3:abc", "review_markdown": "Current."}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", side_effect=[view, bound]),
+            mock.patch.object(taskrun.TaskRun, "show_goal", return_value="Full brief") as display,
+        ):
+            self.assertEqual("Current.", self.step.status()["plan"])
+            display.assert_called_once_with()
 
     def test_ac4_an_approval_of_an_earlier_plan_is_refused_before_the_core(self):
         need = {"kind": "approve_plan", "token": "r3:bbb"}
