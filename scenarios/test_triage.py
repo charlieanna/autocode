@@ -235,9 +235,8 @@ class ApplyTests(unittest.TestCase):
             investigator=("sonnet", "medium"),
         )
         with tempfile.TemporaryDirectory() as root:
-            applied = triage.Triage({"at": "requirements"}, Path(root)).apply(
-                fake, chosen, triage.STAGES["requirements"], ROUTES
-            )
+            at = triage.Triage({"at": "plan"}, Path(root))
+            applied = at.apply(fake, chosen, triage.STAGES["plan"], ROUTES)
         opus, sonnet = triage.MODELS["opus"], triage.MODELS["sonnet"]
         self.assertEqual(
             # Each pass retries what is left; a pass that changes nothing ends it.
@@ -250,6 +249,13 @@ class ApplyTests(unittest.TestCase):
             [("tester", None), ("investigator", None), ("builder", None), ("completion", "refused")],
             [(row["stage"], row.get("refused")) for row in applied],
         )
+        # Only the Investigator is changed by flag, once on the next launch.
+        saved = driver.saved_run_flags(fake.flags)
+        self.assertEqual(
+            [*saved, "--investigator-model", sonnet, "--investigator-reasoning-effort", "medium"],
+            at.launch_flags(saved),
+        )
+        self.assertEqual(saved, at.launch_flags(saved))
         after = triage.current(fake.flags)
         self.assertEqual({"model": "sonnet", "level": "high"}, after["builder"])
         self.assertEqual({"model": "sonnet", "level": "medium"}, after["investigator"])

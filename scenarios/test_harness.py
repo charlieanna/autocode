@@ -663,6 +663,10 @@ class DriverFlagTests(unittest.TestCase):
             "--workflow=build",
             "--builder-model",
             "claude-haiku",
+            "--role-transport=plan_reviewer=agy",
+            "--plan-reviewer-model=gemini-4-hydrogen",
+            "--plan-reviewer-reasoning-effort=high",
+            "--max-cost-usd=10",
             "--package",
             "packages/greet/",
         ]
@@ -675,10 +679,9 @@ class DriverFlagTests(unittest.TestCase):
         first, then = (call.args[0] for call in launch.call_args_list)
         # The new run names its lane (harness.driver.named_lane); the saved run keeps its own.
         self.assertEqual([*flags, "--no-auto-lane"], first[first.index("--no-chat") + 1 :])
-        # The CLI refuses --builder-strong-model, --workflow and --package on a saved run, so a resume never
-        # repeats them.
+        # The CLI keeps its saved routes, including any change of model or tool on quota.
         self.assertEqual(
-            ["--provider", "claude", "--builder-model", "claude-haiku", "--resume-paused"],
+            ["--provider", "claude", "--max-cost-usd=10", "--resume-paused"],
             then[then.index("--no-chat") + 1 :],
         )
         self.assertEqual(flags, driver.flags)
@@ -2202,6 +2205,17 @@ class DriverAnswerTests(unittest.TestCase):
             "--role-transport",
             "plan_reviewer=agy",
             "--role-transport=tester=agy",
+            "--tester-model=gemini-4-neon",
+            "--plan-reviewer-model",
+            "gemini-4-neon",
+            "--plan-reviewer-reasoning-effort=high",
+            "--reasoning-effort",
+            "medium",
+            "--resolver-model=other/model",
+            "--investigator-model",
+            "tool:model",
+            "--pin-model-role",
+            "tester",
             "--workflow",
             "bugfix",
             "--builder-strong-model",

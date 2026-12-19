@@ -264,16 +264,23 @@ def fake_setup(scenario, root: Path, solution: Path) -> tuple[list[str], dict]:
     }
 
 
-# Flags only a new run takes (docs/cli.md): the public CLI refuses each on a saved run, even when it names the
-# saved value, so the driver passes them on the first call only. A profile may pass --role-transport or
-# --builder-strong-model; a scenario's [fake] flags may pass --package (feature-monorepo-package).
+# The CLI refuses some inputs on a saved run. It treats route flags as deliberate changes,
+# so repeating the profile after failover would put the original model on the replacement tool.
 NEW_RUN_FLAGS = (
     "--brief",
     "--brief-file",
     "--agent-context",
     "--agent-context-file",
     "--workflow",
+    *profiles.MODEL_FLAGS.values(),
+    *profiles.EFFORT_FLAGS.values(),
+    "--single-model",
     "--builder-strong-model",
+    "--resolver-model",
+    "--resolver-reasoning-effort",
+    "--investigator-model",
+    "--investigator-reasoning-effort",
+    "--pin-model-role",
     "--role-transport",
     "--package",
     "--test-root",
@@ -871,7 +878,7 @@ class Driver:
         )
 
     def use_model(self, role: str, model: str) -> None:
-        """The person named ``model`` for ``role``: later relaunches must not pass the old one back."""
+        """Keep the profile triage reads in sync with the person's choice."""
         flag = "--" + role.replace("_", "-") + "-model"
         if flag in self.flags[:-1]:
             self.flags[self.flags.index(flag) + 1] = model

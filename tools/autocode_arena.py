@@ -273,21 +273,22 @@ def _dest(name: str) -> str:
 
 
 def _split_start_options(options: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Separate start-only flags (--role-transport) from persistent advance options."""
+    """Send the initial route once. Replaying a model after failover pairs it with the new tool."""
     persistent: list[str] = []
     start_only: list[str] = []
-    idx = 0
-    while idx < len(options):
-        item = options[idx]
-        if item == "--role-transport" and idx + 1 < len(options):
-            start_only.extend((item, options[idx + 1]))
-            idx += 2
-        elif item.startswith("--role-transport="):
+    routes = {"--role-transport", "--pin-model-role", "--joint-planning"}
+    for name in (*RUNNER_VALUES, *EFFORT_FLAGS):
+        if name.endswith(("-model", "reasoning-effort")):
+            routes.update(names.spellings("--" + name))
+    args = iter(options)
+    for item in args:
+        flag, equals, _ = item.partition("=")
+        if flag in routes:
             start_only.append(item)
-            idx += 1
+            if not equals and flag != "--joint-planning":
+                start_only.append(next(args))
         else:
             persistent.append(item)
-            idx += 1
     return tuple(persistent), tuple(start_only)
 
 

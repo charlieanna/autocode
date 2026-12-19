@@ -1178,7 +1178,7 @@ class ArenaTests(ArenaFixture, unittest.TestCase):
         class RecordingRun:
             @classmethod
             def start(cls, workspace, brief, **kwargs):
-                seen.append(kwargs["options"])
+                seen.append((kwargs["options"], kwargs["start_options"]))
                 result = cls()
                 result.workspace, result.run_dir = workspace, workspace / ".autocode/runs/test"
                 return result
@@ -1204,7 +1204,7 @@ class ArenaTests(ArenaFixture, unittest.TestCase):
                 "run", "greeting", "--cohort", "routes", "--fixture", *(f"--option={o}" for o in options)
             )
         self.assertEqual(2, stopped.returncode, stopped.stdout + stopped.stderr)
-        self.assertEqual([("--engine", "codex", *options)], [tuple(row) for row in seen])
+        self.assertEqual([(("--engine", "codex"), options)], seen)
         self.assertEqual(list(options), json.loads(stopped.stdout)["options"][2:])
         refused = self.call(
             "run", "greeting", "--cohort", "routes", "--fixture", "--option=--sol-reasoning-effort=bad level"

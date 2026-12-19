@@ -415,6 +415,7 @@ class Triage:
         self.model = settings.get("model", self.family.ask_model)
         self.root = Path(root)
         self.done = False
+        self.investigator_flags: list[str] = []
         self.paused = False  # a launch passed --pause-after-stage, so a requested pause is the harness's own
         # A scripted answer in place of the model call, for the harness's own tests (no model is asked).
         self.scripted = settings.get("answer")
@@ -428,6 +429,9 @@ class Triage:
         if self.at == "requirements" and not self.done and PAUSE not in flags:
             self.paused = True
             return [*flags, PAUSE]
+        if self.investigator_flags:
+            flags = [*flags, *self.investigator_flags]
+            self.investigator_flags = []
         return flags
 
     def ours(self, view: dict) -> bool:
@@ -476,8 +480,8 @@ class Triage:
         self.write()
 
     def apply(self, driver, picks: dict, stages: tuple[str, ...], routes: dict) -> list[dict]:
-        """Change each picked route that differs, through the CLI, then match the driver's flags so later launches
-        pass the routes the run now has. The CLI checks each change against the routes as they stand, so a change
+        """Apply each changed route through the CLI. Only the Investigator needs flags on the next launch.
+        The CLI checks each change against the routes as they stand, so a change
         that is refused only because its producer or checker has not moved yet (a weaker Planner before a weaker
         Plan Reviewer) is tried again after the others; one still refused when no change goes through is recorded
         with its reason and leaves that stage's route and flags as they were."""
@@ -497,6 +501,7 @@ class Triage:
                 model_id = self.family.models[pick["model"]]
                 model_flag, level_flag = FLAGS[stage]
                 if stage == "investigator":
+                    self.investigator_flags = [model_flag, model_id, level_flag, pick["level"]]
                     row = {"stage": stage, "via": "flag", **pick}
                 else:
                     done = driver.call(
