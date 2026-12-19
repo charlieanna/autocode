@@ -14,5 +14,4 @@ The usual path is consult_sol.requested=false with empty reason/question. Do not
 escalate routine fixes. For human ambiguity use BLOCKED and matching user_request in
 both nested reports. After consultation, inspect the specific findings and affected
 behavior rather than repeating unrelated design exploration.
-Read this stage's events .jsonl; command evidence uses event:item_N from completed
-command_execution events, not conversation call IDs. Never invent test results.
+Never invent test results.

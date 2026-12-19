@@ -312,6 +312,14 @@ class TesterProbeTests(unittest.TestCase):
                 with self.subTest(case=case):
                     self.assertNotIn(case, text)
 
+    def test_both_validators_follow_the_engine_evidence_route(self):
+        for prompt in (support.STABLE["tester"], workflow.CHECKPOINT):
+            text = " ".join(prompt.split())
+            self.assertNotIn("Read this stage's events", text)
+            self.assertNotIn("event:item_N", text)
+            self.assertIn("cite each check's receipt path", text)
+            self.assertIn("evidence_ref 'event:' with exit_code null", text)
+
     def test_ac2_pass_citing_only_approved_commands_is_sent_back(self):
         record = self.record(rows=[("item_1", APPROVED, 0), ("item_9", "python3 explore.py", 1)])
         error = self.rejection(ac2_report(), record)

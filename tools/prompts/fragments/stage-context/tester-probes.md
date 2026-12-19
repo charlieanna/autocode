@@ -17,3 +17,11 @@ probe_reason in its criterion result instead of a probe, naming by its workspace
 content leaves nothing to vary (README.md names the flag). Rerunning an approved command with other output
 options or wrappers, or one test of it, is not a probe. A PASS criterion citing only approved checks
 with neither a probe nor a probe_reason naming such a path is sent back.
+Use evidence from this validation attempt. When the engine calls for capture, cite each check's receipt path
+as evidence_ref. Prefer genuine capture receipts where supported. For a receipt or an exact event reference
+the runner supplied (including original_executed_checks in repair), command and exit_code may be null.
+The runner authenticates and fills them. Any supplied value must match. Otherwise give the entire exact
+command and evidence_ref 'event:' with exit_code null. The runner attaches the event ID and exit code
+of that command's latest completed run in this stage. Never invent IDs or read private logs to find them.
+Cite listed checks in criterion, end-to-end and milestone evidence_refs as check:<n>, numbered from 1.
+The bare event: placeholder belongs only in a check with the exact command.
