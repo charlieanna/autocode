@@ -28,13 +28,11 @@ except ImportError:
     import autocode_verification_plan as verification_plan
 
 
-def _reapproved_scope(state: RunState, previous, task):
+def _reapproved_scope(state: RunState, previous, task, *, fresh_record=None):
     """Same-turn retained source is only a candidate under fresh equivalent scope approval."""
     try:
         current = state.get("goal_contract") or {}
-        if not contracts.approved(state) or set(previous.get("acceptance_criteria") or []) != set(
-            task.get("acceptance_criteria") or []
-        ):
+        if not contracts.approved(state):
             return False
         history = [
             row for row in state.get("contract_history") or [] if row.get("hash") == previous.get("contract_hash")
@@ -46,6 +44,36 @@ def _reapproved_scope(state: RunState, previous, task):
             old["body"].get(key) != current["body"].get(key) for key in ("permission_boundaries", "constraints")
         ):
             return False
+        prior = set(previous.get("acceptance_criteria") or [])
+        required = set(task.get("acceptance_criteria") or [])
+        if prior != required:
+            # Additional checks may inspect the exact work the earlier Builder left.
+            # They can never inherit a validation receipt for the smaller plan.
+            if not fresh_record or not prior or not prior < required:
+                return False
+            before = {row["id"]: row["criterion"] for row in old["body"]["acceptance_criteria"]}
+            after = {row["id"]: row["criterion"] for row in current["body"]["acceptance_criteria"]}
+            if not required <= after.keys() or any(before[key] != after[key] for key in prior):
+                return False
+            last = next(
+                (
+                    row
+                    for row in reversed(state["stages"])
+                    if row.get("task_id") == previous["id"]
+                    and (row.get("original_stage") or row.get("stage")) == assignment.BUILDER
+                ),
+                None,
+            )
+            if not last or last.get("rolled_back"):
+                return False
+            left = _snapshot(last.get("after_ref"))
+            if (
+                not left
+                or left.get("revision") != task.get("source_revision")
+                or left != _snapshot(fresh_record.get("before_ref"))
+                or left != _snapshot(fresh_record.get("after_ref"))
+            ):
+                return False
         approval = contracts.historical_approval(state, old)
         events = state["user_events"]
         if approval is None or events.count(current["approval_event"]) != 1:
@@ -86,7 +114,7 @@ def _earlier_assignment(state: RunState, record):
             previous.get("rolled_back")
             or previous.get("kind") != "implement"
             or previous.get("contract_hash") != contract
-            and not _reapproved_scope(state, previous, task)
+            and not _reapproved_scope(state, previous, task, fresh_record=record)
             or set(previous.get("milestone_ids") or [previous.get("milestone_id")]) != set(members)
             or {path.rstrip("/") for path in previous.get("affected_paths") or []} != owned
         ):

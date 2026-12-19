@@ -155,6 +155,44 @@ class RetainedWorkTests(unittest.TestCase):
         state["contract_history"][0].update(approval_status="draft", approval_event=None)
         self.assertEqual(result, retained_work.fresh_candidate(state, retry, "r1"))
 
+    def additive_plan(self, *, original="Source works"):
+        state, retry = self.reapproved_assignment()
+        contract = state["goal_contract"]
+        criteria = contract["body"]["acceptance_criteria"]
+        criteria[0].update(criterion=original, verification_method="test: test_working")
+        criteria.append({"id": "C2", "criterion": "Check relocated tests"})
+        contract["hash"] = util.digest({key: contract[key] for key in ("task_id", "revision", "body")})
+        contract["approval_event"]["token"] = f"r2:{contract['hash']}"
+        state["current_task"].update(contract_hash=contract["hash"], acceptance_criteria=["C2", "C1"])
+        return state, retry
+
+    def test_adding_approved_checks_sends_the_exact_retained_source_for_fresh_proof(self):
+        state, retry = self.additive_plan()
+        before = copy.deepcopy(state)
+        self.assertEqual(
+            {"source_revision": "r1", "retained_paths": ["src/new.go"], "origin_task_id": "task-1"},
+            retained_work.fresh_candidate(state, retry, "r1"),
+        )
+        self.assertEqual(before, state)
+        self.assertFalse(retained_work._reapproved_scope(state, state["task_archive"][0], state["current_task"]))
+
+    def test_added_checks_cannot_transfer_replaced_criteria_or_unproven_source(self):
+        state, retry = self.additive_plan(original="Replace the old behavior")
+        self.assertIsNone(retained_work.fresh_candidate(state, retry, "r1"))
+        for change in (
+            lambda s: s["current_task"].update(acceptance_criteria=["C2"]),
+            lambda s: s["current_task"]["acceptance_criteria"].append("unapproved"),
+            lambda s: s["current_task"].update(source_revision="drift"),
+            lambda s: s["task_archive"][0].update(acceptance_criteria=[]),
+            lambda s: s["stages"][0].update(rolled_back=True),
+            lambda s: s["stages"][0].pop("after_ref"),
+            lambda s: s["stages"][0].update(after_ref=self.snapshot("drift", {"src/new.go": "0"}, "r0")),
+            lambda s: s["user_events"].pop(0),
+        ):
+            state, retry = self.additive_plan()
+            change(state)
+            self.assertIsNone(retained_work.fresh_candidate(state, retry, "r1"))
+
     def test_reapproval_cannot_borrow_unapproved_changed_or_other_turn_work(self):
         state, retry = self.reapproved_assignment()
         controls = [
