@@ -2204,10 +2204,39 @@ _DECIMAL_ZERO_SIGN_REASON = (
     'and the early `if not chunks: return "0"` branch returns "0" before the sign flag is ever read. '
     "Negating the sign comparison is killed by non-zero tests; no other survivor is accepted."
 )
-# Pinned exact equivalent / defensive-unreachable mutants for ladder and stress fixtures (#4635).
+# Pinned exact equivalent / defensive-unreachable mutants for scripted reference fixtures (#4635).
 # Each entry requires exact workspace AND producer-reference SHA-256 pins for both source and tests,
 # exact gap binding, and exact surviving mutant signatures; timeouts and unrun mutants are never accepted.
 PINNED_EQUIVALENTS = (
+    {
+        "check": "go test ./... -skip TestFailGenFishCompletionFile",
+        "pins": {
+            "command.go": "341e6d340ff5d2968507f4f8cbb0ed9d3106bb7a77578c70c71522d4fee79962",
+            "command_test.go": "f308345b80203b9f038f0b05cdee5d63d2d7b685798c9fe79f7d88bc8e97d73f",
+        },
+        "lines": {
+            ("command.go", 661): (
+                "defensive_unreachable",
+                {("constant_return", "args", "nil")},
+                "Find is the only caller of argsMinusFirstX. It returns before calling the helper unless "
+                "stripFlags found a command word in these arguments, so the empty slice return cannot run.",
+            ),
+            ("command.go", 663): (
+                "equivalent_mutant",
+                {("drop_call", "c.mergePersistentFlags()", "(removed)")},
+                "Find already merged the same persistent flags in stripFlags. No flags change in findNext. "
+                "Repeating AddFlagSet adds no new flag, so omitting this second merge leaves TestFind's "
+                "short and long flag value handling unchanged.",
+            ),
+            ("command.go", 667): (
+                "equivalent_mutant",
+                {("swap_bound", "<", "<=")},
+                "Find passes the first command word from stripFlags on this same slice. Both scans skip "
+                "the same flag values and stop at --. The second scan returns at the selected word before "
+                "it can reach len(args), including when a flag value repeats that word in TestFind.",
+            ),
+        },
+    },
     {
         "pins": {
             "billing/money.py": "6e4feb31391c0e2f36916a6854e8023b7c78289887956f35f19adb1ac808d085",
@@ -2363,7 +2392,6 @@ def _pinned_equivalents(data, root, producer):
     """Accept only exact pinned equivalent/defensive-unreachable mutants for owned reference fixtures (#4635)."""
     if (
         not isinstance(producer, dict)
-        or producer.get("check") != "python3 -m unittest discover -s tests -t ."
         or producer.get("turn_paths")
         or not isinstance(producer.get("reference"), str)
         or not isinstance(producer.get("paths"), list)
@@ -2378,7 +2406,8 @@ def _pinned_equivalents(data, root, producer):
             (
                 entry
                 for entry in PINNED_EQUIVALENTS
-                if set(entry["pins"]) <= set(producer["paths"])
+                if producer.get("check") == entry.get("check", "python3 -m unittest discover -s tests -t .")
+                and set(entry["pins"]) <= set(producer["paths"])
                 and _fixture_pins(root, entry["pins"])
                 and _fixture_pins(reference, entry["pins"])
             ),

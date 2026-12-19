@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .oracle import IGNORED
@@ -33,7 +36,7 @@ def without_maintenance(project: Path) -> Path:
     return project
 
 
-def materialize(seed: Path, project: Path, *overlays: Path, npm_setup: bool = False) -> Path:
+def materialize(seed: Path, project: Path, *overlays: Path, npm_setup: bool = False, go_setup: bool = False) -> Path:
     """Copy and commit the seed, then lay overlays on top without committing them. The seed commit
     starts no background maintenance. The only setting added to the project's own Git configuration
     is the person's identity (PERSON_NAME, PERSON_EMAIL), which AutoCode records for each approval."""
@@ -50,6 +53,32 @@ def materialize(seed: Path, project: Path, *overlays: Path, npm_setup: bool = Fa
     # writes later out of the change.
     git(project, "add", "-A", "--force")
     git(project, *NO_MAINTENANCE, "commit", "-q", "--allow-empty", "-m", "Scenario seed")
+    if go_setup:
+        # Only the pinned seed determines the module graph, even for a broken or reference overlay.
+        for name in ("go.mod", "go.sum"):
+            if (seed / name).is_symlink() or not (seed / name).is_file():
+                raise ValueError(f"Go setup needs a regular pinned {name}")
+        if (project / "vendor").exists():
+            raise ValueError("Go setup refuses to overwrite an existing vendor directory")
+        with tempfile.TemporaryDirectory() as home:
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+                "GOENV": "off",
+                "GOWORK": "off",
+                "GOTOOLCHAIN": "local",
+                "GOPROXY": "https://proxy.golang.org",
+                "GOFLAGS": "-modcacherw",
+            }
+            manifest = subprocess.check_output(["go", "mod", "edit", "-json"], cwd=project, env=env, timeout=30)
+            if any(not entry["New"].get("Version") for entry in json.loads(manifest).get("Replace") or []):
+                raise ValueError("Go setup refuses local module replacements")
+            subprocess.run(["go", "mod", "vendor"], cwd=project, env=env, check=True, timeout=180)
+        for name in ("go.mod", "go.sum"):
+            if (project / name).read_bytes() != (seed / name).read_bytes():
+                raise ValueError(f"Go setup changed the pinned {name}")
+        with (project / ".git/info/exclude").open("a") as exclude:
+            exclude.write("\n/vendor/\n")
     for overlay in overlays:
         shutil.copytree(overlay, project, dirs_exist_ok=True, ignore=IGNORED)
     if npm_setup:
