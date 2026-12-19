@@ -1665,6 +1665,36 @@ class TreeFiles(unittest.TestCase):
         checkpoints.git(root, "-c", "user.name=Fixture", "-c", "user.email=f@example.test", "commit", "-qm", "base")
         return root
 
+    def test_checkout_digest_expands_lf_across_stream_chunks_without_losing_mode(self):
+        data = b"x" * 65535 + b"\n\nend"
+        oid = "a" * 40
+        reply = f"{oid} blob {len(data)}\n".encode() + data + b"\n"
+        self.assertEqual(
+            "executable:" + hashlib.sha256(b"x" * 65535 + b"\r\n\r\nend").hexdigest(),
+            checkpoints._read_blob_identity(io.BytesIO(reply), oid, "100755", crlf=True),
+        )
+
+    def test_tree_uses_checked_in_attributes_for_checkout_identity_and_restore(self):
+        files = {
+            ".gitattributes": b"*.out text=auto eol=crlf\nraw.out -text\n",
+            "read me.out": b"first\r\nlast\r\n",
+            "raw.out": b"raw\n",
+            "binary.out": b"binary\0\n",
+        }
+        root = self.repository(files)
+        source = source_scope.snapshot(root, {})
+        with self.subTest("checkpoint"):
+            commit = checkpoints.capture_tree(root, source, root / ".git")
+            self.assertEqual(source["files"], checkpoints.tree_files(root, commit))
+        (root / ".gitattributes").write_text("*.out -text\n")
+        with self.subTest("historical tree"):
+            self.assertEqual(source["files"], checkpoints.tree_files(root, "HEAD"))
+        with self.subTest("literal selection"):
+            self.assertEqual(
+                {"read me.out": source["files"]["read me.out"]},
+                checkpoints.tree_files(root, "HEAD", paths=["read me.out"]),
+            )
+
     def test_one_batch_preserves_binary_empty_repeated_blobs_modes_links_and_literal_names(self):
         files = {f"repeated-{n}.txt": b"repeated\n" for n in range(128)}
         files.update({"binary\nfile\t.bin": bytes(range(256)) * 512, "--empty": b"", "script": b"#!/bin/sh\nexit 0\n"})
