@@ -8,10 +8,11 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -308,9 +309,9 @@ class LoopCoreTests(unittest.TestCase):
             self.assertEqual(500, loaded.usage_by_role["architect"].input_tokens)
             self.assertEqual(s_done.lease_epoch, loaded.lease_epoch)
             # Heartbeat refreshes cleanly.
-            time.sleep(0.01)
-            refreshed = lp.heartbeat_lease(run_dir, lease)
-            self.assertGreater(refreshed.heartbeat_at, lease.heartbeat_at)
+            with patch("time.time", return_value=lease.heartbeat_at + 1):
+                refreshed = lp.heartbeat_lease(run_dir, lease)
+            self.assertEqual(refreshed.heartbeat_at, lease.heartbeat_at + 1)
             lp.release_lease(run_dir, refreshed)
 
     def test_audit_findings_lease_epoch_keeper_plan_token_and_strict_parsers(self) -> None:
@@ -326,11 +327,23 @@ class LoopCoreTests(unittest.TestCase):
             self.assertTrue(lp.is_lease_owner_alive(aged_local, stale_ttl_seconds=60.0))
             aged_remote = lp.WorkerLease(**{**aged_local.to_dict(), "hostname": "other-host.invalid"})
             self.assertFalse(lp.is_lease_owner_alive(aged_remote, stale_ttl_seconds=60.0))
-            # LeaseKeeper refreshes heartbeat in background!
-            with lp.LeaseKeeper(run_dir, l1, interval_seconds=0.05) as keeper:
-                time.sleep(0.12)
-                self.assertGreater(keeper.lease.heartbeat_at, l1.heartbeat_at)
-                self.assertIsNone(keeper.fenced_error)
+            # Synchronize with the real background write, then join before reading the updated lease.
+            written = threading.Event()
+            heartbeat = lp.lease.heartbeat_lease
+
+            def observe_heartbeat(path, lease):
+                refreshed = heartbeat(path, lease)
+                written.set()
+                return refreshed
+
+            with (
+                patch.object(lp.lease, "heartbeat_lease", observe_heartbeat),
+                lp.LeaseKeeper(run_dir, l1, interval_seconds=0.05) as keeper,
+            ):
+                self.assertTrue(written.wait(timeout=5), "no background heartbeat completed")
+            self.assertGreater(keeper.lease.heartbeat_at, l1.heartbeat_at)
+            self.assertEqual(lp.read_lease(run_dir), keeper.lease)
+            self.assertIsNone(keeper.fenced_error)
             lp.release_lease(run_dir, l1)
             # Re-acquiring after clean release MUST advance epoch to 2 (never reset to 1!).
             l2 = lp.acquire_lease(run_dir, "run-audit")
