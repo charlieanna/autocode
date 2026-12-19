@@ -11,7 +11,7 @@ implementation still satisfies, and the person is asked to approve it (live run
   and still raises for the missing ``minor``, so the example passes for the wrong reason. The fixture
   must carry every field a valid example carries, so only the duplicate key is wrong;
 - a build-metadata preservation case checked only by value equality, e.g.
-  ``result == Version.parse("1.2.3-rc.1+007")``: SemVer value equality ignores build metadata, so a
+  ``result == Version.parse("1.2.3-rc.1+007")``: python-semver equality ignores build metadata, so a
   decoder that DROPS the build field still satisfies the equality. The example must assert the full
   version string or the build component explicitly.
 
@@ -36,14 +36,23 @@ import re
 # A JSON object literal's top-level pairs, kept as written so a repeated key is observable.
 _PAIRS_DECODER = json.JSONDecoder(object_pairs_hook=lambda pairs: pairs)
 _OBJECT_START = re.compile(r"\{")
-# A SemVer core with a build-metadata suffix (``+build``); the part value equality ignores.
-_BUILD_VERSION = re.compile(r"\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\+[0-9A-Za-z.-]+\b")
+# A SemVer core with a build-metadata suffix (``+build``); which version equality may ignore.
+_VERSION_CORE = r"\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
+_BUILD_VERSION = re.compile(_VERSION_CORE + r"\+[0-9A-Za-z.-]+\b")
+_VERSION = _VERSION_CORE + r"(?:\+[0-9A-Za-z.-]+)?\b"
 _REJECTION = re.compile(
     r"\b(?:raise\w*|reject\w*|error\w*|invalid|valueerror|fail\w*|refus\w*|exception\w*|throws?|"
     r"must not accept|not accept|does not accept|cannot accept|disallow\w*)\b",
     re.I,
 )
 _EQUALITY = re.compile(r"==|\b(?:equals?|equal to|is equal|equality|equivalent)\b", re.I)
+# Ordering equality describes the relation between inputs. Remove only the ordering
+# assertion so a separate value equality in the same example still needs evidence.
+_ORDERING_RESULT = re.compile(
+    r"(?:==\s*)?\bOrdering(?:\.|::)Equal\b|\bequal (?:in )?precedence\b|"
+    rf"{_VERSION}\s+and\s+{_VERSION}\s+compare (?:as )?equal\b",
+    re.I,
+)
 # An explicit assertion of the rendered string or the build component discriminates a build-dropping
 # decoder; value equality alone does not.
 _STRING_ASSERTION = re.compile(
@@ -108,16 +117,17 @@ def _duplicate_key_faults(examples: list[str]) -> list[str]:
 
 
 def _build_metadata_faults(examples: list[str]) -> list[str]:
-    """A build-metadata version checked only by value equality, which ignores the build field."""
+    """A version checked only by value equality, which can ignore the build field."""
     faults: list[str] = []
     for text in examples:
-        literal = _BUILD_VERSION.search(text)
-        if not literal or not _EQUALITY.search(text) or _STRING_ASSERTION.search(text):
+        assertion = _ORDERING_RESULT.sub("", text)
+        literal = _BUILD_VERSION.search(assertion) or _BUILD_VERSION.search(text)
+        if not literal or not _EQUALITY.search(assertion) or _STRING_ASSERTION.search(assertion):
             continue
         faults.append(
             f"Acceptance example checks build-metadata version {literal.group(0)} by value equality only; "
-            "SemVer value equality ignores build metadata, so an implementation that drops the build field "
-            "still passes. Assert the full version string or the build component explicitly."
+            "Version equality can ignore build metadata, so an implementation that drops the build field "
+            "may still pass. Assert the full version string or the build component explicitly."
         )
     return faults
 

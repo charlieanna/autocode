@@ -110,6 +110,31 @@ class ProblemsTests(unittest.TestCase):
         self.assertIn(BUILD_VERSION, faults[0])
         self.assertIn("build", faults[0])
 
+    def test_equal_ordering_is_not_an_assertion_of_a_decoded_version(self):
+        for example in (
+            "Comparing 1.2.3+a with 1.2.3+b returns Ordering::Equal.",
+            "compare(2.0.0-rc.2+74, 2.0.0-rc.2) == Ordering.Equal",
+            "1.2.3+a and 1.2.3+b have equal precedence.",
+            "1.2.3+a and 1.2.3+b compare equal.",
+            "2.0.0 and 2.0.0+ci compare equal.",
+        ):
+            with self.subTest(example=example):
+                self.assertEqual([], acceptance_examples.problems([example]))
+
+    def test_ordering_result_does_not_hide_an_equality_only_round_trip(self):
+        self.assertTrue(acceptance_examples.problems(["The decoded and original 1.2.3+a compare equal."]))
+        self.assertTrue(
+            acceptance_examples.problems(
+                ["Round-trip 1.2.3+a and 1.2.3+b. Each decoded and original pair compare equal."]
+            )
+        )
+        for prefix in ("", "1.2.3+a and 1.2.3+b compare equal. "):
+            with self.subTest(prefix=prefix):
+                example = prefix + f'decode(data) == Version.parse("{BUILD_VERSION}")'
+                faults = acceptance_examples.problems([example])
+                self.assertEqual(1, len(faults))
+                self.assertIn(BUILD_VERSION, faults[0])
+
     def test_build_metadata_asserted_as_the_full_string_is_accepted(self):
         examples = [f'Example 3: str(result) == "{BUILD_VERSION}" preserves the full version string.']
         self.assertEqual([], acceptance_examples.problems(examples))
@@ -193,6 +218,12 @@ class GateTests(unittest.TestCase):
         errors = report_check.check_report(json.dumps(self.inadequate_report()), spec=self.spec())
         self.assertTrue(any(INADEQUATE_DUPLICATE in error for error in errors), errors)
         self.assertTrue(any(BUILD_VERSION in error for error in errors), errors)
+
+    def test_report_and_admission_accept_a_precedence_result(self):
+        report = requirements_report(["1.2.3+a and 1.2.3+b have equal precedence."])
+        self.assertEqual([], report_check.check_report(json.dumps(report), spec=self.spec()))
+        self.accept(report)
+        self.assertIn("requirements_handoff", self.state)
 
     def test_report_check_accepts_adequate_examples(self):
         self.assertEqual([], report_check.check_report(json.dumps(self.adequate_report()), spec=self.spec()))
