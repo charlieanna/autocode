@@ -411,17 +411,27 @@ class ThreeArmArenaTests(ArenaCommandFixture, unittest.TestCase):
         self.assertEqual(res["usage"]["input_tokens"], 100)
 
     def test_split_start_options_and_committed_agent_patch_capture(self):
-        persist, start_only = arena._split_start_options(
-            (
-                "--provider=kilocode",
-                "--role-transport=tester=agy",
-                "--role-transport",
-                "completion=agy",
-                "--tester-model=gemini-4-neon",
-            )
+        # A quota fallback can move any role to a new model and tool between calls.
+        route = (
+            "--role-transport=tester=agy",
+            "--role-transport",
+            "completion=agy",
+            "--tester-model=gemini-4-neon",
+            "--tester-reasoning-effort",
+            "high",
+            "--terra-model",
+            "other/model",
+            "--plan-reviewer-model=another/model",
+            "--investigator-model",
+            "tool:model",
+            "--reasoning-effort=medium",
+            "--pin-model-role",
+            "tester",
         )
-        self.assertEqual(persist, ("--provider=kilocode", "--tester-model=gemini-4-neon"))
-        self.assertEqual(start_only, ("--role-transport=tester=agy", "--role-transport", "completion=agy"))
+        kept = ("--provider=kilocode", "--max-cost-usd", "12", "--test-command=check-model")
+        self.assertEqual(arena._split_start_options((*kept, *route)), (kept, route))
+        single = ("--single-model=other/model",)
+        self.assertEqual(arena._split_start_options(single), ((), single))
 
         committing_agent = self.root / "commit_agent.py"
         committing_agent.write_text(
