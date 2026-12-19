@@ -893,8 +893,13 @@ class AgentStep:
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
-            # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
-            brief = None if taskrun.stage_refusal() else _call(run.show_goal)
+            # --show-goal takes the writer lock. A displayed plan is already bound to its token.
+            shown = view.get("displayed_plan") or {}
+            brief = None
+            if (
+                not token or shown.get("token") != token or not shown.get("review_markdown")
+            ) and not taskrun.stage_refusal():
+                brief = _call(run.show_goal)
             plan = person_plan(view, run) or brief
             if plan is not None:
                 summary["plan"] = plan
