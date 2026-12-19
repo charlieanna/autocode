@@ -13,8 +13,12 @@ sweep measures the same tasks at the same upstream commits:
 | Set | Cadence | Repeats | Cases |
 | --- | --- | ---: | --- |
 | `starter` | weekly | 3 | Docutils `:number-lines: 0` (scenario `bugfix-realrepo-docutils-number-lines`, 191,000 lines), Boltons #474, Humanize #392, More Itertools #1279 (Arena starter cases) |
-| `hard` | monthly | 2 | SymPy #25150, Django #33766, pytest #11706, TypeScript #35283 (the corrected `-baselines-v2` case), Go #59690 (Arena hard cases) |
+| `hard` | monthly | 2 | SymPy #25150, Django #33766, pytest #11706, TypeScript #35283 (`-baselines-v2`), Go #59690 (`go-http2-hung-reset-health-v2`) |
 | `kinds` | monthly | 1 | One feature and one refactor in each of Python, JavaScript, Go, Rust and Java (Arena `kinds` cases, below) |
+
+The [Go v2 brief](../arena/README.md#clarified-go-http2-declaration) makes the first matching
+acknowledgment release all resets in the same probe epoch. The commits and six checks are unchanged.
+Keep results from the earlier brief separate.
 
 The `starter` and `hard` sets are bug fixes in Python, TypeScript and Go. The `kinds` set measures the
 other jobs a person gives AutoCode, a new feature and a change that keeps behavior, in the languages

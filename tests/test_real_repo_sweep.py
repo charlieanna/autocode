@@ -39,6 +39,11 @@ class Sets(unittest.TestCase):
                         self.assertIn(case, arena)
                         self.assertTrue(spec["test"])
 
+    def test_hard_sweep_selects_one_current_brief_per_case(self):
+        cases = [row for row in json.loads(CATALOG.read_text())["cases"] if row.get("tier") == "hard"]
+        replaced = {row["successor_of"] for row in cases if "successor_of" in row}
+        self.assertEqual({row["id"] for row in cases} - replaced, set(sweep.SETS["hard"]))
+
     def test_the_kinds_set_runs_every_feature_and_refactor_case(self):
         catalog = json.loads(CATALOG.read_text())["cases"]
         self.assertEqual({c["id"] for c in catalog if c.get("tier") == "kinds"}, set(sweep.SETS["kinds"]))

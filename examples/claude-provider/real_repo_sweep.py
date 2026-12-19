@@ -83,7 +83,7 @@ SETS = {
             "test": "node --test tests/cases/unittests/arenaDependentDestructuring.test.cjs",
             "env": {},
         },
-        "go-http2-hung-reset-health": {
+        "go-http2-hung-reset-health-v2": {
             "test": "go test ./http2 ./http2/hpack -count=1 -timeout=120s -parallel=2",
             "env": {},
             "oracle_timeout": 400,
