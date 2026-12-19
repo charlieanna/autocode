@@ -78,14 +78,7 @@ def account_key(model: str | None, role_engine: str, settings: dict, *, role=Non
         return "codex:openai"
     if backend == "claude":
         return "claude:anthropic"
-    if not isinstance(model, str) or not model:
-        return f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
-    prefix = model.split("/", 1)[0] if "/" in model else ""
-    if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
-        prefix = "xiaomi-token-plan"
-    if prefix:
-        return prefix if backend == "opencode" else f"{backend}:{prefix}"
-    return f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
+    return quota_fallback.account_bucket(backend, model if isinstance(model, str) else "", role_engine)
 
 
 def vendor_key(model: str | None, role_engine: str, settings: dict, *, role=None) -> str:
@@ -549,6 +542,17 @@ def _valid_assignment(
     proposed = {name: (cfg.get("model") or "") for name, cfg in roles_map.items() if isinstance(cfg, dict)}
     if not verifier_history_ok(state, workspace, proposed, settings):
         return False
+    # A job outside the producer/checker pairs leaves their signature unchanged.
+    # Check that job's own history for a cycle instead.
+    if updates.keys().isdisjoint(_COUPLED_ROLES):
+        return not any(
+            isinstance(event, dict)
+            and event.get("kind") == quota_route.KIND
+            and event.get("role") in updates
+            and event.get("from")
+            and model_identity.identity(event["from"]) == model_identity.identity(updates[event["role"]])
+            for event in state.get("user_events") or []
+        )
     sig = routes_signature(roles_map)
     return not (sig and sig in seen_signatures)
 

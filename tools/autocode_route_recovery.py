@@ -703,6 +703,7 @@ def _recover_probe(
                 role,
                 error.status,
                 valid=lambda model, tool_name=None, _rejected=rejected: (tool_name, model) not in _rejected,
+                dead_accounts=route_pool.active_quota_exhausted_accounts(candidate, now=timestamp or None),
                 which=which,
                 resolve=resolve,
                 discover=discover,
