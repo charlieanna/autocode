@@ -852,6 +852,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     stage = str(spec.get("stage") or "")
     if stage == "requirements_gather" and isinstance(data, dict):
         data = requirements_report.backfill_assumption_text(data)
+        data = requirements_report.default_question_refs(data, spec.get("schema") or {})
     schema = spec.get("schema")
     if isinstance(schema, dict) and schema:
         data = acceptance_test_repair.normalize_absent(data, schema, {"stage": stage})

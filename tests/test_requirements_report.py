@@ -7,21 +7,67 @@ import unittest
 from pathlib import Path
 
 import autocode as runner
+import autocode_report_check as report_check
 import autocode_requirements_handoff as handoff
 import autocode_requirements_review as review
+import autocode_util as util
 from units import autoplanner
 
 from tests.test_requirements_handoff import QUESTION, report
 
 
 class RequirementsReportTests(unittest.TestCase):
-    def load(self, value, state, stage="requirements_gather"):
+    def load(self, value, state, stage="requirements_gather", *, strict_questions=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output, schema = folder / "report.json", folder / "schema.json"
         output.write_text(json.dumps(value))
-        schema.write_text(json.dumps(autoplanner.schema_for(state or {}, "requirements_gather")))
+        spec = copy.deepcopy(autoplanner.schema_for(state or {}, "requirements_gather"))
+        if strict_questions:
+            fields = spec["properties"]
+            fields["open_questions"] = util.model_output_schema(fields["open_questions"])
+        schema.write_text(json.dumps(spec))
         record = {"stage": stage, "output": str(output), "schema": str(schema)}
         return runner.load_stage_report(record, state=state), record
+
+    def test_strict_questions_keep_unverified_choices_open_after_promotion_and_repair(self):
+        cited = dict(QUESTION, id="Q2", category="technical", convention_ref="cli.py:7")
+        value = report(
+            open_questions=[QUESTION, cited],
+            proposed_assumptions=[
+                dict(
+                    id=key,
+                    text=choice,
+                    kind="inferable",
+                    category=key,
+                    convention_ref="",
+                    rationale="Scope",
+                    supports=[],
+                )
+                for key, choice in (("permission", "Write files"), ("cost", "Raise the limit"))
+            ],
+        )
+        for stage in ("requirements_gather", "requirements_gather_report_repair"):
+            with self.subTest(stage=stage):
+                loaded, record = self.load(value, None, stage, strict_questions=True)
+                questions = loaded["open_questions"]
+                self.assertEqual(["", "cli.py:7", "", ""], [q["convention_ref"] for q in questions])
+                self.assertEqual(["Q1", "Q2", "Q_permission", "Q_cost"], [q["id"] for q in questions])
+                self.assertTrue(all(not q["delegable"] and not q["proposed_default"] for q in questions))
+                self.assertIn("open_questions.convention_ref", record["defaulted_fields"])
+                self.assertEqual(value, json.loads(Path(record["reported_output"]).read_text()))
+
+    def test_report_check_agrees_on_an_absent_reference_but_still_requires_a_decision(self):
+        questions = autoplanner.schema_for({}, "requirements_gather")["properties"]["open_questions"]
+        schema = {"type": "object", "properties": {"open_questions": util.model_output_schema(questions)}}
+        spec = {"stage": "requirements_gather", "schema": schema}
+        self.assertEqual([], report_check.check_report(json.dumps({"open_questions": [QUESTION]}), spec=spec))
+        incomplete = {k: v for k, v in QUESTION.items() if k != "delegable"}
+        errors = report_check.check_report(json.dumps({"open_questions": [incomplete]}), spec=spec)
+        self.assertIn("missing delegable", " ".join(errors))
+
+    def test_invalid_question_citation_is_not_defaulted(self):
+        with self.assertRaisesRegex(ValueError, "convention_ref"):
+            self.load(report(open_questions=[dict(QUESTION, convention_ref=1)]), None, strict_questions=True)
 
     def raw(self):
         value = report(intended_outcome="Understand the requested chat", assistant_reply=QUESTION["question"])
