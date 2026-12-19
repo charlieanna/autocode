@@ -255,13 +255,17 @@ def candidates(
     return rows
 
 
-def _account_bucket(tool_name: str, model: str) -> str:
+def account_bucket(tool_name: str, model: str, engine: str = "opencode") -> str:
     prefix = model.split("/", 1)[0] if "/" in model else ""
     if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
         prefix = "xiaomi-token-plan"
     if prefix:
         return prefix if tool_name == "opencode" else f"{tool_name}:{prefix}"
-    return f"opencode:{tool_name if tool_name != 'opencode' else 'default'}"
+    return f"{engine}:{tool_name if tool_name != 'opencode' else 'default'}"
+
+
+def _exhausted(tool: str, model: str, dead_accounts: set[str], spent: set[str] | frozenset[str]) -> bool:
+    return account_bucket(tool, model) in dead_accounts or ("codex" in spent and model.startswith("openai/"))
 
 
 def _subscription_tool_candidates(
@@ -329,9 +333,7 @@ def _subscription_tool_candidates(
             prefix_billing = role_route.plan(model, openai_auth="oauth" if model.startswith("openai/") else None)[1]
             if prefix_billing != "subscription":
                 continue
-            if _account_bucket(tool_name, model) in dead_accounts:
-                continue
-            if "codex" in spent and model.startswith("openai/"):
+            if _exhausted(tool_name, model, dead_accounts, spent):
                 continue
             ident = model_identity.identity(model)
             if probe_measured and ident not in qualified_rank:
@@ -419,6 +421,9 @@ def choose(
 
     spent = spent_tools(state, own, now=now)
     for row in candidates(settings, role, spent=spent, which=which_fn, resolve=resolve_fn):
+        # The run tool's default can use the same exhausted account as a discovered route.
+        if _exhausted(row["tool"], row["model"], dead_accounts or set(), spent):
+            continue
         if not _is_valid(row["model"], row["tool"]):
             continue
         try:

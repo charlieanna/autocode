@@ -229,6 +229,72 @@ class QuotaFallbackTests(unittest.TestCase):
 class QuotaStopRecoveryTests(QuotaFallbackTests):
     """Through the stop's own recovery: the route moves, its record says from which tool, nobody is asked."""
 
+    def test_gateway_defaults_respect_quota_from_another_role(self):
+        for tool, executable in quota_fallback.SUBSCRIPTION_TOOLS:
+            with self.subTest(tool=tool):
+                state = {"settings": settings()}
+                state["settings"]["provider"] = tool
+                set_route(state, "stuck_investigator", "agy", "gemini-4-hydrogen")
+                set_route(state, "completion", tool, "xiaomi-token-plan-sgp/mimo-v2.6-pro")
+                self.installed = {executable}
+                self.tools[tool] = facade(tool, {"task_planner": "openai/gpt-5.6-sol"})
+                runtime = SimpleNamespace(opencode=self.tools[tool])
+
+                def choose():
+                    return quota_fallback.choose(
+                        runtime,
+                        state,
+                        None,
+                        "stuck_investigator",
+                        quota_route.QUOTA_STATUS,
+                        valid=lambda *_: True,
+                        dead_accounts=route_pool.active_quota_exhausted_accounts(state),
+                        which=self.which,
+                        resolve=self.resolve,
+                        discover=lambda *_: {},
+                    )
+
+                self.assertEqual("openai/gpt-5.6-sol", choose()["model"])
+                state["user_events"] = [
+                    {
+                        "kind": quota_route.KIND,
+                        "pause_status": quota_route.QUOTA_STATUS,
+                        "role": "completion",
+                        "from": "openai/gpt-6-sol",
+                        "engine": "opencode",
+                    }
+                ]
+                self.assertIsNone(choose())
+                # A ChatGPT subscription reached through the gateway shares Codex's quota.
+                state["user_events"][0]["tool"] = {"from": "codex", "to": tool}
+                self.assertIsNone(choose())
+
+    def test_a_job_change_is_not_a_repeated_producer_checker_swap(self):
+        for role in ("stuck_investigator", "acceptance_tester", "resolver"):
+            with self.subTest(role=role):
+                state = {"settings": settings()}
+                set_route(state, role, "kilocode", "openai/gpt-5.6-sol")
+                prior = route_pool.routes_signature(state["settings"]["roles"])
+                state["user_events"] = [
+                    {
+                        "kind": quota_route.KIND,
+                        "role": role,
+                        "from": "gemini-4-hydrogen",
+                        "actor": "runner",
+                        "prior_routes": prior,
+                        "pause_status": quota_route.QUOTA_STATUS,
+                    }
+                ]
+                seen = route_pool._seen_signatures(state)
+                self.assertTrue(
+                    route_pool._valid_assignment(
+                        state, None, state["settings"], {role: "xiaomi-token-plan-sgp/mimo-v2.6-pro"}, seen
+                    )
+                )
+                self.assertFalse(
+                    route_pool._valid_assignment(state, None, state["settings"], {role: "gemini-4-hydrogen"}, seen)
+                )
+
     def test_the_stopped_plan_reviewer_moves_and_the_switch_is_recorded(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -783,6 +849,25 @@ class ProbeQuotaRecoveryTests(unittest.TestCase):
             [(role, "runner", {"from": source, "to": provider}) for role in roles],
             [(event["role"], event["actor"], event["tool"]) for event in assignments(state)],
         )
+
+    def test_a_probe_keeps_prior_quota_failures_when_checking_other_tools(self):
+        self.installed = {"kilo"}
+        self.state = probe_run(provider="kilocode")
+        self.tools["kilocode"] = facade("kilocode", {"plan_reviewer": "zai-coding-plan/glm-5.4"})
+        self.runtime.opencode = self.tools["kilocode"]
+        set_route(self.state, "completion", "kilocode", "xiaomi-token-plan-sgp/mimo-v2.6-pro")
+        blocking_probe(self.state, ["plan_reviewer"])
+        self.state["user_events"].append(
+            {
+                "kind": quota_route.KIND,
+                "role": "completion",
+                "from": "zai-coding-plan/glm-5.3",
+                "engine": "opencode",
+                "pause_status": quota_route.QUOTA_STATUS,
+            }
+        )
+        self.assertFalse(self.recover())
+        self.assertEqual("codex", self.state["settings"]["roles"]["plan_reviewer"]["provider"])
 
     def test_ac1_reported_case_moves_both_checks_to_the_signed_in_fallback(self):
         blocking_probe(self.state)
