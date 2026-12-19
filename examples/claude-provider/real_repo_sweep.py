@@ -223,23 +223,27 @@ def _arena_row_spend(row: dict) -> tuple[float | None, float | None, float | Non
 
 def run_arena(out: Path, case: str, spec: dict, cohort: str, timeout: int) -> dict:
     arena = arena_store(out, case)
-    spec = {**spec, "env": case_env(out, spec)}
+    overrides = case_env(out, spec)
+    # Terminal overrides mask the color settings a suite sets for its own subprocesses.
+    env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE")}
+    env.update(overrides)
     test = spec["test"]
-    if spec["env"]:
-        test = "env " + _env_prefix(spec["env"]) + test
+    if overrides:
+        test = "env " + _env_prefix(overrides) + test
     oracle_timeout = str(spec.get("oracle_timeout", ORACLE_TIMEOUT))
     if not (arena / "cases" / case).exists():
         subprocess.run(
             [str(PY), "arena/prepare.py", "--arena", str(arena), "--case", case, "--oracle-timeout", oracle_timeout],
             cwd=REPO,
             check=True,
-            env={**os.environ, **spec["env"]},
+            env=env,
         )
     command = [str(PY), "tools/autocode_arena.py", "--arena", str(arena), "run", case, "--cohort", cohort]
     command += ["--i-authorize-live-model-spend", "--approve-benchmark-plans", "--timeout", str(timeout)]
     command += ["--oracle-timeout", oracle_timeout, *arena_options(test)]
-    env = {**os.environ, **spec["env"], "PATH": f"{PY.parent}{os.pathsep}{os.environ['PATH']}"}
-    done = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True)
+    done = subprocess.run(
+        command, cwd=REPO, env={**env, "PATH": f"{PY.parent}{os.pathsep}{env['PATH']}"}, capture_output=True, text=True
+    )
     row = json.loads(done.stdout)
     spent_usd, reported_usd, estimated_usd, unlabelled_usd, spend_label = _arena_row_spend(row)
     checks = row.get("checks") or []
