@@ -50,6 +50,39 @@ def _plan_body(workspace: Path) -> dict:
 
 
 class PlanConsistencyTests(unittest.TestCase):
+    def test_planner_cannot_assign_automated_suite_or_compilation_to_a_person(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            state = _base_state(workspace)
+            spec = report_check.build_spec(
+                stage="draft_plan", workspace=workspace, schema={"type": "object"}, state=state
+            )
+            body = _plan_body(workspace)
+            row = body["acceptance_criteria"][0]
+            row["human_review"] = True
+            for method in (
+                "suite: run `node --test`. Review the exit code from the complete package test script.",
+                "  SUITE: run `python -m pytest`. Confirm exit zero.",
+                "compile: run `go test -run '^$' ./...`",
+            ):
+                row["verification_method"] = method
+                original = copy.deepcopy(body)
+                with self.subTest(method=method, entry="report"):
+                    errors = report_check.check_report(json.dumps({"contract": body}), spec=spec)
+                    self.assertTrue(any("C1" in e and "human_review" in e for e in errors), errors)
+                with self.subTest(method=method, entry="draft"):
+                    with self.assertRaisesRegex(ValueError, "C1.*human_review"):
+                        lifecycle.validate_body(state, body, origin="planner_draft")
+                    self.assertEqual(original, body)
+
+    def test_manual_artifact_judgement_and_automatic_commands_remain_separate(self):
+        criteria = [
+            {"id": "A", "verification_method": "Review the layout after `npm test`.", "human_review": True},
+            {"id": "B", "verification_method": "suite: run `python -m pytest`", "human_review": False},
+            {"id": "C", "verification_method": "compile: run `go build ./...`", "human_review": False},
+        ]
+        self.assertEqual([], plan_consistency.faults({"acceptance_criteria": criteria}))
+
     def test_self_granted_install_is_refused_while_negated_prohibition_passes_and_user_grant_allows_it(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)

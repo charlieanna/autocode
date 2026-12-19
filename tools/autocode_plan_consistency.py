@@ -1,6 +1,6 @@
 """Pre-approval plan consistency, install-boundary, and script-viability checks (#4418).
 
-Catches three defects before a plan reaches human approval (especially on the fast lane,
+Catches contradictions before a plan reaches human approval (especially on the fast lane,
 where no Plan Reviewer runs):
 
 1. Self-granted package/tool installation commands (``npm install``, ``pip install``, ``uv sync``, ...)
@@ -12,6 +12,7 @@ where no Plan Reviewer runs):
 3. Unrunnable ``package.json`` scripts planned as verification commands when the script's
    required subcommand binaries (e.g. ``tsc``, ``vitest``) are absent from ``PATH`` and
    ``node_modules/.bin`` across ``autocode_test_environment.dependency_roots``.
+4. Suite and compile checks incorrectly assigned to a human reviewer.
 
 Lower-level domain module: imports stdlib and lower-layer helpers only; never imports
 ``autocode``, ``autopilot``, ``autocode_goal_lifecycle``, or ``units``.
@@ -348,6 +349,17 @@ def faults(
         return []
     errors: list[str] = []
     install_authorized = any(_affirmative_install_match(text) is not None for text in authorized_texts)
+
+    for row in body.get("acceptance_criteria") or ():
+        if not isinstance(row, dict) or not row.get("human_review"):
+            continue
+        method = str(row.get("verification_method") or "").strip().lower()
+        if method.startswith(("suite:", "compile:")):
+            errors.append(
+                f"Criterion {row.get('id', '?')} assigns an automated check to human_review. "
+                "Use human_review=false and the full required command. Keep any subjective decision "
+                "in a separate human review criterion."
+            )
 
     methods = _planned_methods(body)
     if not install_authorized:
