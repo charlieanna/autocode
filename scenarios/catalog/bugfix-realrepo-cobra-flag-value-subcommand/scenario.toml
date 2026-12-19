@@ -9,6 +9,9 @@ requires = ["go"]
 git = "https://github.com/spf13/cobra.git"
 commit = "cc7e235fc26cfd0b5ae36c960f399eea4badaa3e"
 
+[setup]
+go = true
+
 [run]
 timeout_minutes = 60
 

@@ -173,6 +173,65 @@ class NativeScenarioFixtureReasonTests(unittest.TestCase):
     def judge(self, root, data, producer):
         return fake_changed_code.judgments(data, root, producer=producer)
 
+    def test_find_reasons_bind_the_exact_script_and_survivors(self):
+        scenario = catalog.load("bugfix-realrepo-cobra-flag-value-subcommand")
+        with tempfile.TemporaryDirectory() as folder:
+            root = shutil.copytree(scenario.reference, Path(folder) / "project")
+            producer = dict(check=scenario.fake_check, reference=str(scenario.reference), paths=overlay_paths(root))
+            pin = hashlib.sha256((root / "command.go").read_bytes()).hexdigest()
+            gaps, mutants = [], []
+            for line, operator, before, after in (
+                (661, "constant_return", "args", "nil"),
+                (663, "drop_call", "c.mergePersistentFlags()", "(removed)"),
+                (667, "swap_bound", "<", "<="),
+            ):
+                identity = ["revision", "context", "command.go", pin, line]
+                gap = "changed-code:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+                gaps.append(
+                    dict(
+                        path="command.go",
+                        sha256=pin,
+                        line=line,
+                        gap_id=gap,
+                        status="reason_required",
+                        mutation_outcomes=["survived"],
+                    )
+                )
+                mutants.append(
+                    dict(
+                        source_sha256=pin,
+                        line=line,
+                        operator=operator,
+                        before=before,
+                        after=after,
+                        outcome="survived",
+                        failed_tests=[],
+                        survived_tests=["TestFind"],
+                        evidence=["log"],
+                    )
+                )
+            proof = dict(
+                path="proof",
+                verdict="PASS",
+                source_revision="revision",
+                changed_code_evidence=dict(source_revision="revision", proof_context="context", obligations=gaps),
+                mutation_check=dict(files=[dict(path="command.go", sha256=pin, mutants=mutants)]),
+            )
+            data = {"regression_proof": proof}
+            rows = self.judge(root, data, producer)
+            self.assertEqual([row["gap_id"] for row in gaps], [row["gap_id"] for row in rows])
+            self.assertEqual(
+                [], self.judge(root, data, dict(producer, check="python3 -m unittest discover -s tests -t ."))
+            )
+            with (
+                patch.dict(mutants[0], after="other"),
+                patch.dict(mutants[1], outcome="timeout"),
+                patch.dict(gaps[2], gap_id="other"),
+            ):
+                self.assertEqual([], self.judge(root, data, producer))
+            (root / "command_test.go").write_text("")
+            self.assertEqual([], self.judge(root, data, producer))
+
     def test_exact_native_fixtures_get_only_their_listed_test_supported_line_reasons(self):
         for case, (_, _, _, assertion) in CASES.items():
             with self.subTest(case=case), fixture_case(case) as (root, _, data, producer):

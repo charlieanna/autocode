@@ -171,6 +171,7 @@ class Scenario:
     conformance: dict = field(default_factory=dict)
     # [setup] npm: install the catalog's pinned lock before execution, never from a test command.
     npm_setup: bool = False
+    go_setup: bool = False
     # [seed]: a real repository at a pinned commit stands in for seed/ (#2944).
     seed_source: pinned_seed.PinnedSeed | None = None
 
@@ -241,8 +242,12 @@ def load(scenario_id: str) -> Scenario:
     if meta.get("category") not in CATEGORIES:
         raise ValueError(f"{scenario_id}: category must be one of {CATEGORIES}")
     setup = meta.get("setup", {})
-    if not isinstance(setup, dict) or set(setup) - {"npm"} or type(setup.get("npm", False)) is not bool:
-        raise ValueError(f"{scenario_id}: [setup] accepts only boolean npm")
+    if (
+        not isinstance(setup, dict)
+        or set(setup) - {"npm", "go"}
+        or not all(isinstance(v, bool) for v in setup.values())
+    ):
+        raise ValueError(f"{scenario_id}: [setup] accepts only boolean npm and go")
     if setup.get("npm") and not all((root / "seed" / name).is_file() for name in ("package.json", "package-lock.json")):
         raise ValueError(f"{scenario_id}: npm setup needs both pinned seed manifests")
     run = meta.get("run", {})
@@ -422,6 +427,8 @@ def load(scenario_id: str) -> Scenario:
             raise ValueError(f"{scenario_id}: a [seed] repository and a seed/ directory cannot both be specified")
         if setup.get("npm"):
             raise ValueError(f"{scenario_id}: [setup] npm needs a seed/ directory's pinned manifests, not a [seed]")
+    if setup.get("go") and not pinned:
+        raise ValueError(f"{scenario_id}: Go setup needs a pinned [seed]")
     return Scenario(
         id=scenario_id,
         dir=root,
@@ -454,6 +461,7 @@ def load(scenario_id: str) -> Scenario:
         components_architecture=architecture,
         conformance=conformance,
         npm_setup=setup.get("npm", False),
+        go_setup=setup.get("go", False),
         seed_source=pinned,
     )
 

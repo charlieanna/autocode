@@ -87,6 +87,7 @@ def self_test(scenario) -> list[tuple[str, bool, str]]:
                 *base,
                 *([overlay] if overlay else []),
                 npm_setup=scenario.npm_setup,
+                go_setup=scenario.go_setup,
             )
             result = verdict.evaluate(scenario, project)
             ok = not result.error and result.passed == should_pass
@@ -324,7 +325,7 @@ def run_one(scenario, args, *, extra_flags=(), extra_env=None) -> dict:
             **{name: getattr(args, name, None) for name in ("max_seconds", "max_stage_seconds", "max_iterations")},
         },
     )
-    project = materialize(scenario.seed, out / "project", npm_setup=scenario.npm_setup)
+    project = materialize(scenario.seed, out / "project", npm_setup=scenario.npm_setup, go_setup=scenario.go_setup)
     if not split:
         flags, env = fake_setup(scenario, out, solution) if args.fake else live_setup(args.profile, provider)
         if args.fake and getattr(args, "fake_fault", None):
@@ -612,7 +613,9 @@ def cmd_route(args) -> int:
     rows = []
     for number, prompt in enumerate(table["prompts"], start=1):
         root = out / f"prompt-{number:02d}"
-        project = materialize(seed_scenario.seed, root / "project", npm_setup=seed_scenario.npm_setup)
+        project = materialize(
+            seed_scenario.seed, root / "project", npm_setup=seed_scenario.npm_setup, go_setup=seed_scenario.go_setup
+        )
         stand_in = catalog.Scenario(
             id="routing",
             dir=seed_scenario.dir,
@@ -865,7 +868,7 @@ def cmd_baseline(args) -> int:
 def run_baseline(scenario, args, root: Path, solution: Path) -> dict:
     out = root / f"{scenario.id}-baseline"
     out.mkdir()
-    project = materialize(scenario.seed, out / "project", npm_setup=scenario.npm_setup)
+    project = materialize(scenario.seed, out / "project", npm_setup=scenario.npm_setup, go_setup=scenario.go_setup)
     if args.fake:
         argv, env = baseline.fake_setup(out, solution)
     else:

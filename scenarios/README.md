@@ -306,6 +306,12 @@ Unit tests mock setup; scenario commands perform the explicit installation.
 A setup failure is reported as a failure,
 and missing native tools are reported as skipped rather than a passing test.
 
+Pinned Go repositories with public module dependencies can declare `[setup] go = true`.
+Before any solution overlay, the harness runs `go mod vendor` through the public Go proxy
+in a fresh home with the installed toolchain. It rejects local replacements, existing
+vendor trees and missing or changed manifests. The ignored dependencies stay in the
+disposable project so offline stages can run the same checks without access to a host cache.
+
 `go_change_checks` and `node_change_checks` in `harness/oracle.py` require real,
 unskipped native cases, hidden behavior checks, existing guards and a failure
 for every declared regression against the original implementation. Each seed

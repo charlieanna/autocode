@@ -106,7 +106,13 @@ class FailureAttributionTests(unittest.TestCase):
         ):
             result = run.run_baseline(
                 SimpleNamespace(
-                    id="fixture", seed=other, npm_setup=None, brief="fixture", timeout_minutes=1, expected="pass"
+                    id="fixture",
+                    seed=other,
+                    npm_setup=None,
+                    go_setup=False,
+                    brief="fixture",
+                    timeout_minutes=1,
+                    expected="pass",
                 ),
                 SimpleNamespace(fake=True, timeout_minutes=None),
                 self.root,
