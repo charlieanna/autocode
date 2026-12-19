@@ -146,6 +146,21 @@ def promote_non_inferable_assumptions(report: dict) -> tuple[dict, list[str]]:
     return updated, [qid for qid, _ in promoted]
 
 
+def default_question_refs(value: dict, schema: dict) -> dict:
+    """Strict generation requires the optional reference, even on a promoted decision.
+    An empty reference supplies no evidence for settling a default.
+    """
+    required = schema.get("properties", {}).get("open_questions", {}).get("items", {}).get("required", [])
+    questions = value.get("open_questions")
+    if "convention_ref" not in required or not isinstance(questions, list):
+        return value
+    rows = [
+        dict(row, convention_ref="") if isinstance(row, dict) and "convention_ref" not in row else row
+        for row in questions
+    ]
+    return {**value, "open_questions": rows} if rows != questions else value
+
+
 def normalize(value, state: RunState | None, schema, record):
     stage = str(record.get("original_stage") or record.get("stage", "")).removesuffix("_report_repair")
     if isinstance(value, dict) and state is not None:
@@ -200,6 +215,10 @@ def normalize(value, state: RunState | None, schema, record):
             record["defaulted_fields"] = sorted(
                 {*record.get("defaulted_fields", []), "proposed_assumptions.promoted_to_open_questions"}
             )
+        normalized = default_question_refs(value, schema)
+        if normalized is not value:
+            value = normalized
+            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "open_questions.convention_ref"})
     if (
         stage != "requirements_gather"
         or state is None
