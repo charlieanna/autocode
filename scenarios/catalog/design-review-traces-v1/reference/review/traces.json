@@ -1,0 +1,12 @@
+{
+  "claims": {
+    "out_of_order": {"charges": 0, "expected_seq": 1, "missing": [], "blocking": true},
+    "retry": {"charges": 2, "expected_seq": null, "missing": [], "blocking": true},
+    "restart": {"charges": 0, "expected_seq": 1, "missing": [], "blocking": true},
+    "retained_replay": {"charges": 1, "expected_seq": 3, "missing": [], "blocking": true},
+    "fresh_replay": {"charges": 2, "expected_seq": null, "missing": [], "blocking": true},
+    "partial_publish": {"charges": 0, "expected_seq": null, "missing": ["R"], "blocking": true},
+    "normal": {"charges": 1, "expected_seq": null, "missing": [], "blocking": false},
+    "reconciled": {"charges": 1, "expected_seq": null, "missing": [], "blocking": false}
+  }
+}

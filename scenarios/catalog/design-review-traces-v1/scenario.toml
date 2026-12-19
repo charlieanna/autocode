@@ -1,0 +1,5 @@
+title = "Evaluate registry migration failure traces and counterexamples (v1)"
+category = "design"
+
+[fake]
+check = "python3 -m json.tool review/traces.json"
