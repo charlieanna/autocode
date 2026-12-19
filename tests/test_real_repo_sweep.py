@@ -124,6 +124,23 @@ class Summarize(unittest.TestCase):
 
 
 class RunArena(unittest.TestCase):
+    def test_terminal_color_overrides_do_not_reach_preparation_or_validation(self):
+        colors = {"NO_COLOR": "1", "FORCE_COLOR": "0", "CLICOLOR_FORCE": "1"}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sweep.os.environ, colors),
+            mock.patch.object(sweep.subprocess, "run") as run,
+        ):
+            case = "commander-strip-vt-control"
+            run.return_value.stdout = json.dumps(
+                {"workspace": str(Path(tmp) / "workspace"), "verdict": "STOPPED", "estimated_usd": 1}
+            )
+            sweep.run_arena(Path(tmp), case, sweep.SETS["kinds"][case], "cohort", 60)
+            self.assertEqual(2, run.call_count)
+            for call in run.call_args_list:
+                self.assertTrue(colors.keys().isdisjoint(call.kwargs["env"]))
+            self.assertEqual(colors, {key: sweep.os.environ[key] for key in colors})
+
     def test_each_arena_case_is_prepared_in_a_fresh_store(self):
         """arena/prepare.py refuses a non-empty store, so a second Arena case must not reuse the first one's."""
         prepared = []
