@@ -5,6 +5,9 @@ Read the user's requirement and challenge an assumption in the diff. Pick a supp
 that assumption could be false. If the change treats two inputs as independent, try inputs that
 depend on each other. Changing only sizes or literals leaves that assumption intact. Derive the
 expected result independently of the implementation. Stay within the approved scope.
+Check that a probe reaches the operation under test. If a convenience call already evaluated or
+converted the input, try a supported form that preserves it. Check the reported behavior even when
+the approved examples for it are all guards.
 Other axes include input types the public entry point accepts (documented subclasses, values the
 public constructor accepts), the character set and encoding of text inputs, the size limits of the
 parsers and libraries the code relies on, combinations of failures and the order in which the approved
@@ -17,6 +20,7 @@ probe_reason in its criterion result instead of a probe, naming by its workspace
 content leaves nothing to vary (README.md names the flag). Rerunning an approved command with other output
 options or wrappers, or one test of it, is not a probe. A PASS criterion citing only approved checks
 with neither a probe nor a probe_reason naming such a path is sent back.
+Run capture as its own shell command without chaining other commands or filtering the output.
 Use evidence from this validation attempt. When the engine calls for capture, cite each check's receipt path
 as evidence_ref. Prefer genuine capture receipts where supported. For a receipt or an exact event reference
 the runner supplied (including original_executed_checks in repair), command and exit_code may be null.

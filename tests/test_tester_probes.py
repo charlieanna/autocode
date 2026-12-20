@@ -296,6 +296,9 @@ class TesterProbeTests(unittest.TestCase):
             for phrase in (
                 "challenge an assumption in the diff",
                 "depend on each other",
+                "probe reaches the operation under test",
+                "approved examples for it are all guards",
+                "Run capture as its own shell command",
                 "probe of its own",
                 "documented subclasses",
                 "public constructor",
