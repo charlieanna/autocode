@@ -5051,6 +5051,9 @@ class TurnTests(unittest.TestCase):
             self.assertEqual(1, len(follow_ups))
             msg = follow_ups[0]
             self.assertTrue(msg.startswith("Fix them."))
+            self.assertIn("apply pr-184.patch to the working tree", msg.lower())
+            self.assertIn("keep pr-184.patch unchanged", msg.lower())
+            self.assertIn("uncommitted", msg.lower())
             self.assertNotIn("both", msg.lower())
             self.assertNotIn("the advisory one", msg.lower())
             for fid in ("F1", "F2", "F3", "F4", "F5"):
