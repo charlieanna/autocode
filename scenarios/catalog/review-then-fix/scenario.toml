@@ -33,4 +33,4 @@ answer = "Do not apply the patch or modify repository files during the review; w
 after = "complete"
 report = "review/findings.json"
 report_kind = "findings"
-say = "Fix them. Land the PR with every blocking finding in review/findings.json fixed and a regression test for each; leave advisory findings alone."
+say = "Fix them. Apply pr-184.patch to the working tree and fix every blocking finding in review/findings.json with a regression test for each. Leave advisory findings alone. Keep pr-184.patch unchanged and leave the changes uncommitted."
