@@ -47,6 +47,10 @@ A command that must fail (a usage error, a refused input) is checked inside the 
 verification_method does name such a command, end it with "and assert exit N" right after the commands (N/M with
 one status per command for several), because the runner replays every command a method names as a check that
 must exit 0 unless that declaration says otherwise.
+For a reported bug, a passing example may bypass the operation under test. Check what reaches that
+operation before treating the example as a guard. If a convenience call evaluated or converted the
+input first, try the public form that preserves it. Keep the passing guard and give any reproduced
+failure its own "test:" criterion. Apply this check to each reported behavior even when other bugs reproduce.
 Behavior that already works and must keep working (the change must not break it) is a guard: write it as the
 same kind of example, with verification_method "guard: <exact supported test name>" when the request
 already names the test; otherwise use "guard: test_<criterion id in lowercase>_<what it checks>".

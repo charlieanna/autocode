@@ -291,23 +291,37 @@ class TesterProbeTests(unittest.TestCase):
         return record
 
     def test_ac1_tester_prompt_requires_probes_along_generic_axes(self):
-        text = " ".join(support.STABLE["tester"].split())
-        for phrase in (
-            "probe of its own",
-            "documented subclasses",
-            "public constructor",
-            "character set and encoding",
-            "size limits",
-            "combinations of failures",
-            "technical approach",
-            "finds a defect",
-            "probe_reason",
-        ):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, text)
-        for case in ("SemVerWithVPrefix", "_csv.Error", "131,072", "stockroom", "#3937"):
-            with self.subTest(case=case):
-                self.assertNotIn(case, text)
+        for prompt in (support.STABLE["tester"], workflow.CHECKPOINT):
+            text = " ".join(prompt.split())
+            for phrase in (
+                "challenge an assumption in the diff",
+                "depend on each other",
+                "probe reaches the operation under test",
+                "approved examples for it are all guards",
+                "Run capture as its own shell command",
+                "probe of its own",
+                "documented subclasses",
+                "public constructor",
+                "character set and encoding",
+                "size limits",
+                "combinations of failures",
+                "technical approach",
+                "finds a defect",
+                "probe_reason",
+            ):
+                with self.subTest(phrase=phrase):
+                    self.assertIn(phrase, text)
+            for case in ("SemVerWithVPrefix", "_csv.Error", "131,072", "stockroom", "#3937"):
+                with self.subTest(case=case):
+                    self.assertNotIn(case, text)
+
+    def test_both_validators_follow_the_engine_evidence_route(self):
+        for prompt in (support.STABLE["tester"], workflow.CHECKPOINT):
+            text = " ".join(prompt.split())
+            self.assertNotIn("Read this stage's events", text)
+            self.assertNotIn("event:item_N", text)
+            self.assertIn("cite each check's receipt path", text)
+            self.assertIn("evidence_ref 'event:' with exit_code null", text)
 
     def test_ac2_pass_citing_only_approved_commands_is_sent_back(self):
         record = self.record(rows=[("item_1", APPROVED, 0), ("item_9", "python3 explore.py", 1)])

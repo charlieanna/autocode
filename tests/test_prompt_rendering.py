@@ -682,6 +682,19 @@ class RenderedPromptTests(unittest.TestCase):
                 self.assertIn(goals.DECISION_PROVENANCE, prompt)
                 self.assertIn(goals.CONTRACT_REFERENCES, prompt)
 
+    def test_planning_and_review_distinguish_guard_examples_from_reproductions(self):
+        cases = rendered_cases()
+        for stage in ("draft_plan", "review_plan", "revise_plan", "finalize_plan"):
+            with self.subTest(stage=stage):
+                prompt = cases[f"planning/{stage}/ordinary"]
+                if stage == "review_plan":
+                    prompt = json.loads(prompt.split("\nCURRENT HANDOFF DATA\n", 1)[1])["contract_author_rules"][
+                        "example_criteria"
+                    ]
+                text = " ".join(prompt.split())
+                self.assertIn("a passing example may bypass the operation under test", text)
+                self.assertIn('give any reproduced failure its own "test:" criterion', text)
+
     def test_every_fixed_stage_rendering_matches_its_reviewed_bytes(self):
         expected = json.loads(FIXTURES.read_text())
         actual = rendered_cases()
