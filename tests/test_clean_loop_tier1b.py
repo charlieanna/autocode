@@ -2554,6 +2554,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             revision=1,
             summary="Fix nested inline table dotted key deletion",
             milestones=(lp.PlanMilestone("M1", "Fix", "Fix nested dotted key deletion"),),
+            guards=(
+                lp.GuardSpec("G1", command="git diff --exit-code HEAD -- src/"),
+                lp.GuardSpec("", test_name="test_keep_public_api"),
+            ),
+            assumptions=("Target Python 3.11 syntax",),
             constraints=("Preserve the public interface",),
             exclusions=("Changing unrelated parsers",),
         )
@@ -2573,6 +2578,18 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
+        self.assertIn("fresh Builder", pr_prompt)
+        self.assertIn("verifiable worktree change", pr_prompt)
+        self.assertIn("do not ask to split a single deliverable", pr_prompt)
+        pr_round2 = lp.build_plan_reviewer_prompt(
+            "Fix bug",
+            plan,
+            round_number=2,
+            prior_plan=plan,
+            prior_concerns=(lp.ReviewConcern("C1", "blocking", "Combine read and write", "", "Merge into M1"),),
+        )
+        self.assertIn("ROUND-2 DIFF-LOCKED CHECK", pr_round2)
+        self.assertNotIn("do not ask to split a single deliverable", pr_round2)
 
         bld_prompt = lp.build_builder_prompt(
             "Fix bug",
@@ -2585,7 +2602,27 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         for prompt in (bld_prompt, lp.build_builder_prompt("Fix bug", plan, plan.milestones[0])):
             self.assertIn(plan.constraints[0], prompt)
             self.assertIn(plan.exclusions[0], prompt)
+            self.assertIn(plan.assumptions[0], prompt)
+            self.assertIn("APPROVED PASS-TO-PASS GUARDS", prompt)
+            self.assertIn("- [G1] command: git diff --exit-code HEAD -- src/", prompt)
+            self.assertIn("- test: test_keep_public_api", prompt)
+            self.assertIn("required report files", prompt)
+            self.assertIn("No separate JSON self-report is required.", prompt)
             self.assertNotIn("just make the code/test edits", prompt)
+
+        bare_plan = lp.CanonicalPlan(
+            revision=1,
+            summary="Minimal edit",
+            milestones=(lp.PlanMilestone("M1", "Edit", "Update module"),),
+        )
+        bare_prompt = lp.build_builder_prompt("Minimal edit", bare_plan, bare_plan.milestones[0])
+        for header in (
+            "APPROVED CONSTRAINTS:",
+            "OUT OF SCOPE:",
+            "APPROVED ASSUMPTIONS:",
+            "APPROVED PASS-TO-PASS GUARDS",
+        ):
+            self.assertNotIn(header, bare_prompt)
 
         verdict = pf.ProofVerdict(status="PASS", diff_kind="code", guard_only=False)
         diff_sum = _wt().DiffSummary(
@@ -2609,6 +2646,106 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         )
         self.assertIn("PASSED on the\n     baseline (or passed before this repair)", v1)
         self.assertIn("pre-existing baseline limitations", v1)
+
+    def test_single_file_report_delivers_approved_boundaries_and_guards_to_builder_and_repair(self) -> None:
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            run_dir = tmp / "run"
+            _make_git_repo(
+                repo,
+                {
+                    "src/app.py": "def add(a, b):\n    return a + b\n",
+                    "tests/test_app.py": (
+                        "import unittest\nfrom src.app import add\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_add(self):\n"
+                        "        self.assertEqual(add(1, 2), 3)\n"
+                    ),
+                },
+            )
+            plan_payload = json.dumps(
+                {
+                    "status": "ready",
+                    "questions": [],
+                    "plan": {
+                        "summary": "Inspect src/app.py and write review/results.json",
+                        "guard_only": True,
+                        "allow_import_seam": False,
+                        "milestones": [
+                            {
+                                "id": "M1",
+                                "title": "Inspect and write review/results.json",
+                                "description": "Read src/app.py and write findings to review/results.json.",
+                                "acceptance_criteria": [
+                                    f"check: run {shlex.quote(sys.executable)} -c "
+                                    "\"import json; assert json.load(open('review/results.json'))['ok'] is True\""
+                                ],
+                                "advisory_paths": ["review/results.json"],
+                                "guard_only": True,
+                            }
+                        ],
+                        "guards": [{"criterion_id": "G1", "command": "git diff --exit-code HEAD -- src/"}],
+                        "supersedes": [],
+                        "assumptions": ["No runtime source files change"],
+                        "constraints": ["Write valid JSON to review/results.json"],
+                        "exclusions": ["Editing src/app.py"],
+                    },
+                }
+            )
+            builder_prompts: list[str] = []
+            reviewer_prompts: list[str] = []
+
+            def primary_handler(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, final_text=plan_payload)
+                if req.role == "builder":
+                    builder_prompts.append(req.prompt)
+                    out = req.workspace / "review" / "results.json"
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    payload = {"ok": len(builder_prompts) > 1}
+                    out.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                    return pr.RunResult(exit_code=0, final_text="Wrote review/results.json")
+                raise AssertionError(req.role)
+
+            def verifier_handler(req: Any) -> Any:
+                if req.role == "plan_reviewer":
+                    reviewer_prompts.append(req.prompt)
+                    return pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "OK", "concerns": []})
+                    )
+                if req.role == "verifier":
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps({"approved": True, "summary": "OK", "findings": [], "gap_waivers": []}),
+                    )
+                raise AssertionError(req.role)
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("claude", handler=primary_handler))
+            reg.register(_ScriptedBackend("codex", handler=verifier_handler))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("claude", "claude-sonnet-4-5"),
+                verifier_route=pr.RouteSpec("codex", "gpt-5.4"),
+                max_cost_usd=0.0,
+            )
+            ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
+            st = ctrl.start(project_root=repo, task="Audit src/app.py and write review/results.json")
+            self.assertEqual("NEEDS_INPUT", st.status)
+            done = ctrl.approve_plan(st.pending_approval_token)
+            self.assertEqual("DONE", done.status, f"{done.stop_reason}: {done.stop_detail}")
+            self.assertEqual(1, len(reviewer_prompts))
+            self.assertIn("fresh Builder", reviewer_prompts[0])
+            self.assertEqual(2, len(builder_prompts))
+            for prompt in builder_prompts:
+                self.assertIn("APPROVED CONSTRAINTS:\n- Write valid JSON to review/results.json", prompt)
+                self.assertIn("OUT OF SCOPE:\n- Editing src/app.py", prompt)
+                self.assertIn("APPROVED ASSUMPTIONS:\n- No runtime source files change", prompt)
+                self.assertIn("- [G1] command: git diff --exit-code HEAD -- src/", prompt)
+                self.assertIn("required report files", prompt)
+            self.assertIn("CURRENT MILESTONE [M1]:", builder_prompts[0])
+            self.assertIn("APPROVED PLAN MILESTONES & ACCEPTANCE CRITERIA:", builder_prompts[1])
 
     def test_blank_unused_go_imports_handles_aliased_import_diagnostic(self) -> None:
         """P2-1: Go compiler diagnostic '\"pkg\" imported as alias and not used' is blanked cleanly."""

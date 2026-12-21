@@ -429,7 +429,10 @@ def build_plan_reviewer_prompt(
             "Verify the plan against the actual repository source and tests. Flag ONLY concrete correctness,\n"
             "containment, missing edge-case, or test-preservation defects as severity='blocking'. "
             "Require an executable guard for explicit path boundaries. Inspect whether acceptance commands check "
-            "stated edge cases and the requested entrypoint with independent expected values."
+            "stated edge cases and the requested entrypoint with independent expected values. "
+            "Each milestone runs a fresh Builder who inherits worktree files but no prior reasoning: flag "
+            "reading- or analysis-only milestones with no verifiable worktree change as severity='blocking', "
+            "and do not ask to split a single deliverable across separate investigation and editing milestones."
         )
     parts.append(
         "PROPORTIONALITY RULE:\n"
@@ -464,6 +467,8 @@ def build_builder_prompt(
         parts.append("APPROVED CONSTRAINTS:\n" + "\n".join(f"- {c}" for c in plan.constraints))
     if plan.exclusions:
         parts.append("OUT OF SCOPE:\n" + "\n".join(f"- {e}" for e in plan.exclusions))
+    if plan.assumptions:
+        parts.append("APPROVED ASSUMPTIONS:\n" + "\n".join(f"- {a}" for a in plan.assumptions))
     if repair_feedback and all_milestones:
         ms_lines: list[str] = []
         for ms in all_milestones:
@@ -479,6 +484,15 @@ def build_builder_prompt(
                 "ADVISORY PATHS (guidance only — you may also update any related test/helper files as needed):\n"
                 + "\n".join(f"- {p}" for p in milestone.advisory_paths)
             )
+    if plan.guards:
+        guard_lines = [
+            f"- {f'[{g.criterion_id}] ' if g.criterion_id else ''}"
+            + (f"test: {g.test_name}" if g.test_name else f"command: {g.command}")
+            for g in plan.guards
+            if g.test_name or g.command
+        ]
+        if guard_lines:
+            parts.append("APPROVED PASS-TO-PASS GUARDS (must continue to pass):\n" + "\n".join(guard_lines))
     if plan.supersedes:
         parts.append(
             "APPROVED SUPERSEDED TESTS (only these original tests may be updated/replaced):\n"

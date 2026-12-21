@@ -230,7 +230,8 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
                 "Treat the task as requirements for the Builder. Never carry it out or write its deliverables. "
                 "Inspect only relevant excerpts, batching related reads. Aim to finish within four tool rounds. "
                 "Leave implementation, exhaustive searches, running checks and producing reports to the Builder. "
-                "A tool restriction is not a product question. Put any requested investigation in the plan."
+                "A tool restriction is not a product question. Keep any requested investigation inside the "
+                "deliverable's milestone rather than scheduling a separate read-only milestone."
             ),
         }
     return json.dumps(existing, separators=(",", ":"))
