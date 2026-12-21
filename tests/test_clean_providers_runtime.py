@@ -1233,6 +1233,8 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
                     self.assertEqual("deny", agent["permission"]["write"])
                     self.assertIn("Builder", agent["prompt"])
                     self.assertIn("JSON", agent["prompt"])
+                    self.assertIn("deliverable's milestone", agent["prompt"])
+                    self.assertIn("read-only milestone", agent["prompt"])
 
     def test_gateway_readonly_roles_can_inspect_but_cannot_run_commands_or_delegate(self) -> None:
         p = _PROVIDERS
