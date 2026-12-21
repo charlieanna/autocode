@@ -146,18 +146,17 @@ symlinks must be refused before crediting proof or updating the branch ref.
   tests, the proof conservatively protects all attributed items. An edit to an attributed
   product function can therefore require separate regression evidence.
 
-## 5. Tracked Pre-Default Items (Before `AUTOCODE_CLEAN_CORE=1` Becomes Default)
+## 5. Safety checks before changing the default
 
-These three clean-core hardening items are intentionally deferred from PR #4611 while
-`AUTOCODE_CLEAN_CORE=1` remains opt-in, and must be completed before making clean-core the
-default engine:
+The three items deferred from PR #4611 are implemented. The paired delivery and cost
+criteria in [the architecture plan](simplification-architecture-plan.md) still apply.
 
-1. **Atomic `O_CREAT | O_EXCL` lease creation (`src/autocode/loop/lease.py`):** Add an
-   `O_CREAT | O_EXCL` / hard-link fallback alongside `fcntl.flock` for filesystems without POSIX
-   `flock` semantics.
-2. **Continuous lock span in `autocode clean` (`src/autocode/worktree/manager.py`,
-   `src/autocode/cli/commands.py`):** Hold `run_dir_lock` continuously from
-   `validate_clean_worktree_target()` through archiving and `remove_task_worktree()`.
-3. **`src/`-layout `PYTHONPATH` isolation (`src/autocode/proof/verify.py`):** Stop appending
-   `str(root)` alongside `root / "src"` in `_clean_env()` so top-level directories cannot mask
-   packaging import errors in `src/`-layout repositories.
+1. `run_dir_lock` uses `flock` on a stable inode. When the filesystem reports that
+   operation is unsupported, `O_CREAT | O_EXCL` serializes writers. Contention and
+   permission errors cannot switch lock protocols. A crash while holding the fallback
+   leaves an exclusive file that blocks further writes. A timeout never steals it.
+2. `autocode clean` locks the discovered v2 runs for selected worktrees in a stable
+   order, checks ownership and active leases again, then holds the locks through
+   validation, archiving and removal. Dry runs never acquire write locks.
+3. For a Python project with a real `src/` directory, `_clean_env` adds that directory
+   to `PYTHONPATH` without also adding the project root. Flat projects keep the root.

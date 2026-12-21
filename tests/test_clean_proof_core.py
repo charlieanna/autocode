@@ -441,6 +441,88 @@ class Tier1AEffectiveBaseAndSupersedesTests(unittest.TestCase):
 class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
     """Tier 1A #3: docs-only, guard: pass-to-pass refactors, mixed RFC+code, supersedes validation, gap_id."""
 
+    def test_group_guard_requires_all_members(self) -> None:
+        p = _proof()
+        first, second = "tests.test_api::test_first", "tests.test_api::test_second"
+        both = p.SuiteResults(passed=(first, second), complete=True)
+        for other in (
+            p.SuiteResults(passed=(first,), skipped=(second,), complete=True),
+            p.SuiteResults(passed=(first,), failed=(second,), complete=True),
+            p.SuiteResults(passed=(first,), complete=True),
+        ):
+            for base, candidate in ((both, other), (other, both)):
+                verdict = p.judge_proof(
+                    changes={"app.py": "modified"},
+                    effective_base_receipt=p.CommandReceipt("pytest", 0, results=base),
+                    candidate_receipt=p.CommandReceipt("pytest", 0, results=candidate),
+                    candidate_with_base_tests_receipt=p.CommandReceipt("pytest", 0, results=both),
+                    guards=[p.GuardCriterion("AC1", test_name="tests/test_api.py")],
+                    guard_only=True,
+                )
+                self.assertEqual(
+                    "PASS" if base is other and not other.skipped and not other.failed else "FAIL", verdict.status
+                )
+
+    def test_node_suite_uses_original_runner_identity(self) -> None:
+        j = importlib.import_module("autocode.proof.judgment")
+        verify = importlib.import_module("autocode.proof.verify")
+        path = "tests/a.test.js"
+        rows = [{"protocol": "autocode-node-tests"}]
+        for suite in ("one", "two"):
+            rows.extend(
+                [
+                    dict(type="start", file=path, nesting=0, name=suite),
+                    dict(type="start", file=path, nesting=1, name="same"),
+                    dict(type="pass", file=path, nesting=1, name="same", test_type="test"),
+                    dict(type="pass", file=path, nesting=0, name=suite, test_type="suite"),
+                ]
+            )
+        rows.append({"type": "end"})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report"
+            report.write_text("\n".join(map(json.dumps, rows)))
+            ids = verify.parse_node_reporter_output(report)["passed"]
+        self.assertEqual([path + "::one > same", path + "::two > same"], ids)
+        text = {path: "describe('one', () => { test('same', fn) }); describe('two', () => { test('same', fn) })"}
+        self.assertEqual(ids[:1], j._match_guard_test(path + ": one > same", ids))
+        self.assertEqual([], j._match_guard_test("other.test.js: one > same", ids))
+        entry = j.SupersededTest(path, "one > same")
+        self.assertEqual([], j.validate_supersedes([entry], text, base_ids=ids))
+        self.assertTrue(
+            j.validate_supersedes(
+                [entry], text, base_ids=ids, guards=[j.GuardCriterion("M1", test_name=path + ": one > same")]
+            )
+        )
+        self.assertTrue(j.validate_supersedes([entry], text, base_ids=ids[1:]))
+        self.assertTrue(j.validate_supersedes([entry], text, base_ids=[*ids, ids[0]]))
+        self.assertTrue(j.validate_supersedes([entry], text))
+        self.assertTrue(j.validate_supersedes([j.SupersededTest(path, "same")], text, base_ids=ids))
+        self.assertFalse(j.matches_superseded(entry, ids[1]))
+
+    def test_src_import_isolation(self) -> None:
+        verify = importlib.import_module("autocode.proof.verify")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertEqual(str(root), verify._clean_env({"PYTHONPATH": ""}, cwd=root)["PYTHONPATH"])
+            (root / "src").mkdir()
+            env = verify._clean_env({"PYTHONPATH": "external"}, cwd=root)
+            self.assertEqual([str(root / "src"), "external"], env["PYTHONPATH"].split(os.pathsep))
+
+    def test_pytest_guard_junit_binding(self) -> None:
+        match = importlib.import_module("autocode.proof.judgment")._match_guard_test
+        ids = [
+            "tests.test_api.TestApi::test_value[1]",
+            "tests.test_api.TestApi::test_value[2]",
+            "tests.test_api::test_value",
+            "other.test_api.TestApi::test_value[1]",
+            "tests.test_api_more.TestApi::test_value[1]",
+        ]
+        self.assertEqual(ids[:3], match("tests/test_api.py", ids))
+        self.assertEqual(ids[:2], match("tests/test_api.py::TestApi::test_value", ids))
+        self.assertEqual(ids[:1], match("tests/test_api.py::TestApi::test_value[1]", ids))
+        self.assertEqual(ids[2:3], match("tests/test_api.py::test_value", ids))
+        self.assertEqual([], match("wrong/test_api.py::TestApi::test_value", ids))
+
     def test_docs_only_mixed_and_guard_refactor_verdicts(self) -> None:
         p = _proof()
         # 1. Docs-only diff -> DOCS_ONLY with zero code test receipts required.

@@ -311,7 +311,11 @@ def _validate_supersedes_structural(
             continue
         seen.add(key)
         for g_name in guard_names:
-            if _names_guard(g_name, test_name) or _names_guard(test_name, g_name):
+            if (
+                _names_guard(g_name, test_name)
+                or _names_guard(test_name, g_name)
+                or _match_guard_test(g_name, [f"{file_path}::{test_name}"])
+            ):
                 problems.append(f"{file_path}::{test_name} is both superseded and guarded by guard {g_name!r}")
     return problems
 
@@ -320,6 +324,7 @@ def validate_supersedes(
     superseded: Sequence[SupersededTest],
     effective_base_texts: Mapping[str, str],
     *,
+    base_ids: Sequence[str] = (),
     guards: Sequence[GuardCriterion] = (),
 ) -> list[str]:
     """Validate approved ``supersedes`` declarations against effective-base original test bytes.
@@ -348,6 +353,17 @@ def validate_supersedes(
         if base_text is None:
             problems.append(f"{file_path}::{test_name} does not name an original test file in effective base")
             continue
+        # A suite title and test title are separate literals. Bind their full name
+        # to one original runner result in this file, never to an unrelated leaf.
+        if file_path.endswith((".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx")):
+            matches = [tid for tid in base_ids if matches_superseded(entry, tid)]
+            if len(matches) > 1:
+                problems.append(f"{file_path}::{test_name} is ambiguous inside {file_path}")
+                continue
+            if " > " in test_name:
+                if matches != [f"{file_path}::{test_name}"] or test_name.rsplit(" > ", 1)[1] not in base_text:
+                    problems.append(f"original effective-base {file_path} does not define test {test_name!r}")
+                continue
         if not _defines_superseded(base_text, file_path, test_name):
             problems.append(f"original effective-base {file_path} does not define test {test_name!r}")
             continue
@@ -1292,6 +1308,20 @@ def _matches_any_superseded(
 
 
 def _match_guard_test(guard_name: str, test_ids: Sequence[str]) -> list[str]:
+    # Plans also use "file: title" for a runner's "file::title".
+    file, delimiter, title = guard_name.partition(": ")
+    if delimiter and "::" not in file and PurePosixPath(file).suffix:
+        return [tid for tid in test_ids if tid in (guard_name, f"{file}::{title}")]
+    # Pytest node IDs use paths and ::, JUnit combines the module and class in classname.
+    path, sep, selector = guard_name.partition("::")
+    if path.endswith(".py"):
+        module = ".".join(_python_module_parts(path))
+        if not sep:
+            return [tid for tid in test_ids if tid.startswith((path + "::", module + "::", module + "."))]
+        owner, _, method = selector.rpartition("::")
+        container = module + ("." + owner.replace("::", ".") if owner else "")
+        aliases = (guard_name, f"{container}::{method}")
+        return [tid for tid in test_ids if tid in aliases or strip_test_parameters(tid) in aliases]
     matched: list[str] = []
     for tid in test_ids:
         clean = strip_test_parameters(tid)
@@ -1459,7 +1489,17 @@ def judge_proof(
             )
             effective_superseded = ()
         else:
-            sup_errors = validate_supersedes(superseded, effective_base_texts, guards=guards)
+            original = (
+                effective_base_receipt.results if effective_base_receipt and effective_base_receipt.completed else None
+            )
+            sup_errors = validate_supersedes(
+                superseded,
+                effective_base_texts,
+                guards=guards,
+                base_ids=(*original.passed, *original.failed, *original.skipped)
+                if original and original.complete
+                else (),
+            )
             failures.extend(sup_errors)
 
     # 1. Candidate run check (must complete, pass, and have complete attribution if per-test results were reported).
@@ -1562,9 +1602,11 @@ def judge_proof(
             else:
                 base_hits = _match_guard_test(guard.test_name, base_res.passed)
                 cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
-                if not base_hits:
+                if not base_hits or _match_guard_test(guard.test_name, (*base_res.failed, *base_res.skipped)):
                     failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
-                elif not cand_hits:
+                elif not set(base_hits).issubset(cand_hits) or _match_guard_test(
+                    guard.test_name, (*cand_res.failed, *cand_res.skipped)
+                ):
                     failures.append(
                         f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
                     )

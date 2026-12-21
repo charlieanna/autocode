@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from autocode.loop import (
     is_lease_owner_alive,
     load_plan,
     read_lease,
+    run_dir_lock,
 )
 from autocode.providers import (
     APPROVED_BACKEND_SPECS,
@@ -614,7 +616,7 @@ def _collect_run_workspace_ownership(
     project: Path,
     wt_root: Path | None,
     extra_targets: list[Path] | None = None,
-) -> tuple[set[Path], set[Path]]:
+) -> tuple[dict[Path, set[Path]], set[Path]]:
     """Collect known AutoCode run workspaces and workspaces held by a live worker lease (B3-06)."""
     scan_roots: list[Path] = [project]
     if wt_root is not None:
@@ -622,7 +624,7 @@ def _collect_run_workspace_ownership(
     for t in extra_targets or ():
         if t.is_dir() and not t.is_symlink():
             scan_roots.append(t)
-    known: set[Path] = set()
+    known: dict[Path, set[Path]] = {}
     active: set[Path] = set()
     for rdir in discover_run_dirs(scan_roots):
         summary = load_run_summary(rdir)
@@ -630,7 +632,7 @@ def _collect_run_workspace_ownership(
             continue
         ws_path = Path(summary.workspace).resolve()
         if summary.schema_era == "v2":
-            known.add(ws_path)
+            known.setdefault(ws_path, set()).add(rdir.resolve())
             lease = read_lease(rdir)
             if lease is not None and is_lease_owner_alive(lease):
                 active.add(ws_path)
@@ -648,43 +650,51 @@ def cmd_clean(args: argparse.Namespace) -> int:
     allow_dirty = bool(getattr(args, "force", False))
 
     explicit_target = [Path(args.worktree)] if getattr(args, "worktree", None) else []
-    known_ws, active_ws = _collect_run_workspace_ownership(project, wt_root, extra_targets=explicit_target)
-    existing = list_task_worktrees(project, worktrees_root=wt_root, known_run_workspaces=known_ws)
+    known_ws, _ = _collect_run_workspace_ownership(project, wt_root, extra_targets=explicit_target)
+    existing = list_task_worktrees(project, worktrees_root=wt_root, known_run_workspaces=set(known_ws))
     targets: list[Path] = []
     if explicit_target:
         targets = explicit_target
     elif getattr(args, "all", False):
         targets = [info.worktree_path for info in existing]
 
-    # Validate EVERY target with the single canonical eligibility check for BOTH --dry-run and real removal (B3-06/07).
-    validated_targets: list[Path] = []
-    for t in targets:
-        validated = validate_clean_worktree_target(
-            project,
-            t,
-            worktrees_root=wt_root,
-            archive_dir=archive_dir,
-            known_run_workspaces=known_ws,
-            active_run_workspaces=active_ws,
-            allow_dirty=allow_dirty,
-        )
-        validated_targets.append(validated)
+    with ExitStack() as locks:
+        # Lock in a stable order, then re-read leases after any waiting worker has finished.
+        selected = {target.resolve() for target in targets}
+        if not args.dry_run:
+            for run in sorted(run for ws in selected for run in known_ws.get(ws, ())):
+                locks.enter_context(run_dir_lock(run))
+        known_now, active_now = _collect_run_workspace_ownership(project, wt_root, extra_targets=targets)
+        if not args.dry_run and any(known_now.get(ws) != known_ws.get(ws) for ws in selected):
+            raise WorktreeError("run ownership changed during cleanup")
 
-    removed: list[str] = []
-    if not args.dry_run:
-        for t in validated_targets:
-            # Immediately re-check live leases, ownership, and dirtiness before removal (B3-06).
-            known_now, active_now = _collect_run_workspace_ownership(project, wt_root, extra_targets=[t])
-            remove_task_worktree(
+        # Validate EVERY target with the single canonical eligibility check for BOTH --dry-run and real removal (B3-06/07).
+        validated_targets: list[Path] = []
+        for t in targets:
+            validated = validate_clean_worktree_target(
                 project,
                 t,
                 worktrees_root=wt_root,
                 archive_dir=archive_dir,
-                known_run_workspaces=known_now,
+                known_run_workspaces=set(known_now),
                 active_run_workspaces=active_now,
                 allow_dirty=allow_dirty,
             )
-            removed.append(str(t))
+            validated_targets.append(validated)
+
+        removed: list[str] = []
+        if not args.dry_run:
+            for t in validated_targets:
+                remove_task_worktree(
+                    project,
+                    t,
+                    worktrees_root=wt_root,
+                    archive_dir=archive_dir,
+                    known_run_workspaces=set(known_now),
+                    active_run_workspaces=active_now,
+                    allow_dirty=allow_dirty,
+                )
+                removed.append(str(t))
 
     shown_removed = removed if not args.dry_run else [str(t) for t in validated_targets]
     payload: dict[str, Any] = {
