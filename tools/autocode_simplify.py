@@ -97,7 +97,10 @@ def parser() -> argparse.ArgumentParser:
         help="the tool that wrote the change, so a model of another vendor simplifies it, or person",
     )
     top.add_argument(
-        "--timeout", type=int, default=proof.DEFAULT_TIMEOUT, help="seconds each test run may take (default: 900)"
+        "--timeout",
+        type=check.positive_timeout,
+        default=proof.DEFAULT_TIMEOUT,
+        help="seconds each test run may take (default: 900)",
     )
     top.add_argument("--apply", action="store_true", help="write a safe simplification into the checkout")
     top.add_argument("--json", action="store_true", help="print the report as JSON")
