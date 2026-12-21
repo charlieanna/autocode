@@ -792,7 +792,8 @@ class CLIBackendBase:
             with contextlib.suppress(OSError):
                 final_text = request.report_path.read_text(encoding="utf-8").strip()
         # A structured-output turn that exits 0 without producing any output fails closed.
-        if exit_code == 0 and request.schema_path is not None and not final_text.strip():
+        missing_report = exit_code == 0 and request.schema_path is not None and not final_text.strip()
+        if missing_report:
             exit_code = 1
             error_msg = f"{self.label} exited 0 without producing required structured output"
         # A successful turn (exit_code == 0 with no stream error) is NEVER a quota or auth failure.
@@ -816,6 +817,7 @@ class CLIBackendBase:
             error_message=error_msg,
             final_text=final_text,
             timed_out=receipt.timed_out,
+            missing_report=missing_report,
         )
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:
