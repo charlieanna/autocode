@@ -85,6 +85,18 @@ class CalcProject(unittest.TestCase):
 
 
 class ChangeCheckCliTests(CalcProject):
+    def test_nonpositive_timeout_is_refused_before_any_check_runs(self):
+        # A zero or negative budget cannot run a suite; accepting it reported an instant
+        # "suite timed out" with exit 0 instead of naming the invalid input.
+        for value in ("0", "-5"):
+            with self.subTest(timeout=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    change_check.parser().parse_args(["--timeout", value])
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn("--timeout", err.getvalue())
+        self.assertEqual(30, change_check.parser().parse_args(["--timeout", "30"]).timeout)
+
     def test_a_change_that_breaks_a_passing_test_is_a_defect(self):
         self.edit("calc.py", "return a - b", "return b - a")
         code, out, _ = self.run_cli("--json")

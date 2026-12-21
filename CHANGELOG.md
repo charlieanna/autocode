@@ -9,6 +9,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
+  and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+
 ### Changed
 
 - **9-stage spine with deterministic boundary-persisted skip checks (#4552).** Forward stage transitions now

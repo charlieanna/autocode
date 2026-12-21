@@ -131,6 +131,13 @@ class SimplifyTests(SimplifyFixture):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
             mod.parser().parse_args(["--context", "x"])
         self.assertEqual(2, raised.exception.code)
+        for value in ("0", "-5"):
+            with self.subTest(timeout=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    mod.parser().parse_args(["--timeout", value])
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn("--timeout", err.getvalue())
 
     def test_ac2_change_against_base_and_nothing_to_simplify(self):
         (self.root / "calc.py").write_text(MUL_CHANGE, encoding="utf-8")
