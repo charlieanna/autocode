@@ -297,16 +297,25 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertIsNone(state.approved_plan_token)
                     self.assertEqual(0, state.plan_revision)
 
-    def test_timeout_retries_the_same_role_once_within_budget(self) -> None:
+    def test_timeout_and_empty_report_retries_stay_on_route_and_within_budget(self) -> None:
         lp, pr = _lp(), _pr()
         timeout = pr.RunResult(exit_code=-1, timed_out=True, cost_usd=0.01)
+        empty = pr.RunResult(exit_code=1, missing_report=True, cost_usd=0.01)
+        failed = pr.RunResult(exit_code=1, error_message="process failed", cost_usd=0.01)
         valid = pr.RunResult(exit_code=0, final_text=_plan_json(summary="Fix pagination."), cost_usd=0.01)
         for results, budget, status, calls in (
+            ([empty, valid], 1.0, "NEEDS_INPUT", 2),
+            ([empty, empty], 1.0, "STOPPED", 2),
+            ([empty], 0.01, "STOPPED", 1),
+            ([failed], 1.0, "STOPPED", 1),
             ([timeout, valid], 1.0, "NEEDS_INPUT", 2),
             ([timeout, timeout], 1.0, "STOPPED", 2),
             ([timeout], 0.01, "STOPPED", 1),
         ):
-            with self.subTest(status=status, budget=budget), tempfile.TemporaryDirectory() as workspace:
+            with (
+                self.subTest(first=results[0], status=status, budget=budget),
+                tempfile.TemporaryDirectory() as workspace,
+            ):
                 tmp = Path(workspace)
                 repo = tmp / "repo"
                 _make_git_repo(repo, {"calc.py": "answer = 1\n"})
@@ -336,7 +345,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(calls, len(primary.calls))
                 self.assertEqual(1, len({call.route for call in primary.calls}))
                 events = ctrl.store.read_events()
-                self.assertEqual(1, sum(row["event"] == "provider_timeout_retry" for row in events))
+                self.assertEqual(results[0] is timeout, sum(row["event"] == "provider_timeout_retry" for row in events))
+                self.assertEqual(results[0] is empty, sum(row["event"] == "architect_report_repair" for row in events))
+                self.assertAlmostEqual(0.01 * calls, state.usage_by_role["architect"].cost_usd)
+                if results[0] is empty and calls == 2:
+                    self.assertIn("REPORT REPAIR", primary.calls[1].prompt)
 
     def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
         lp, pr = _lp(), _pr()

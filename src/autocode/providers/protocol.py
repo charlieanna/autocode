@@ -183,6 +183,7 @@ class RunResult:
     error_message: str = ""
     final_text: str = ""
     timed_out: bool = False
+    missing_report: bool = False
 
 
 @dataclass(frozen=True, slots=True)

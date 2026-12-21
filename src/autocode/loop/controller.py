@@ -1662,7 +1662,11 @@ class LoopController:
                 continue
 
             if not (result.quota_exceeded or result.auth_failed):
-                if role == "architect" and result.exit_code == 0 and not repairing_architect_report:
+                if (
+                    role == "architect"
+                    and (result.exit_code == 0 or result.missing_report)
+                    and not repairing_architect_report
+                ):
                     try:
                         parse_architect_output(result.final_text, revision=1)
                     except PlanError as error:

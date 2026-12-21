@@ -1193,12 +1193,14 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         )
         self.assertEqual(1, res_silent.exit_code)
         self.assertEqual("", res_silent.final_text)
+        self.assertTrue(res_silent.missing_report)
         self.assertFalse(stale_report.exists())
 
         # 7. Audit B2-27: Structured code=429 preserved across trailing generic error; structured 401 -> auth_failed=True.
         agy_c429 = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "structured_code_429_followed_by_generic"})
         res_c429 = agy_c429.run(req)
         self.assertTrue(res_c429.quota_exceeded)
+        self.assertFalse(res_c429.missing_report)
         self.assertFalse(res_c429.auth_failed)
 
         agy_a401 = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "structured_auth_401"})
