@@ -376,6 +376,9 @@ def build_architect_prompt(
         "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
         "  advisory_paths (guidance only), pass-to-pass guards, and optional supersedes\n"
         "  (only if an existing test's behavior is intentionally replaced).\n"
+        "- Each milestone starts a fresh Builder who inherits files but no previous reasoning. Use one milestone "
+        "for a single deliverable, including its investigation, edits and validation. Split only at independently "
+        "verifiable changes to the worktree. Never schedule reading or drafting alone as a milestone.\n"
         "- For report-only work that changes no runtime behavior, set guard_only=true, plan a pass-to-pass "
         "guard protecting the original sources and a candidate-only 'check: run COMMAND' validating the "
         "requested artifact against the brief. Defer the actual analysis and report to the Builder. "
@@ -452,11 +455,15 @@ def build_builder_prompt(
     """Build a zero-JSON Builder prompt (edits repo files directly, advisory paths only)."""
     parts = [
         "You are AutoCode's Builder. Implement the milestone directly in this isolated repository worktree.",
-        "Do NOT run `git commit` or `git push`. No JSON self-report is required — just make the code/test edits "
-        "and run the project's tests to verify they pass.",
+        "Do NOT run `git commit` or `git push`. Produce only the requested changes, including any required "
+        "report files. Run the applicable checks and the project's tests. No separate JSON self-report is required.",
         f"TASK:\n{task.strip()}",
         f"APPROVED PLAN SUMMARY:\n{plan.summary}",
     ]
+    if plan.constraints:
+        parts.append("APPROVED CONSTRAINTS:\n" + "\n".join(f"- {c}" for c in plan.constraints))
+    if plan.exclusions:
+        parts.append("OUT OF SCOPE:\n" + "\n".join(f"- {e}" for e in plan.exclusions))
     if repair_feedback and all_milestones:
         ms_lines: list[str] = []
         for ms in all_milestones:

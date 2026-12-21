@@ -2554,6 +2554,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             revision=1,
             summary="Fix nested inline table dotted key deletion",
             milestones=(lp.PlanMilestone("M1", "Fix", "Fix nested dotted key deletion"),),
+            constraints=("Preserve the public interface",),
+            exclusions=("Changing unrelated parsers",),
         )
         request = "Write the report to review/results.json"
         architect = lp.build_architect_prompt(request)
@@ -2566,6 +2568,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("guard_only=true", architect)
         self.assertIn("guard_only=false", architect)
         self.assertIn("candidate-only", architect)
+        self.assertIn("one milestone", architect)
+        self.assertIn("fresh Builder", architect)
         self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
@@ -2578,6 +2582,10 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             all_milestones=plan.milestones,
         )
         self.assertIn("Keep repairs minimal and scoped", bld_prompt)
+        for prompt in (bld_prompt, lp.build_builder_prompt("Fix bug", plan, plan.milestones[0])):
+            self.assertIn(plan.constraints[0], prompt)
+            self.assertIn(plan.exclusions[0], prompt)
+            self.assertNotIn("just make the code/test edits", prompt)
 
         verdict = pf.ProofVerdict(status="PASS", diff_kind="code", guard_only=False)
         diff_sum = _wt().DiffSummary(
