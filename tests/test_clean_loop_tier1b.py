@@ -212,6 +212,31 @@ def _plan_json(
 
 
 class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
+    def test_architect_guard_schema_matches_plan_and_rejects_missing_checks(self) -> None:
+        lp = _lp()
+        roles = importlib.import_module("autocode.loop.roles")
+        item = roles.ARCHITECT_SCHEMA["properties"]["plan"]["properties"]["guards"]["items"]
+        for fields in ({}, {"test_name": " ", "command": ""}, {"test_name": "test_keep", "command": "make test"}):
+            with self.subTest(fields=fields), self.assertRaises(lp.PlanError):
+                roles.parse_architect_output(_plan_json(guards=[{"criterion_id": "AC1", **fields}]), revision=1)
+        options = item["anyOf"]
+        self.assertEqual(
+            {frozenset(("criterion_id", field)) for field in ("test_name", "command")},
+            {frozenset(option["required"]) for option in options},
+        )
+        for option in options:
+            self.assertFalse(option["additionalProperties"])
+            self.assertEqual(set(option["required"]), set(option["properties"]))
+        report = _plan_json(
+            guards=[
+                {"criterion_id": "AC1", "test_name": "test_keep"},
+                {"criterion_id": "AC1", "command": "make test"},
+            ]
+        )
+        plan = roles.parse_architect_output(report, revision=1).plan
+        self.assertEqual(["test_keep", None], [guard.test_name for guard in plan.guards])
+        self.assertEqual([None, "make test"], [guard.command for guard in plan.guards])
+
     def test_malformed_architect_reports_repair_once_on_the_same_route(self) -> None:
         lp, pr = _lp(), _pr()
         valid = _plan_json(summary="Fix pagination and preserve the original tests.")
@@ -228,6 +253,13 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             (
                 "formatted_command",
                 [valid.replace("clamp(11, 0, 10) == 10", "check: run `python test.py` exits 0."), valid],
+                "NEEDS_INPUT",
+                1,
+                1.0,
+            ),
+            (
+                "bad_guard",
+                [_plan_json(guards=[{"criterion_id": "G", "test_name": "test_keep", "command": "make test"}]), valid],
                 "NEEDS_INPUT",
                 1,
                 1.0,
@@ -2527,6 +2559,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         architect = lp.build_architect_prompt(request)
         self.assertIn(request, architect)
         self.assertIn("Only the Builder", architect)
+        self.assertIn("Never ask for tools, permissions", architect)
+        self.assertIn("without requiring answers first", architect)
+        self.assertIn("exactly one of test_name or command", architect)
         self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
