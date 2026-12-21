@@ -102,7 +102,8 @@ _GEMINI_PRO_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-pro(?:-preview[\w.-]*)?$")
 _GEMINI_GEN_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-")
 _FENCED_JSON_RE = re.compile(r"\A```[A-Za-z0-9_-]*\s*\n(.*?)\n```\Z", re.DOTALL)
 _CHECKING_ROLES: tuple[str, ...] = ("plan_reviewer", "tester", "completion", "verifier")
-_AGY_READONLY_WRITE_TOOLS: tuple[str, ...] = (
+_AGY_READONLY_DENY: tuple[str, ...] = (
+    "command(*)",
     "write_file(*)",
     "edit_file(*)",
     "write_to_file(*)",
@@ -1260,7 +1261,7 @@ class AgyBackend(CLIBackendBase):
         commands = [*DENY_GIT_HISTORY_COMMANDS, *PUBLISH_GUARD_COMMANDS]
         deny: list[str] = ["mcp(*)", *(f"command({cmd})" for cmd in commands)]
         if readonly:
-            deny.extend(_AGY_READONLY_WRITE_TOOLS)
+            deny.extend(_AGY_READONLY_DENY)
         return {
             "toolPermission": "always-proceed",
             "disableSlashCommands": True,
