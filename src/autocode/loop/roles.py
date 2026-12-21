@@ -100,14 +100,18 @@ ARCHITECT_SCHEMA: dict[str, Any] = {
                 "guards": {
                     "type": "array",
                     "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "criterion_id": {"type": "string"},
-                            "test_name": {"type": "string"},
-                            "command": {"type": "string"},
-                        },
-                        "required": ["criterion_id", "test_name", "command"],
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    field: {"type": "string", "minLength": 1},
+                                    "criterion_id": {"type": "string"},
+                                },
+                                "required": [field, "criterion_id"],
+                            }
+                            for field in ("test_name", "command")
+                        ],
                     },
                 },
                 "supersedes": {
@@ -367,9 +371,13 @@ def build_architect_prompt(
         "INSTRUCTIONS:\n"
         "- Inspect the relevant files in this repository before drafting.\n"
         "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
+        "  Never ask for tools, permissions, or files to be created. When the task asks for open questions in a "
+        "deliverable, plan to include them there without requiring answers first.\n"
         "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
         "  advisory_paths (guidance only), pass-to-pass guards, and optional supersedes\n"
         "  (only if an existing test's behavior is intentionally replaced).\n"
+        "- A guard must already pass on the base. Give criterion_id and exactly one of test_name or command. "
+        "Use separate entries for separate checks, or an empty guards array if none apply.\n"
         "- Turn explicit file boundaries into pass-to-pass Git diff guards. Do not infer a hard boundary from advisory_paths.\n"
         "- For explicit examples, edge cases and public entrypoints, add a milestone acceptance criterion of the form\n"
         "  'check: run COMMAND' when a short independent executable check is possible. The command runs on the candidate\n"
@@ -700,7 +708,6 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
             command=str(g.get("command") or "").strip() or None,
         )
         for g in raw_guards
-        if str(g.get("test_name") or "").strip() or str(g.get("command") or "").strip()
     )
     raw_supersedes = _require_dict_list(raw_plan.get("supersedes"), field_name="Architect.plan.supersedes")
     supersedes = tuple(
