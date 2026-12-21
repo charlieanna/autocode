@@ -68,7 +68,7 @@ ARCHITECT_SCHEMA: dict[str, Any] = {
         "status": {"type": "string", "enum": ["ready", "needs_input"]},
         "questions": {"type": "array", "items": {"type": "string"}},
         "plan": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": False,
             "properties": {
                 "summary": {"type": "string"},
@@ -322,6 +322,15 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
     return parsed
 
 
+_GUARD_GUIDANCE = (
+    "The proof runs command guards on the base and with all candidate changes staged against that base. "
+    "A new file appears as added, never untracked. For a single allowed file, use git diff --exit-code HEAD "
+    "-- . ':(exclude)path/to/file' with its actual path. A test_name must identify an individual test. "
+    "For a suite or class use a command guard. Executable criteria must start with 'check: run ' "
+    "without a label or number before it. Any other prefix makes the criterion plain text."
+)
+
+
 def build_architect_prompt(
     task: str,
     *,
@@ -371,6 +380,8 @@ def build_architect_prompt(
         "INSTRUCTIONS:\n"
         "- Inspect the relevant files in this repository before drafting.\n"
         "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
+        '  Use plain strings, e.g. {"status":"needs_input","questions":["Which input?"],"plan":null}. '
+        'For ready plans set "questions":[] and provide the complete plan object.\n'
         "  Never ask for tools, permissions, or files to be created. When the task asks for open questions in a "
         "deliverable, plan to include them there without requiring answers first.\n"
         "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
@@ -386,6 +397,7 @@ def build_architect_prompt(
         "- A guard must already pass on the base. Give criterion_id and exactly one of test_name or command. "
         "Use separate entries for separate checks, or an empty guards array if none apply.\n"
         "- Turn explicit file boundaries into pass-to-pass Git diff guards. Do not infer a hard boundary from advisory_paths.\n"
+        f"- {_GUARD_GUIDANCE}\n"
         "- For explicit examples, edge cases and public entrypoints, add a milestone acceptance criterion of the form\n"
         "  'check: run COMMAND' when a short independent executable check is possible. The command runs on the candidate\n"
         "  in an isolated checkout and does not replace normal regression proof. Write plain shell syntax without\n"
@@ -413,6 +425,7 @@ def build_plan_reviewer_prompt(
     parts = [
         f"You are AutoCode's independent Plan Reviewer (strictly read-only, review call {round_number} of 2).",
         "Do NOT create, edit, or delete any files.",
+        _GUARD_GUIDANCE,
         f"TASK:\n{task.strip()}",
         f"CANONICAL PLAN (r{plan.revision}):\n{json.dumps(plan.to_dict(), indent=2)}",
     ]
