@@ -1208,6 +1208,32 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertFalse(res_a401.quota_exceeded)
         self.assertTrue(res_a401.auth_failed)
 
+    def test_architect_uses_a_bounded_readonly_agent_without_changing_other_roles(self) -> None:
+        p = _PROVIDERS
+        for cls, key in ((p.KiloBackend, "KILO_CONFIG_CONTENT"), (p.OpenCodeBackend, "OPENCODE_CONFIG_CONTENT")):
+            saved = {"agent": {"custom": {"steps": 2}}, "theme": "system"}
+            backend = cls(env={**self.base_env, key: json.dumps(saved)})
+            route = p.RouteSpec(backend.name, "zai-coding-plan/glm-5.4", "high")
+            for role in ("architect", "builder", "plan_reviewer", "verifier"):
+                with self.subTest(backend=backend.name, role=role):
+                    req = p.RunRequest(role, route, self.ws, "Write report.json", readonly=role != "builder")
+                    argv = backend.build_command(req)
+                    config = json.loads(backend._execution_env(req)[key])
+                    self.assertEqual(route.model, argv[argv.index("--model") + 1])
+                    self.assertEqual("high", argv[argv.index("--variant") + 1])
+                    self.assertEqual(saved["agent"]["custom"], config["agent"]["custom"])
+                    if role != "architect":
+                        self.assertNotIn("--agent", argv)
+                        self.assertEqual(saved["agent"], config["agent"])
+                        continue
+                    agent = config["agent"][argv[argv.index("--agent") + 1]]
+                    self.assertEqual("primary", agent["mode"])
+                    self.assertEqual(8, agent["steps"])
+                    self.assertEqual("deny", agent["permission"]["bash"])
+                    self.assertEqual("deny", agent["permission"]["write"])
+                    self.assertIn("Builder", agent["prompt"])
+                    self.assertIn("JSON", agent["prompt"])
+
     def test_gateway_readonly_roles_can_inspect_but_cannot_run_commands_or_delegate(self) -> None:
         p = _PROVIDERS
         for backend, key in (
