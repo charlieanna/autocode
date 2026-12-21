@@ -330,7 +330,9 @@ def build_architect_prompt(
     """Build a focused, read-only Architect prompt producing one canonical plan."""
     parts = [
         "You are AutoCode's Architect (read-only). Do NOT create, edit, or delete any repository files.",
-        f"TASK:\n{task.strip()}",
+        "Plan the work below, do not perform the task. Only the Builder creates deliverables, including "
+        "review reports and JSON files. Use file search and reading tools to inspect the repository.",
+        f"TASK FOR THE BUILDER:\n{task.strip()}",
     ]
     if requirements is not None:
         parts.append(

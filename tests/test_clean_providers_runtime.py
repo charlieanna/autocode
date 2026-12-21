@@ -1034,7 +1034,7 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         )
         oc_cfg = json.loads(oc_ro_env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual("deny", oc_cfg["permission"]["edit"])
-        self.assertEqual("deny", oc_cfg["permission"]["bash"]["git push*"])
+        self.assertEqual("deny", oc_cfg["permission"]["bash"])
         # OpenCode refuses model whose prefix has no connected auth entry (google/ not in default multi auth list).
         with self.assertRaisesRegex(RuntimeError, "no connected login"):
             oc.check_route("plan_reviewer", p.RouteSpec("opencode", "google/gemini-3.5-pro"), self.ws)
@@ -1206,21 +1206,26 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertFalse(res_a401.quota_exceeded)
         self.assertTrue(res_a401.auth_failed)
 
-        # 8. Audit B2-18: Read-only OpenCode and Kilo deny destructive shell mutation commands.
-        oc_ro_req = p.RunRequest(
-            "verifier", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"), self.ws, "hi", readonly=True
-        )
-        oc_ro_cfg = json.loads(
-            p.OpenCodeBackend(env=self.base_env)._execution_env(oc_ro_req)["OPENCODE_CONFIG_CONTENT"]
-        )
-        self.assertEqual("deny", oc_ro_cfg["permission"]["bash"]["rm *"])
-        self.assertEqual("deny", oc_ro_cfg["permission"]["bash"]["git apply*"])
-        kilo_ro_req = p.RunRequest(
-            "verifier", p.RouteSpec("kilocode", "alibaba-token-plan/qwen3.8-max"), self.ws, "hi", readonly=True
-        )
-        kilo_ro_cfg = json.loads(p.KiloBackend(env=self.base_env)._execution_env(kilo_ro_req)["KILO_CONFIG_CONTENT"])
-        self.assertEqual("deny", kilo_ro_cfg["permission"]["bash"]["rm *"])
-        self.assertEqual("deny", kilo_ro_cfg["permission"]["bash"]["git checkout*"])
+    def test_gateway_readonly_roles_can_inspect_but_cannot_run_commands_or_delegate(self) -> None:
+        p = _PROVIDERS
+        for backend, key in (
+            (p.OpenCodeBackend(env=self.base_env), "OPENCODE_CONFIG_CONTENT"),
+            (p.KiloBackend(env=self.base_env), "KILO_CONFIG_CONTENT"),
+        ):
+            route = p.RouteSpec(backend.name, "zai-coding-plan/glm-5.4")
+            for role in ("architect", "plan_reviewer", "verifier"):
+                with self.subTest(backend=backend.name, role=role):
+                    req = p.RunRequest(role, route, self.ws, "Write a findings file", readonly=True)
+                    rules = json.loads(backend._execution_env(req)[key])["permission"]
+                    for tool in ("bash", "edit", "write", "patch", "task"):
+                        self.assertEqual("deny", rules[tool])
+                    for tool in ("read", "grep", "glob", "*"):
+                        self.assertNotIn(tool, rules)
+            builder = p.RunRequest("builder", route, self.ws, "Write a findings file")
+            rules = json.loads(backend._execution_env(builder)[key])["permission"]
+            self.assertEqual("allow", rules["bash"]["*"])
+            self.assertEqual("deny", rules["bash"]["git push*"])
+            self.assertNotIn("edit", rules)
 
 
 if __name__ == "__main__":

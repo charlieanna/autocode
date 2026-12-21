@@ -2510,6 +2510,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             summary="Fix nested inline table dotted key deletion",
             milestones=(lp.PlanMilestone("M1", "Fix", "Fix nested dotted key deletion"),),
         )
+        request = "Write the report to review/results.json"
+        architect = lp.build_architect_prompt(request)
+        self.assertIn(request, architect)
+        self.assertIn("Only the Builder", architect)
+        self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
 
