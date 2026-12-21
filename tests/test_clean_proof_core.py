@@ -499,6 +499,20 @@ class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
         self.assertTrue(j.validate_supersedes([j.SupersededTest(path, "same")], text, base_ids=ids))
         self.assertFalse(j.matches_superseded(entry, ids[1]))
 
+    def test_coverage_reports_only_changed_python_sources(self) -> None:
+        from unittest.mock import patch
+
+        p = _proof()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = p.verify.Framework("unittest", f"{shlex.quote(sys.executable)} -m unittest discover")
+            paths = ["one.py", "lib dir/two's.py"]
+            with patch.object(p.diff_coverage, "_probe_ok", return_value=True):
+                spec = p.diff_coverage.prepare(fw, fw.suite, root, root / "evidence", product_paths=paths)
+            self.assertEqual(["--", *paths], shlex.split(spec["finalize"])[-3:])
+            self.assertIn("unittest discover", spec["command"])
+            self.assertNotIn("--ignore-errors", spec["finalize"])
+
     def test_src_import_isolation(self) -> None:
         verify = importlib.import_module("autocode.proof.verify")
         with tempfile.TemporaryDirectory() as tmp:
