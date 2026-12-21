@@ -83,30 +83,6 @@ _AUTH_ERROR_RE = re.compile(
     r"身份验证失败|\\u8eab\\u4efd\\u9a8c\\u8bc1\\u5931\\u8d25)",
     re.IGNORECASE,
 )
-_READONLY_BASH_MUTATION_DENIALS: dict[str, str] = {
-    "rm *": "deny",
-    "mv *": "deny",
-    "cp *": "deny",
-    "tee *": "deny",
-    "chmod *": "deny",
-    "chown *": "deny",
-    "mkdir *": "deny",
-    "rmdir *": "deny",
-    "touch *": "deny",
-    "truncate *": "deny",
-    "dd *": "deny",
-    "sed -i*": "deny",
-    "perl -i*": "deny",
-    "git add*": "deny",
-    "git apply*": "deny",
-    "git checkout*": "deny",
-    "git clean*": "deny",
-    "git mv*": "deny",
-    "git reset*": "deny",
-    "git restore*": "deny",
-    "git rm*": "deny",
-    "git stash*": "deny",
-}
 _AUTH_LIST_ROW_RE = re.compile(r"^\s*[●•]\s+(.+?)\s+(\S+)\s*$", re.MULTILINE)
 _AGY_GEMINI_MODEL_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-([a-z0-9._-]+)$")
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"^(.+)-(low|medium|high|xhigh|max)$")
@@ -214,6 +190,19 @@ OPENCODE_LOGIN_PREFIXES: dict[str, tuple[str, BillingKind | None]] = {
     "Z.AI": ("zai/", "pay per token"),
     "OpenCode Zen": ("opencode/", "pay per token"),
 }
+
+
+def _gateway_permissions(readonly: bool) -> dict[str, object]:
+    if readonly:
+        # Shell redirection and delegated tools can write without calling an editor.
+        return dict.fromkeys(("bash", "edit", "write", "patch", "task"), "deny")
+    return {
+        "bash": {
+            "*": "allow",
+            **bash_publish_denials(),
+            **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
+        }
+    }
 
 
 def _embed_json_schema_in_prompt(prompt: str, schema_path: Path | None) -> str:
@@ -1531,16 +1520,6 @@ class OpenCodeBackend(CLIBackendBase):
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
-        bash_rules: dict[str, str] = {
-            "*": "allow",
-            **bash_publish_denials(),
-            **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
-        }
-        if request.readonly:
-            bash_rules.update(_READONLY_BASH_MUTATION_DENIALS)
-        perms: dict[str, object] = {"bash": bash_rules}
-        if request.readonly:
-            perms.update({"edit": "deny", "write": "deny", "patch": "deny"})
         existing: dict[str, object] = {}
         raw_cfg = env.get("OPENCODE_CONFIG_CONTENT")
         if raw_cfg:
@@ -1550,7 +1529,7 @@ class OpenCodeBackend(CLIBackendBase):
                     existing = dict(parsed)
             except ValueError:
                 pass
-        existing["permission"] = perms
+        existing["permission"] = _gateway_permissions(request.readonly)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
         return env
 
@@ -1679,16 +1658,6 @@ class KiloBackend(CLIBackendBase):
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
-        bash_rules: dict[str, str] = {
-            "*": "allow",
-            **bash_publish_denials(),
-            **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
-        }
-        if request.readonly:
-            bash_rules.update(_READONLY_BASH_MUTATION_DENIALS)
-        perms: dict[str, object] = {"bash": bash_rules}
-        if request.readonly:
-            perms.update({"edit": "deny", "write": "deny", "patch": "deny"})
         existing: dict[str, object] = {}
         raw_cfg = env.get("KILO_CONFIG_CONTENT")
         if raw_cfg:
@@ -1698,7 +1667,7 @@ class KiloBackend(CLIBackendBase):
                     existing = dict(parsed)
             except ValueError:
                 pass
-        existing["permission"] = perms
+        existing["permission"] = _gateway_permissions(request.readonly)
         env["KILO_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
         return env
 
