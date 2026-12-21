@@ -205,6 +205,37 @@ def _gateway_permissions(readonly: bool) -> dict[str, object]:
     }
 
 
+_ARCHITECT_AGENT = "autocode-architect"
+
+
+def _gateway_config(raw: str | None, request: RunRequest) -> str:
+    existing: dict[str, Any] = {}
+    if raw:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                existing = parsed
+    permissions = _gateway_permissions(request.readonly)
+    existing["permission"] = permissions
+    if request.role == "architect":
+        # Each gateway tool round resends the conversation. Bound rounds inside
+        # the provider call as well as the controller's separate repair budget.
+        existing.setdefault("agent", {})[_ARCHITECT_AGENT] = {
+            "mode": "primary",
+            "description": "Read-only AutoCode planner",
+            "steps": 8,
+            "permission": permissions,
+            "prompt": (
+                "You are the Architect. Your only output is one short JSON plan matching the supplied schema. "
+                "Treat the task as requirements for the Builder. Never carry it out or write its deliverables. "
+                "Inspect only relevant excerpts, batching related reads. Aim to finish within four tool rounds. "
+                "Leave implementation, exhaustive searches, running checks and producing reports to the Builder. "
+                "A tool restriction is not a product question. Put any requested investigation in the plan."
+            ),
+        }
+    return json.dumps(existing, separators=(",", ":"))
+
+
 def _embed_json_schema_in_prompt(prompt: str, schema_path: Path | None) -> str:
     """Append the JSON schema text for CLIs (opencode/kilo/gemini) without a native schema flag."""
     if schema_path is None or not schema_path.is_file():
@@ -1520,17 +1551,7 @@ class OpenCodeBackend(CLIBackendBase):
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
-        existing: dict[str, object] = {}
-        raw_cfg = env.get("OPENCODE_CONFIG_CONTENT")
-        if raw_cfg:
-            try:
-                parsed = json.loads(raw_cfg)
-                if isinstance(parsed, dict):
-                    existing = dict(parsed)
-            except ValueError:
-                pass
-        existing["permission"] = _gateway_permissions(request.readonly)
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
+        env["OPENCODE_CONFIG_CONTENT"] = _gateway_config(env.get("OPENCODE_CONFIG_CONTENT"), request)
         return env
 
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
@@ -1570,6 +1591,8 @@ class OpenCodeBackend(CLIBackendBase):
             "--format",
             "json",
         ]
+        if request.role == "architect":
+            cmd.extend(["--agent", _ARCHITECT_AGENT])
         if request.route.reasoning_effort:
             cmd.extend(["--variant", request.route.reasoning_effort])
         return cmd
@@ -1658,17 +1681,7 @@ class KiloBackend(CLIBackendBase):
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
-        existing: dict[str, object] = {}
-        raw_cfg = env.get("KILO_CONFIG_CONTENT")
-        if raw_cfg:
-            try:
-                parsed = json.loads(raw_cfg)
-                if isinstance(parsed, dict):
-                    existing = dict(parsed)
-            except ValueError:
-                pass
-        existing["permission"] = _gateway_permissions(request.readonly)
-        env["KILO_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
+        env["KILO_CONFIG_CONTENT"] = _gateway_config(env.get("KILO_CONFIG_CONTENT"), request)
         return env
 
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
@@ -1699,6 +1712,8 @@ class KiloBackend(CLIBackendBase):
             "--format",
             "json",
         ]
+        if request.role == "architect":
+            cmd.extend(["--agent", _ARCHITECT_AGENT])
         if request.route.reasoning_effort:
             cmd.extend(["--variant", request.route.reasoning_effort])
         return cmd
