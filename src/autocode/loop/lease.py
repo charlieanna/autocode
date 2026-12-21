@@ -15,6 +15,7 @@ Zero legacy ``tools/`` imports and zero ``except ImportError:`` shims.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -208,26 +209,34 @@ def read_lease(run_dir: Path) -> WorkerLease | None:
 
 @contextlib.contextmanager
 def run_dir_lock(run_dir: Path, *, timeout_seconds: float = 5.0) -> Iterator[None]:
-    """Kernel-enforced ``fcntl.flock`` lock on a stable inode serializing all run-dir mutations."""
+    """Serialize mutations using flock, or exclusive creation where flock is unsupported."""
     lock = _lock_path(run_dir)
     lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + max(timeout_seconds, 0.1)
-    try:
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+        fallback = lock.with_suffix(".exclusive")
+        exclusive = False
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if exclusive:
+                    os.close(os.open(fallback, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
+            except OSError as error:
+                if not exclusive and error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    exclusive = True
+                    continue
+                if not isinstance(error, FileExistsError if exclusive else BlockingIOError):
+                    raise
                 if time.monotonic() >= deadline:
-                    raise LeaseConflictError(f"timed out acquiring run_dir flock: {lock}") from None
+                    raise LeaseConflictError(f"timed out acquiring run_dir lock: {lock}") from None
                 time.sleep(0.01)
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        try:
+            yield
+        finally:
+            if exclusive:
+                fallback.unlink()
 
 
 class LeaseKeeper:

@@ -287,6 +287,8 @@ def prepare(
     command: str,
     tree: Path | str,
     evidence_dir: Path | str,
+    *,
+    product_paths: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     """Return a coverage-wrapped command specification, or ``None`` if no coverage tool is installed."""
     if not command or framework is None:
@@ -340,8 +342,12 @@ def prepare(
             wrapped = shlex.join([*args, *tail_args])
             commands.append(f"({framework.component_command(rel, wrapped)})" if components else wrapped)
         ev.mkdir(parents=True, exist_ok=True)
+        # Dynamically compiled code can have no source file. Measure the full suite,
+        # then ask coverage.py to read only the changed sources we intersect below.
+        sources = [path for path in product_paths if path.endswith((".py", ".pyw"))]
         finalize = shlex.join(
             [python_exe, "-m", "coverage", "json", f"--data-file={data_file}", "-o", str(report_file)]
+            + (["--", *sources] if sources else [])
         )
         return {"tool": "coverage.py", "command": " && ".join(commands), "finalize": finalize, "report": report_file}
 

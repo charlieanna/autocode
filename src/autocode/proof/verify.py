@@ -118,8 +118,10 @@ def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None
             nested_src = nested_sub / "src"
             if nested_src.is_dir() and not nested_src.is_symlink():
                 prefixes.append(str(nested_src))
-            prefixes.append(str(nested_sub))
-        prefixes.append(str(root))
+            else:
+                prefixes.append(str(nested_sub))
+        if str(src_dir) not in prefixes:
+            prefixes.append(str(root))
         existing = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p]
         merged: list[str] = []
         for entry in (*prefixes, *existing):
@@ -1033,6 +1035,7 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
     passed: list[str] = []
     failed: list[str] = []
     skipped: list[str] = []
+    ancestors: dict[str, list[str]] = {}
     files_with_tests: set[str] = set()
     wrapper_failures: list[tuple[str, str | None, str]] = []
     saw_header = False
@@ -1053,6 +1056,15 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
         if row.get("type") == "end":
             saw_end = True
             continue
+        file_rel = str(row.get("file") or "")
+        name = str(row.get("name") or "")
+        depth = row.get("nesting", 0)
+        if row.get("type") in ("start", "pass", "fail"):
+            stack = ancestors.setdefault(file_rel, [])
+            if not isinstance(depth, int) or not 0 <= depth <= len(stack):
+                return None
+            stack[depth:] = [name]
+            name = " > ".join(stack)
         if row.get("type") not in ("pass", "fail"):
             continue
         if row.get("file_wrapper"):
@@ -1066,8 +1078,6 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
             continue
         if row.get("test_type") not in (None, "test"):
             continue
-        file_rel = str(row.get("file") or "")
-        name = str(row.get("name") or "")
         if not name:
             continue
         if file_rel:
@@ -1091,13 +1101,13 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
             node_diags[err_key] = f"{prev}\n{err_msg}".strip() if (prev and err_msg) else (err_msg or prev)
     collection_errors = sorted(node_diags)
     return {
-        "passed": sorted(set(passed)),
-        "failed": sorted(set(failed)),
-        "skipped": sorted(set(skipped)),
+        "passed": sorted(passed),
+        "failed": sorted(failed),
+        "skipped": sorted(skipped),
         "collection_errors": collection_errors,
         "collection_diagnostics": node_diags,
         "complete": saw_end and not collection_errors,
-        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+        "total": len(passed) + len(failed) + len(skipped),
     }
 
 

@@ -203,6 +203,28 @@ def _capture_cli(
 class Tier1CCLIBoardMCPTests(unittest.TestCase):
     """End-to-end Tier 1C proofs for clean-core CLI, board, MCP, agent-step, and saved-v1 continuity."""
 
+    def test_exclusive_lock_on_filesystems_without_flock(self) -> None:
+        import errno
+        from unittest.mock import patch
+
+        lease = importlib.import_module("autocode.loop.lease")
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            for error in {errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}:
+                with patch.object(lease.fcntl, "flock", side_effect=OSError(error, "unsupported")):
+                    with lease.run_dir_lock(run):
+                        for _ in range(2):
+                            with (
+                                self.assertRaises(lease.LeaseConflictError),
+                                lease.run_dir_lock(run, timeout_seconds=0),
+                            ):
+                                self.fail("second writer entered")
+                    with lease.run_dir_lock(run):
+                        pass
+            with patch.object(lease.fcntl, "flock", side_effect=PermissionError):
+                with self.assertRaises(PermissionError), lease.run_dir_lock(run):
+                    self.fail("permission error bypassed")
+
     def test_isolated_subprocess_imports_board_cli_and_runs_module_with_zero_tools_modules(self) -> None:
         script = (
             "import importlib.abc, sys\n"
@@ -1443,6 +1465,33 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 self.assertTrue(live_wt.worktree_path.is_dir())
             finally:
                 lp.release_lease(live_run, live_lease)
+
+            from unittest.mock import patch
+
+            commands = importlib.import_module("autocode.cli.commands")
+            validate = commands.validate_clean_worktree_target
+            remove = commands.remove_task_worktree
+
+            def check_locked(operation, *args, **kwargs):
+                with self.assertRaises(lp.LeaseConflictError), lp.run_dir_lock(live_run, timeout_seconds=0):
+                    self.fail("worker can start during cleanup")
+                return operation(*args, **kwargs)
+
+            with (
+                patch.object(
+                    commands,
+                    "validate_clean_worktree_target",
+                    side_effect=lambda *a, **kw: check_locked(validate, *a, **kw),
+                ),
+                patch.object(
+                    commands, "remove_task_worktree", side_effect=lambda *a, **kw: check_locked(remove, *a, **kw)
+                ),
+            ):
+                code, out, err = _capture_cli(
+                    ["clean", "--project", str(repo), "--worktree", str(live_wt.worktree_path), "--force", "--json"]
+                )
+                self.assertEqual(0, code, (out, err))
+                self.assertFalse(live_wt.worktree_path.exists())
 
             # === PR #4611 Bug #2 (P0): MCP default worktrees_root=None rejects symlinked .autocode/worktrees ===
             outside_wt = tmp / "outside_worktrees"

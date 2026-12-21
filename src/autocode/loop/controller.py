@@ -1214,7 +1214,9 @@ def run_unified_proof(
                     if item["path"] in diff_cls.product_files
                 ]
                 cov_dir = ev_dir / "coverage"
-                cov_spec = diff_coverage.prepare(fw, fw.suite, replays.candidate, cov_dir)
+                cov_spec = diff_coverage.prepare(
+                    fw, fw.suite, replays.candidate, cov_dir, product_paths=[item["path"] for item in file_hunks]
+                )
                 if not file_hunks:
                     coverage_status = "no_product_hunks"
                 elif cov_spec is None:
