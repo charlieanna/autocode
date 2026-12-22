@@ -3361,6 +3361,14 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 self.assertEqual([decorated], judgment._rust_test_items(decorated))
         self.assertEqual([], judgment._rust_test_items('const S: &str = "#[test] fn fake() {}";'))
 
+    def test_rust_missing_item_diagnostic_requires_an_explicit_missing_name(self) -> None:
+        missing = importlib.import_module("autocode.proof.judgment")._missing_names_from_output
+        for kind in ("method", "associated item", "function or associated item"):
+            message = f"error[E0599]: no {kind} named `read_total` found for struct `Counter`"
+            self.assertEqual({"read_total"}, missing(message))
+            self.assertEqual(set(), missing(message.removeprefix("error[E0599]: ")))
+        self.assertEqual(set(), missing("error[E0599]: the method `foo` exists but bounds were not satisfied"))
+
     @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
     def test_rust_missing_method_requires_a_new_product_symbol_and_feature_plan(self) -> None:
         lp = importlib.import_module("autocode.loop")
