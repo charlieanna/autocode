@@ -3362,6 +3362,39 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual([], judgment._rust_test_items('const S: &str = "#[test] fn fake() {}";'))
 
     @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
+    def test_rust_missing_method_requires_a_new_product_symbol_and_feature_plan(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        for call, allow in (
+            ("sample::Counter.read_total()", True),
+            ("sample::Counter::read_total(&sample::Counter)", True),
+            ("sample::Counter.read_total()", False),
+        ):
+            with self.subTest(call=call, allow=allow), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                original = "pub struct Counter;\n"
+                base = _make_git_repo(
+                    repo,
+                    {
+                        "Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n',
+                        ".gitignore": "target/\n",
+                        "src/lib.rs": original,
+                        "tests/usage.rs": "#[test] fn existing() { let _ = sample::Counter; }\n",
+                    },
+                )
+                (repo / "src/lib.rs").write_text(
+                    original + "impl Counter { pub fn read_total(&self) -> usize { 2 } }\n"
+                )
+                with (repo / "tests/usage.rs").open("a") as stream:
+                    stream.write(f"#[test] fn method() {{ assert_eq!({call}, 2); }}\n")
+                plan = lp.CanonicalPlan(
+                    1, "Feature", (lp.PlanMilestone("m", "Feature", "Add read_total"),), allow_import_seam=allow
+                )
+                result = lp.run_unified_proof(workspace=repo, base_commit=base, plan=plan, max_total_mutants=1)
+                self.assertEqual(allow, result.verdict.status == "PASS", result.verdict)
+                if allow:
+                    self.assertEqual(("tests/usage.rs::method",), result.verdict.fail_to_pass)
+
+    @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
     def test_unloadable_rust_requires_unchanged_original_tests(self) -> None:
         lp = importlib.import_module("autocode.loop")
         plan = lp.CanonicalPlan(1, "Repair", (lp.PlanMilestone("m", "Repair", "Resolve conflict"),))
