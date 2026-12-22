@@ -925,9 +925,11 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
         elif (failure := tc.find("failure")) is not None:
             failed.append(tid)
             message = (failure.get("message") or "").strip()
-            # Python repr embeds process-specific addresses even for identical assertions.
+            # Pytest appends object reprs (addresses, elapsed times) after the actual assertion.
+            if message.startswith("assert "):
+                message = message.partition("\n +  where ")[0]
             if message:
-                failure_messages[tid] = re.sub(r" object at 0x[0-9a-fA-F]+>", " object>", message)
+                failure_messages[tid] = message
         elif (err_el := tc.find("error")) is not None:
             if not cls or not name or name == "collection":
                 collection_errors.append(tid)

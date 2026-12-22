@@ -474,15 +474,20 @@ class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
             with self.subTest(override=override):
                 self.assertNotEqual("PASS", p.judge_proof(**(receipts | override)).status)
 
-    def test_junit_failure_message_keeps_values_except_process_addresses(self) -> None:
+    def test_junit_failure_message_keeps_assertion_values_without_pytest_object_reprs(self) -> None:
         verify = importlib.import_module("autocode.proof.verify")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "suite.xml"
             path.write_text(
-                '<testsuite><testcase name="old"><failure message="0xf != &lt;A object at 0x1aF&gt;"/></testcase>'
+                '<testsuite><testcase name="old"><failure message="assert 0xf != 3&#10; +  where 3 = &lt;A object at 0x1aF&gt;.n"/></testcase>'
+                '<testcase name="time"><failure message="assert 3 == 0&#10; +  where 3 = &lt;Result duration=0.01s&gt;.ret"/></testcase>'
+                '<testcase name="detail"><failure message="different&#10;actual: 0.02s"/></testcase>'
                 '<testcase name="unknown"><failure/></testcase></testsuite>'
             )
-            self.assertEqual({"old": "0xf != <A object>"}, verify.parse_junit_xml(path)["failure_messages"])
+            self.assertEqual(
+                {"old": "assert 0xf != 3", "time": "assert 3 == 0", "detail": "different\nactual: 0.02s"},
+                verify.parse_junit_xml(path)["failure_messages"],
+            )
 
     def test_original_runner_identifies_nonstandard_test_modules_for_both_replays(self) -> None:
         lp = importlib.import_module("autocode.loop")
