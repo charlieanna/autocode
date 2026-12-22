@@ -447,10 +447,10 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
                 out_tok = _non_neg_int(tokens.get("output"))
                 cache = tokens.get("cache")
                 cache_tok = _non_neg_int(cache.get("read")) if isinstance(cache, dict) else None
-                if in_tok is not None:
-                    input_tokens += in_tok + (cache_tok or 0)
-                if out_tok is not None:
-                    output_tokens += out_tok
+                # Gateway usage splits cache writes from fresh input and reasoning from visible output.
+                written = _non_neg_int(cache.get("write")) if isinstance(cache, dict) else None
+                input_tokens += (in_tok or 0) + (cache_tok or 0) + (written or 0)
+                output_tokens += (out_tok or 0) + (_non_neg_int(tokens.get("reasoning")) or 0)
                 if cache_tok is not None:
                     cached_tokens += cache_tok
             part_cost = _finite_float(part.get("cost"))
@@ -821,6 +821,17 @@ class CLIBackendBase:
         if missing_report:
             exit_code = 1
             error_msg = f"{self.label} exited 0 without producing required structured output"
+            for line in reversed(receipt.stdout.splitlines()):
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("type") == "step_finish":
+                    part = row.get("part")
+                    reason = part.get("reason") if isinstance(part, dict) else None
+                    if reason in ("length", "stop", "tool-calls", "content-filter", "error", "other"):
+                        error_msg += f" (finish reason: {reason})"
+                    break
         # A successful turn (exit_code == 0 with no stream error) is NEVER a quota or auth failure.
         # On failure, inspect only structured stream errors, stderr, and non-JSON stdout lines
         # so JSONL tool/file payloads or token counts (e.g. "output_tokens": 429) never false-trigger.
