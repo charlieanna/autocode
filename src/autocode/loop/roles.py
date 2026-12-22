@@ -326,7 +326,8 @@ _GUARD_GUIDANCE = (
     "The proof runs command guards on the base and with all candidate changes staged against that base. "
     "A new file appears as added, never untracked. For a single allowed file, use git diff --exit-code HEAD "
     "-- . ':(exclude)path/to/file' with its actual path. A test_name must identify an individual test. "
-    "For a suite or class use a command guard. Executable criteria must start with 'check: run ' "
+    "For a suite or class use a command guard. The command field is raw shell without the check: run prefix. "
+    "Executable criteria must start with 'check: run ' "
     "without a label or number before it. Any other prefix makes the criterion plain text."
 )
 
@@ -743,6 +744,8 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
         raise PlanError(f"Architect returned invalid status: {status_raw!r}")
     status_norm = status_raw.strip().lower()
     questions = _require_str_list(data.get("questions"), field_name="Architect.questions")
+    if questions and status_norm == "ready":
+        raise PlanError("A ready plan cannot have unanswered questions. Use needs_input for open requirements.")
     if status_norm == "needs_input":
         if not questions:
             raise PlanError("Architect returned status='needs_input' without any questions")
@@ -800,6 +803,8 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
     )
     plan.validate()
     for guard in plan.guards:
+        if guard.command and guard.command.startswith("check: run "):
+            raise PlanError("Guard command must be raw shell. Use the check: run prefix only in acceptance criteria.")
         if guard.test_name and re.match(r"cd\s+.+?\s*&&\s*\S", guard.test_name):
             raise PlanError(f"Put the shell command in guard {guard.criterion_id!r}'s command field, not test_name")
     for milestone in plan.milestones:

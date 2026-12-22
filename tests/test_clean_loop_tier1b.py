@@ -256,6 +256,14 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             raw = _plan_json(guards=[{"criterion_id": "G", "test_name": command}])
             with self.assertRaisesRegex(lp.PlanError, "command"):
                 lp.parse_architect_output(raw, revision=1)
+        for command in ("check: run pytest", "check: run node --test"):
+            raw = _plan_json(guards=[{"criterion_id": "G", "command": command}])
+            with self.assertRaisesRegex(lp.PlanError, "raw shell"):
+                lp.parse_architect_output(raw, revision=1)
+        unanswered = json.loads(_plan_json())
+        unanswered["questions"] = ["Which behavior?"]
+        with self.assertRaisesRegex(lp.PlanError, "needs_input"):
+            lp.parse_architect_output(json.dumps(unanswered), revision=1)
         for criterion in ("AC1: check: run make test", "2. check: run cargo test"):
             data = json.loads(_plan_json())
             data["plan"]["milestones"][0]["acceptance_criteria"] = [criterion]
@@ -287,6 +295,18 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             (
                 "bad_guard",
                 [_plan_json(guards=[{"criterion_id": "G", "test_name": "test_keep", "command": "make test"}]), valid],
+                "NEEDS_INPUT",
+                1,
+                1.0,
+            ),
+            (
+                "object_questions",
+                [
+                    valid.replace(
+                        '"questions": []', '"questions": [{"question": "Which behavior?", "options": ["X","Y"]}]'
+                    ),
+                    valid,
+                ],
                 "NEEDS_INPUT",
                 1,
                 1.0,
@@ -350,6 +370,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertTrue(primary.calls[-1].report_repair)
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
+                    if name == "object_questions":
+                        self.assertIn("Which behavior?", primary.calls[-1].prompt)
+                        self.assertIn("preserve every option", primary.calls[-1].prompt)
+                    if name in ("conflict", "revision", "draft"):
+                        self.assertNotIn("REJECTED JSON", primary.calls[-1].prompt)
                 if expected_reviews:
                     self.assertEqual("plan_approval", state.needs_input_kind)
                     self.assertEqual(expected_reviews, state.plan_review_calls)
