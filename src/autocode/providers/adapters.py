@@ -206,7 +206,7 @@ def _gateway_permissions(readonly: bool) -> dict[str, object]:
     }
 
 
-_ARCHITECT_AGENT = "autocode-architect"
+_GATEWAY_AGENTS = {"architect": "autocode-architect", "builder": "autocode-builder"}
 
 
 def _gateway_config(raw: str | None, request: RunRequest) -> str:
@@ -221,7 +221,7 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
     if request.role == "architect":
         # Each gateway tool round resends the conversation. Bound rounds inside
         # the provider call as well as the controller's separate repair budget.
-        existing.setdefault("agent", {})[_ARCHITECT_AGENT] = {
+        existing.setdefault("agent", {})[_GATEWAY_AGENTS["architect"]] = {
             "mode": "primary",
             "description": "Read-only AutoCode planner",
             "steps": 2 if request.report_repair else 5,
@@ -236,6 +236,18 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
                 "Leave implementation, exhaustive searches, running checks and producing reports to the Builder. "
                 "A tool restriction is not a product question. Keep any requested investigation inside the "
                 "deliverable's milestone rather than scheduling a separate read-only milestone."
+            ),
+        }
+    elif request.role == "builder":
+        existing.setdefault("agent", {})[_GATEWAY_AGENTS["builder"]] = {
+            "mode": "primary",
+            "description": "AutoCode milestone implementation",
+            "steps": 20,
+            "permission": permissions,
+            "prompt": (
+                "You have 20 steps including tool rounds. Batch focused reads, then write the requested files "
+                "as soon as you have the necessary evidence. For long artifacts write in sections. "
+                "Keep tool output short. Reserve the last steps for focused tests and diff review."
             ),
         }
     return json.dumps(existing, separators=(",", ":"))
@@ -1607,8 +1619,8 @@ class OpenCodeBackend(CLIBackendBase):
             "--format",
             "json",
         ]
-        if request.role == "architect":
-            cmd.extend(["--agent", _ARCHITECT_AGENT])
+        if request.role in _GATEWAY_AGENTS:
+            cmd.extend(["--agent", _GATEWAY_AGENTS[request.role]])
         if request.route.reasoning_effort:
             cmd.extend(["--variant", request.route.reasoning_effort])
         return cmd
@@ -1728,8 +1740,8 @@ class KiloBackend(CLIBackendBase):
             "--format",
             "json",
         ]
-        if request.role == "architect":
-            cmd.extend(["--agent", _ARCHITECT_AGENT])
+        if request.role in _GATEWAY_AGENTS:
+            cmd.extend(["--agent", _GATEWAY_AGENTS[request.role]])
         if request.route.reasoning_effort:
             cmd.extend(["--variant", request.route.reasoning_effort])
         return cmd

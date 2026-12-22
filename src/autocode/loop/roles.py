@@ -326,6 +326,9 @@ _GUARD_GUIDANCE = (
     "For a purely behavior-preserving refactor use guard_only=true on the plan and each milestone, "
     "with existing tests that pass before and after. Do not require a failing test for unchanged behavior. "
     "If the task replaces tests, supersedes needs one entry per replaced test with its exact title and file. "
+    "Check that restoring original test files against the candidate still loads the suite. For package moves "
+    "account for every test that needs replacement. Compare actual values rather than incidental output formatting. "
+    "Check shell quoting and escape sequences. Every milestone check runs on the final combined changes. "
     "The proof runs command guards on the base and with all candidate changes staged against that base. "
     "A new file appears as added, never untracked. For a single allowed file, use git diff --exit-code HEAD "
     "-- . ':(exclude)path/to/file' with its actual path. A test_name must identify an individual test. "
@@ -397,7 +400,8 @@ def build_architect_prompt(
     parts.append(
         "INSTRUCTIONS:\n"
         "- Keep the plan compact. Reference the task instead of copying it. Omit implementation code and "
-        "long inline scripts. Use short, independent executable checks where possible.\n"
+        "long inline scripts. Use short, independent executable checks where possible. The proof already runs "
+        "the suite. Avoid duplicating it.\n"
         "- For review deliverables, plan how to verify findings. Leave the verdict and findings open.\n"
         "- During REPORT REPAIR return JSON directly. Otherwise batch focused local reads. On revision "
         "reuse the prior plan and inspect only details needed to resolve concerns. Never fetch an upstream solution.\n"
@@ -498,7 +502,9 @@ def build_builder_prompt(
     parts = [
         "You are AutoCode's Builder. Implement the milestone directly in this isolated repository worktree.",
         "Do NOT run `git commit` or `git push`. Produce only the requested changes, including any required "
-        "report files. Run the applicable checks and the project's tests. No separate JSON self-report is required.",
+        "report files. Save deliverables on disk before summarizing. Run focused tests for your edits and inspect "
+        "the diff. AutoCode runs the full suite and approved checks independently. Limit logs to relevant failures. "
+        "Never skip a regression test when the required behavior is missing. No separate JSON self-report is required.",
         f"TASK:\n{_task_context(task)}",
         "For review deliverables, cross-check each concern against the source and any answers. "
         "Keep distinct issues separate. Cite a concrete failure or unmet requirement for each blocker. "
@@ -514,7 +520,7 @@ def build_builder_prompt(
     if repair_feedback and all_milestones:
         ms_lines: list[str] = []
         for ms in all_milestones:
-            crit = "; ".join(ms.acceptance_criteria) if ms.acceptance_criteria else ms.description
+            crit = "; ".join((ms.description, *ms.acceptance_criteria))
             ms_lines.append(f"- [{ms.id}] {ms.title}: {crit}")
         parts.append("APPROVED PLAN MILESTONES & ACCEPTANCE CRITERIA:\n" + "\n".join(ms_lines))
     else:
@@ -541,6 +547,11 @@ def build_builder_prompt(
             + "\n".join(f"- {s.file}::{s.test} ({s.reason})" for s in plan.supersedes)
         )
     if repair_feedback:
+        if any("no changed files" in item for item in repair_feedback):
+            parts.append(
+                "No edits reached the worktree. Write the deliverable to the requested path now, in small sections. "
+                "Check the saved file before continuing. Text in a chat response cannot be delivered."
+            )
         shown_feedback = _bounded_prompt_list(
             repair_feedback,
             max_items=_MAX_PROMPT_REPAIR_ITEMS,
@@ -750,7 +761,16 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
     if not isinstance(status_raw, str) or status_raw.strip().lower() not in ("ready", "needs_input"):
         raise PlanError(f"Architect returned invalid status: {status_raw!r}")
     status_norm = status_raw.strip().lower()
-    questions = _require_str_list(data.get("questions"), field_name="Architect.questions")
+    raw_questions = data.get("questions")
+    if status_norm == "needs_input" and isinstance(raw_questions, list):
+        for i, item in enumerate(raw_questions):
+            if isinstance(item, dict) and item.keys() == {"question", "options"}:
+                title, options = item["question"], item["options"]
+                if isinstance(title, str) and title.strip() and isinstance(options, list):
+                    choices = _require_str_list(options, field_name="Architect.questions.options")
+                    if len(choices) == len(options):
+                        raw_questions[i] = title.strip() + "".join(f"\n- {choice}" for choice in choices)
+    questions = _require_str_list(raw_questions, field_name="Architect.questions")
     if questions and status_norm == "ready":
         raise PlanError("A ready plan cannot have unanswered questions. Use needs_input for open requirements.")
     if status_norm == "needs_input":

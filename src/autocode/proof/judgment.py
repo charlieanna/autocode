@@ -56,6 +56,7 @@ class SuiteResults:
     complete: bool = True
     aborted: bool = False
     collection_diagnostics: Mapping[str, str] = field(default_factory=dict)
+    failure_messages: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1423,6 +1424,42 @@ def build_surviving_mutant_map(
     )
 
 
+def stable_baseline_failures(
+    base: CommandReceipt | None,
+    original: CommandReceipt | None,
+    regression: CommandReceipt | None,
+    candidate: CommandReceipt,
+) -> bool:
+    """Only new regression tests may flip from failing to passing in the four runs."""
+    if not candidate.results:
+        return False
+    suites = []
+    for run in (base, original, regression, candidate):
+        if not run or not run.completed or run.command != candidate.command or run.exit_code != 1:
+            return False
+        results = run.results
+        if not results or not results.complete or results.aborted or results.collection_errors or not results.failed:
+            return False
+        passed, failed, skipped = set(results.passed), set(results.failed), set(results.skipped)
+        for name in candidate.results.failed:
+            message = results.failure_messages.get(name)
+            if not message or message != candidate.results.failure_messages.get(name):
+                return False
+        if passed & failed or skipped & (passed | failed):
+            return False
+        suites.append((passed, failed, skipped))
+    (green, red, ignored), preserved, (before, broken, skipped_before), (after, remaining, skipped_after) = suites
+    fixed = broken - red
+    return (
+        preserved == (green, red, ignored)
+        and red == remaining <= broken
+        and bool(fixed)
+        and green <= before
+        and before | fixed == after
+        and ignored <= skipped_before == skipped_after
+    )
+
+
 def judge_proof(
     *,
     changes: Mapping[str, str],
@@ -1505,6 +1542,7 @@ def judge_proof(
             )
             failures.extend(sup_errors)
 
+    stable_failures = False
     # 1. Candidate run check (must complete, pass, and have complete attribution if per-test results were reported).
     if candidate_receipt is None:
         if diff.kind != "docs_only" or any(g.test_name is not None for g in guards):
@@ -1536,7 +1574,19 @@ def judge_proof(
             and set(cand_failed) <= set(effective_base_receipt.results.failed)
             and set(effective_base_receipt.results.passed) <= set(candidate_receipt.results.passed)
         )
-        if docs_only_preexisting_only:
+        stable_failures = (
+            not guard_only
+            and diff.kind != "docs_only"
+            and stable_baseline_failures(
+                effective_base_receipt,
+                candidate_with_base_tests_receipt,
+                base_with_candidate_tests_receipt,
+                candidate_receipt,
+            )
+        )
+        if stable_failures:
+            notes.append(f"Pre-existing failures in all four replays: {', '.join(cand_failed)}")
+        elif docs_only_preexisting_only:
             notes.append(
                 f"documentation-only diff: {len(cand_failed)} pre-existing base test failure(s) unchanged; "
                 "zero regressions"
@@ -1661,7 +1711,11 @@ def judge_proof(
                 f"base_with_candidate_tests replay did not complete "
                 f"({base_with_candidate_tests_receipt.error or 'timeout'})"
             )
-        elif candidate_receipt is not None and candidate_receipt.completed and candidate_receipt.exit_code == 0:
+        elif (
+            candidate_receipt is not None
+            and candidate_receipt.completed
+            and (candidate_receipt.exit_code == 0 or stable_failures)
+        ):
             base_t_res = base_with_candidate_tests_receipt.results
             cand_res = candidate_receipt.results
             base_has_structured_collection_errors = (

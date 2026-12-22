@@ -913,6 +913,7 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
     skipped: list[str] = []
     collection_errors: list[str] = []
     collection_diagnostics: dict[str, str] = {}
+    failure_messages: dict[str, str] = {}
     for tc in root.iter("testcase"):
         cls = (tc.get("classname") or "").strip()
         name = (tc.get("name") or "").strip()
@@ -921,8 +922,12 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
             continue
         if tc.find("skipped") is not None:
             skipped.append(tid)
-        elif tc.find("failure") is not None:
+        elif (failure := tc.find("failure")) is not None:
             failed.append(tid)
+            message = (failure.get("message") or "").strip()
+            # Python repr embeds process-specific addresses even for identical assertions.
+            if message:
+                failure_messages[tid] = re.sub(r" object at 0x[0-9a-fA-F]+>", " object>", message)
         elif (err_el := tc.find("error")) is not None:
             if not cls or not name or name == "collection":
                 collection_errors.append(tid)
@@ -942,6 +947,7 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
         "collection_errors": sorted(set(collection_errors)),
         "collection_diagnostics": collection_diagnostics,
         "complete": not collection_errors,
+        "failure_messages": failure_messages,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 

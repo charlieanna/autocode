@@ -54,6 +54,7 @@ from autocode.proof import (
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
 from autocode.proof.classify import LANGUAGES
+from autocode.proof.judgment import stable_baseline_failures
 from autocode.providers import (
     AgyBackend,
     BackendRegistry,
@@ -251,6 +252,7 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
             complete=bool(raw_res.get("complete", False)),
             aborted=bool(raw_res.get("aborted", False)),
             collection_diagnostics=diags,
+            failure_messages=raw_res.get("failure_messages") or {},
         )
     raw_exit = raw.get("exit_code")
     exit_code = int(raw_exit) if isinstance(raw_exit, int) and type(raw_exit) is not bool else None
@@ -1279,7 +1281,19 @@ def run_unified_proof(
                 base_with_cand_receipt = _to_command_receipt(bc_raw, fw.suite)
 
             # Diff coverage & bounded changed-line mutation strictly on product files (never mutate test files!).
-            if cand_receipt.completed and cand_receipt.exit_code == 0 and diff_cls.product_files:
+            if (
+                diff_cls.product_files
+                and cand_receipt.completed
+                and (
+                    cand_receipt.exit_code == 0
+                    or (
+                        not plan.guard_only
+                        and stable_baseline_failures(
+                            eb_receipt, cand_with_base_receipt, base_with_cand_receipt, cand_receipt
+                        )
+                    )
+                )
+            ):
                 file_hunks = [
                     item
                     for item in diff_coverage.hunks(diff_summary.unified_diff)
@@ -1752,6 +1766,17 @@ class LoopController:
                             "architect_report_repair",
                             {"report": report_name, "attempt_id": attempt_id, "reason": str(error)},
                         )
+                        if result.missing_report:
+                            # A tool-free retry cannot repeat the inspection phase. Keep the entire
+                            # task, answers, prior plan and review concerns before the instruction block.
+                            prompt = prompt.rpartition("\n\nINSTRUCTIONS:\n")[0] + (
+                                "\nDraft a compact plan now. Reuse unchanged fields on revision. "
+                                "Use one milestone per independent deliverable. Keep descriptions to one sentence. "
+                                "Use short check: run commands for explicit examples and pass-to-pass guards for "
+                                "scope. No implementation or long scripts. Use guard_only for unchanged behavior, "
+                                "require regression tests for behavior changes. Preserve any supersedes. "
+                                "For unresolved requirements return needs_input with plain string questions."
+                            )
                         prompt = (
                             "REPORT REPAIR: Return one JSON object without tools.\n"
                             f"The previous plan report was rejected. {error}\n"
