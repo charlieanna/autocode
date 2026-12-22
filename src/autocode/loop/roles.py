@@ -323,6 +323,9 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
 
 
 _GUARD_GUIDANCE = (
+    "For a purely behavior-preserving refactor use guard_only=true on the plan and each milestone, "
+    "with existing tests that pass before and after. Do not require a failing test for unchanged behavior. "
+    "If the task replaces tests, supersedes needs one entry per replaced test with its exact title and file. "
     "The proof runs command guards on the base and with all candidate changes staged against that base. "
     "A new file appears as added, never untracked. For a single allowed file, use git diff --exit-code HEAD "
     "-- . ':(exclude)path/to/file' with its actual path. A test_name must identify an individual test. "
@@ -359,7 +362,7 @@ def build_architect_prompt(
     parts = [
         "You are AutoCode's Architect (read-only). Do NOT create, edit, or delete any repository files.",
         "Plan the work below, do not perform the task. Only the Builder creates deliverables, including "
-        "review reports and JSON files. Use file search and reading tools to inspect the repository.",
+        "review reports and JSON files.",
         f"TASK FOR THE BUILDER:\n{_task_context(task)}",
     ]
     if requirements is not None:
@@ -396,7 +399,8 @@ def build_architect_prompt(
         "- Keep the plan compact. Reference the task instead of copying it. Omit implementation code and "
         "long inline scripts. Use short, independent executable checks where possible.\n"
         "- For review deliverables, plan how to verify findings. Leave the verdict and findings open.\n"
-        "- Inspect relevant repository excerpts before drafting, except during REPORT REPAIR.\n"
+        "- During REPORT REPAIR return JSON directly. Otherwise batch focused local reads. On revision "
+        "reuse the prior plan and inspect only details needed to resolve concerns. Never fetch an upstream solution.\n"
         "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
         '  Use plain strings, e.g. {"status":"needs_input","questions":["Which input?"],"plan":null}. '
         'For ready plans set "questions":[] and provide the complete plan object.\n'
@@ -450,6 +454,7 @@ def build_plan_reviewer_prompt(
     if round_number >= 2 and prior_plan is not None:
         parts.append(
             "ROUND-2 DIFF-LOCKED CHECK:\n"
+            "Read only the affected excerpts needed to verify the revision.\n"
             "Verify ONLY whether the prior blocking concerns below were addressed cleanly and whether the revision\n"
             "introduced any new defect. Do NOT invent unrelated scope or churn on untouched criteria.\n"
             "PRIOR CONCERNS:\n"
@@ -457,6 +462,8 @@ def build_plan_reviewer_prompt(
         )
     else:
         parts.append(
+            "Use one batch of focused local reads where possible. Leave implementation and exhaustive checks "
+            "to the Builder. Never fetch an upstream solution. "
             "Verify the plan against the actual repository source and tests. Flag ONLY concrete correctness,\n"
             "containment, missing edge-case, or test-preservation defects as severity='blocking'. "
             "Require an executable guard for explicit path boundaries. Inspect whether acceptance commands check "

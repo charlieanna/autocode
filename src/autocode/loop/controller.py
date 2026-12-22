@@ -1701,13 +1701,12 @@ class LoopController:
                             "architect_report_repair",
                             {"report": report_name, "attempt_id": attempt_id, "reason": str(error)},
                         )
-                        prompt += (
-                            "\nREPORT REPAIR:\n"
+                        prompt = (
+                            "REPORT REPAIR: Return one JSON object without tools.\n"
                             f"The previous plan report was rejected. {error}\n"
-                            "Respond directly without tools. Leave unknown repository details to Builder inspection. "
-                            "Use the same task, requirements and revision above. Return one complete JSON "
-                            "object. Escape code and shell text inside JSON strings. Keep criteria concise "
-                            "so the report fits. End after the closing brace. No follow-up or checkpoint.\n"
+                            "Use the task, requirements and revision below. Defer unknown repository details "
+                            "to Builder inspection. Escape shell text inside JSON strings. End after the closing "
+                            "brace. No follow-up or checkpoint.\n" + prompt + "\n"
                         )
                         # Give the tool-free repair the actual field values when there is one
                         # unambiguous report. Never replay truncated, conflicting or checkpoint text.

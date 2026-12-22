@@ -227,7 +227,10 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
             "steps": 2 if request.report_repair else 5,
             "permission": {"*": "deny"} if request.report_repair else permissions,
             "prompt": (
-                "You are the Architect. Your only output is one short JSON plan matching the supplied schema. "
+                "Return one complete AutoCode Architect JSON report immediately without tools. "
+                "Use only the supplied context. Start with { and end with }. No commentary."
+                if request.report_repair
+                else "You are the Architect. Your only output is one short JSON plan matching the supplied schema. "
                 "Treat the task as requirements for the Builder. Never carry it out or write its deliverables. "
                 "Batch relevant excerpts into one read round when available. Return JSON immediately after inspection. "
                 "Leave implementation, exhaustive searches, running checks and producing reports to the Builder. "

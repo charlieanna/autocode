@@ -1235,6 +1235,8 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
                     retry = json.loads(backend._execution_env(repair)[key])["agent"]["autocode-architect"]
                     self.assertEqual({"*": "deny"}, retry["permission"])
                     self.assertEqual(2, retry["steps"])
+                    self.assertIn("without tools", retry["prompt"])
+                    self.assertNotIn("read round", retry["prompt"])
                     self.assertEqual("deny", agent["permission"]["bash"])
                     self.assertEqual("deny", agent["permission"]["write"])
                     self.assertIn("Builder", agent["prompt"])
