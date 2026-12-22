@@ -45,6 +45,7 @@ from autocode.proof import (
     diff_against_effective_base,
     diff_coverage,
     judge_proof,
+    matches_superseded,
     materialize_effective_base,
     mutation_check,
     proof_stability,
@@ -1215,6 +1216,56 @@ def run_unified_proof(
                             retry_receipt = _to_command_receipt(cb_retry, fw.suite)
                         if retry_receipt.results is not None and retry_receipt.results.complete:
                             cand_with_base_receipt = retry_receipt
+
+            # A removed API can prevent a whole obsolete test file from loading.
+            # Only retry when the base runner identified every test in the deleted
+            # file and the plan explicitly replaces all of them.
+            base_results = eb_receipt.results
+            replay = cand_with_base_receipt.results
+            if (
+                sup_specs
+                and eb_receipt.completed
+                and base_results
+                and base_results.complete
+                and eb_receipt.exit_code == 0
+                and cand_with_base_receipt.completed
+                and replay
+                and replay.collection_errors
+                and not replay.aborted
+                and not replay.failed
+            ):
+                blocked = {error.partition("::")[0] for error in replay.collection_errors}
+                tree = replays.candidate_with_base_tests
+                for rel in blocked:
+                    tests = [t for t in base_results.passed if t.startswith(rel + "::")]
+                    entries = [s for s in sup_specs if s.file == rel]
+                    if (
+                        changes.get(rel) != "deleted"
+                        or rel not in effective_base.test_files
+                        or not tests
+                        or len(tests) != len(entries)
+                        or any(t.startswith(rel + "::") for t in base_results.skipped)
+                        or any(sum(matches_superseded(s, t) for s in entries) != 1 for t in tests)
+                        or any(sum(matches_superseded(s, t) for t in tests) != 1 for s in entries)
+                        or (tree / rel).resolve() != tree.resolve() / rel
+                        or not (tree / rel).is_file()
+                    ):
+                        break
+                else:
+                    for rel in blocked:
+                        (tree / rel).unlink()
+                    proof_notes.append("Replayed without fully superseded deleted files: " + ", ".join(sorted(blocked)))
+                    retry = verify.run_suite(
+                        original_fw,
+                        original_fw.suite,
+                        tree,
+                        ev_dir,
+                        "remaining_original_tests",
+                        timeout=timeout_seconds,
+                    )
+                    remaining = _to_command_receipt(retry, original_fw.suite)
+                    if remaining.results and remaining.results.complete and not remaining.results.aborted:
+                        cand_with_base_receipt = remaining
 
             if not plan.guard_only and diff_cls.kind != "docs_only":
                 bc_raw = verify.run_suite(

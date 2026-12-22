@@ -2587,6 +2587,45 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("[F11]", verifier_prompts[1])
             self.assertIn("[F12]", verifier_prompts[1])
 
+    @unittest.skipUnless(shutil.which("node"), "requires node")
+    def test_deleted_superseded_file_must_account_for_every_original_test(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "api"
+            header = "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
+            old = "tests/old.test.js"
+            base = _make_git_repo(
+                repo,
+                {
+                    "package.json": '{"type":"module","scripts":{"test":"node --test"}}',
+                    "lib.js": "export const old = 1;\nexport const value = 0;\n",
+                    old: header + "import { old } from '../lib.js';\n"
+                    "test('first', () => assert.equal(old, 1));\ntest('second', () => assert.ok(old));\n",
+                    "tests/keep.test.js": header + "import { value } from '../lib.js';\n"
+                    "test('keep', () => assert.ok(value >= 0));\n",
+                },
+            )
+            (repo / old).unlink()
+            (repo / "lib.js").write_text("export const value = 1;\n")
+            (repo / "tests/new.test.js").write_text(
+                header + "import { value } from '../lib.js';\ntest('updated', () => assert.equal(value, 1));\n"
+            )
+            for titles in (("first",), ("first", "second")):
+                plan = lp.CanonicalPlan(
+                    1,
+                    "Remove old",
+                    (lp.PlanMilestone("M1", "Update", "Update value"),),
+                    supersedes=tuple(lp.SupersedesSpec("M1", old, t, "Removed old") for t in titles),
+                )
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base, max_total_mutants=1)
+                self.assertEqual(len(titles) == 2, result.verdict.status == "PASS", result.verdict)
+            self.assertEqual(2, len(result.verdict.superseded_matched))
+            self.assertIn("tests/keep.test.js::keep", result.verdict.pass_to_pass)
+            (repo / "tests/keep.test.js").unlink()
+            lost = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base, max_total_mutants=1)
+            self.assertNotEqual("PASS", lost.verdict.status)
+            self.assertIn("tests/keep.test.js::keep", lost.verdict.lost_tests)
+
     def test_go_compiled_supersedes_stubs_only_approved_test_and_fails_closed_on_other_breaks(self) -> None:
         """Go breaking API rename with approved supersedes compiles & runs all non-superseded original tests."""
         import shutil as _shutil
