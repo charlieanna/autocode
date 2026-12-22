@@ -98,14 +98,6 @@ class CheckError(Exception):
     """The check could not run: no Git checkout, an unknown base, an unreadable project setting."""
 
 
-def positive_timeout(text: str) -> int:
-    """`--timeout` for the check-like commands: a suite budget must leave time to run."""
-    value = int(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
-    return value
-
-
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(
         prog="autocode verify",
@@ -127,7 +119,7 @@ def parser() -> argparse.ArgumentParser:
     )
     top.add_argument(
         "--timeout",
-        type=positive_timeout,
+        type=util.positive_int,
         default=proof.DEFAULT_TIMEOUT,
         help="seconds each test run may take (default: 900)",
     )

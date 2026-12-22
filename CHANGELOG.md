@@ -13,6 +13,8 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+- **`autocode components` refuses a non-positive `--timeout` or `--max-advances`** before any component
+  starts, through the same shared positive-integer parser type verify and simplify use.
 
 ### Changed
 

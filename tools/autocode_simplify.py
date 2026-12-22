@@ -98,7 +98,7 @@ def parser() -> argparse.ArgumentParser:
     )
     top.add_argument(
         "--timeout",
-        type=check.positive_timeout,
+        type=util.positive_int,
         default=proof.DEFAULT_TIMEOUT,
         help="seconds each test run may take (default: 900)",
     )
