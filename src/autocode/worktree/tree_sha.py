@@ -400,6 +400,7 @@ def stage_verified_snapshot_tree(
 ) -> str:
     """Stage ``snap``'s exact verified bytes & modes into a private index (``--no-filters``) and return tree SHA."""
     ws = Path(source_root).resolve()
+    index_entries = bytearray()
     preserved_gitlinks: dict[str, str] = {}
     base_entries: dict[str, tuple[str, str]] = {}
     if preserve_gitlinks_from is not None:
@@ -415,11 +416,7 @@ def stage_verified_snapshot_tree(
                             f"refusing absolute symlink in preserved base entry: {rel} -> {os.fsdecode(link_proc.stdout)}"
                         )
                 preserved_gitlinks[rel] = obj_sha
-                run_git(
-                    git_cwd,
-                    ("update-index", "--add", "--cacheinfo", f"{mode},{obj_sha},{rel}"),
-                    env=env,
-                )
+                index_entries.extend(os.fsencode(f"{mode} {obj_sha}\t{rel}\0"))
 
     for rel, entry in sorted(snap.entries.items()):
         target = validate_workspace_rel(ws, rel)
@@ -486,7 +483,10 @@ def stage_verified_snapshot_tree(
                 .stdout.decode("ascii")
                 .strip()
             )
-        run_git(git_cwd, ("update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{rel}"), env=env)
+        index_entries.extend(os.fsencode(f"{mode} {blob_sha}\t{rel}\0"))
+
+    # Write the private index once. NUL framing preserves tabs and newlines in paths.
+    run_git(git_cwd, ("update-index", "-z", "--index-info"), env=env, input_bytes=bytes(index_entries))
 
     tree_sha = run_git(git_cwd, ("write-tree",), env=env).stdout.decode("ascii").strip()
     written = parse_git_ls_tree(run_git(git_cwd, ("ls-tree", "-r", "-z", tree_sha), env=env).stdout)

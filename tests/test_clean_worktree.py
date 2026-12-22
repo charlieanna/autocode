@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -740,6 +741,25 @@ class PRReceiptVerificationTests(unittest.TestCase):
             snap = wt.snapshot_source_tree(task_wt.worktree_path)
             self.assertNotIn(".venv", snap.entries)
             self.assertNotIn("node_modules", snap.entries)
+
+    def test_verified_snapshot_batches_index_entries_and_preserves_path_bytes(self) -> None:
+        tree = importlib.import_module("autocode.worktree.tree_sha")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for name in ("a,b", "with space", "tab\tand\nnewline", "é"):
+                (repo / name).write_text(name, encoding="utf-8")
+            _init_repo(repo)
+            (repo / "with space").write_bytes(b"changed\0content")
+            (repo / "a,b").chmod(0o755)
+            snap = tree.snapshot_source_tree(repo)
+            with patch.object(tree, "run_git", wraps=tree.run_git) as calls:
+                staged = tree.stage_verified_snapshot_tree(
+                    repo, repo, snap, env={"GIT_INDEX_FILE": str(Path(tmp) / "index")}, preserve_gitlinks_from="HEAD"
+                )
+            tree.run_git(repo, ("add", "-A"))
+            self.assertEqual(staged, tree.run_git(repo, ("write-tree",)).stdout.decode().strip())
+            self.assertEqual(sum(c.args[1][0] == "update-index" for c in calls.call_args_list), 1)
 
     def test_stage_verified_snapshot_tree_preserves_tracked_files_under_ignored_prefixes(self) -> None:
         """OSS-1-tracked-files: pre-existing git-tracked files under venv/ are preserved in delivered commits."""
