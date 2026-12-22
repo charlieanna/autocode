@@ -3361,6 +3361,47 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 self.assertEqual([decorated], judgment._rust_test_items(decorated))
         self.assertEqual([], judgment._rust_test_items('const S: &str = "#[test] fn fake() {}";'))
 
+    def test_rust_missing_item_diagnostic_requires_an_explicit_missing_name(self) -> None:
+        missing = importlib.import_module("autocode.proof.judgment")._missing_names_from_output
+        for kind in ("method", "function or associated item", "associated function or constant"):
+            message = f"error[E0599]: no {kind} named `read_total` found for struct `Counter`"
+            self.assertEqual({"read_total"}, missing(message))
+            self.assertEqual(set(), missing(message.removeprefix("error[E0599]: ")))
+        self.assertEqual(set(), missing("error[E0599]: the method `foo` exists but bounds were not satisfied"))
+
+    @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
+    def test_rust_missing_method_requires_a_new_product_symbol_and_feature_plan(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        for call, allow in (
+            ("sample::Counter.read_total()", True),
+            ("sample::Counter::read_total(&sample::Counter)", True),
+            ("sample::Counter.read_total()", False),
+        ):
+            with self.subTest(call=call, allow=allow), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                original = "pub struct Counter;\n"
+                base = _make_git_repo(
+                    repo,
+                    {
+                        "Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n',
+                        ".gitignore": "target/\n",
+                        "src/lib.rs": original,
+                        "tests/usage.rs": "#[test] fn existing() { let _ = sample::Counter; }\n",
+                    },
+                )
+                (repo / "src/lib.rs").write_text(
+                    original + "impl Counter { pub fn read_total(&self) -> usize { 2 } }\n"
+                )
+                with (repo / "tests/usage.rs").open("a") as stream:
+                    stream.write(f"#[test] fn method() {{ assert_eq!({call}, 2); }}\n")
+                plan = lp.CanonicalPlan(
+                    1, "Feature", (lp.PlanMilestone("m", "Feature", "Add read_total"),), allow_import_seam=allow
+                )
+                result = lp.run_unified_proof(workspace=repo, base_commit=base, plan=plan, max_total_mutants=1)
+                self.assertEqual(allow, result.verdict.status == "PASS", result.verdict)
+                if allow:
+                    self.assertEqual(("tests/usage.rs::method",), result.verdict.fail_to_pass)
+
     @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
     def test_unloadable_rust_requires_unchanged_original_tests(self) -> None:
         lp = importlib.import_module("autocode.loop")

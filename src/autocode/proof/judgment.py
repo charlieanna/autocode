@@ -475,6 +475,9 @@ _SEAM_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""ERR_MODULE_NOT_FOUND[^\n]*?['"](?:[^'"]*/)?([A-Za-z0-9_.-]+?)(?:\.[a-z]+)?['"]"""),
     re.compile(r"""Failed to resolve import ['"](?:[^'"]*/)?([A-Za-z0-9_.-]+?)(?:\.[a-z]+)?['"]"""),
     # Rust symbol & module resolution errors
+    # rustc changes the item category wording across releases. Bind the
+    # diagnostic code and explicit absence, excluding unsatisfied bounds.
+    re.compile(r"^error\[E0599\]: no [a-z ]+ named `([A-Za-z_]\w*)` found for ", re.MULTILINE),
     re.compile(r"cannot find (?:value|function|type|struct|module|macro) `([A-Za-z_]\w*)`"),
     re.compile(r"unresolved import `(?:[A-Za-z0-9_]+::)*([A-Za-z_]\w*)`"),
     re.compile(r"could not find `([A-Za-z_]\w*)`"),
