@@ -524,6 +524,10 @@ if args == ["models"]:
     print("alibaba-token-plan/qwen3.8-max\\nzhipuai-coding-plan/glm-5.3\\nkilo/openai/gpt-6-sol\\nanthropic/claude-opus-5-5\\n")
     sys.exit(0)
 assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+if os.environ.get("SHIM_KILO_MODE") == "empty":
+    for reason in ("tool-calls", "length"):
+        print(json.dumps({"type": "step_finish", "part": {"reason": reason, "tokens": {"reasoning": 120, "output": 0}}}))
+    sys.exit(0)
 print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_tokens": 20}}))
 """,
         )
@@ -909,6 +913,20 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         )
         self.assertEqual((150, 40, 50, 0.02), p.parse_jsonl_usage(oc_stream))
         self.assertEqual(("done", ""), p.extract_stream_outcome(oc_stream))
+        cached = {"input": 5, "output": 3, "reasoning": 11, "cache": {"read": 6, "write": 7}}
+        step = json.dumps({"type": "step_finish", "part": {"tokens": cached}})
+        self.assertEqual((168, 54, 56, 0.02), p.parse_jsonl_usage(oc_stream + "\n" + step))
+
+    def test_empty_gateway_report_preserves_final_finish_reason_and_reasoning_usage(self) -> None:
+        p = _prov()
+        kilo = p.KiloBackend(env={**self.base_env, "SHIM_KILO_MODE": "empty"})
+        schema = self.root / "schema.json"
+        schema.write_text("{}")
+        route = p.RouteSpec(kilo.name, "zhipuai-coding-plan/glm-5.3", "high")
+        result = kilo.run(p.RunRequest("architect", route, self.ws, "plan", schema_path=schema, readonly=True))
+        self.assertTrue(result.missing_report)
+        self.assertIn("finish reason: length", result.error_message)
+        self.assertEqual(240, result.output_tokens)
 
     def test_audit_findings_1_to_5_security_custody_wire_usage_and_failover(self) -> None:
         """Discriminating regression tests for Track B1 Audit Findings 1-5 (AC1-AC5)."""
