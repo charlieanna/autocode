@@ -224,12 +224,12 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
         existing.setdefault("agent", {})[_ARCHITECT_AGENT] = {
             "mode": "primary",
             "description": "Read-only AutoCode planner",
-            "steps": 8,
-            "permission": permissions,
+            "steps": 2 if request.report_repair else 5,
+            "permission": {"*": "deny"} if request.report_repair else permissions,
             "prompt": (
                 "You are the Architect. Your only output is one short JSON plan matching the supplied schema. "
                 "Treat the task as requirements for the Builder. Never carry it out or write its deliverables. "
-                "Inspect only relevant excerpts, batching related reads. Aim to finish within four tool rounds. "
+                "Batch relevant excerpts into one read round when available. Return JSON immediately after inspection. "
                 "Leave implementation, exhaustive searches, running checks and producing reports to the Builder. "
                 "A tool restriction is not a product question. Keep any requested investigation inside the "
                 "deliverable's milestone rather than scheduling a separate read-only milestone."

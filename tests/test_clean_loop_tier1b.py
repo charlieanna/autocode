@@ -22,6 +22,7 @@ import importlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -249,6 +250,20 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertEqual(["test_keep", None], [guard.test_name for guard in plan.guards])
         self.assertEqual([None, "make test"], [guard.command for guard in plan.guards])
 
+    def test_misfiled_checks_are_rejected_before_approval(self) -> None:
+        lp = _lp()
+        for command in ("cd nested && python suite.py", "cd 'client app' && npm test"):
+            raw = _plan_json(guards=[{"criterion_id": "G", "test_name": command}])
+            with self.assertRaisesRegex(lp.PlanError, "command"):
+                lp.parse_architect_output(raw, revision=1)
+        for criterion in ("AC1: check: run make test", "2. check: run cargo test"):
+            data = json.loads(_plan_json())
+            data["plan"]["milestones"][0]["acceptance_criteria"] = [criterion]
+            with self.assertRaisesRegex(lp.PlanError, "check: run"):
+                lp.parse_architect_output(json.dumps(data), revision=1)
+        raw = _plan_json(guards=[{"criterion_id": "G", "test_name": "handles a && b"}])
+        self.assertIsNotNone(lp.parse_architect_output(raw, revision=1).plan)
+
     def test_malformed_architect_reports_repair_once_on_the_same_route(self) -> None:
         lp, pr = _lp(), _pr()
         valid = _plan_json(summary="Fix pagination and preserve the original tests.")
@@ -324,11 +339,15 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(expected_reviews, len(reviewer.calls))
                 self.assertEqual(len(replies), len(primary.calls))
                 self.assertTrue(all(q.route == route and q.readonly for q in primary.calls))
+                schema = primary.calls[0].schema_path.read_text().strip()
+                self.assertEqual(json.dumps(json.loads(schema), separators=(",", ":")), schema)
                 self.assertEqual(7 * len(replies), state.usage_by_role["architect"].output_tokens)
                 self.assertEqual(sorted(replies), sorted(q.report_path.read_text() for q in primary.calls))
                 repairs = [row for row in ctrl.store.read_events() if row["event"] == "architect_report_repair"]
                 self.assertEqual(0 if name in ("outer_brace", "duplicate") else 1, len(repairs))
                 if name not in ("budget", "outer_brace", "duplicate"):
+                    self.assertFalse(primary.calls[0].report_repair)
+                    self.assertTrue(primary.calls[-1].report_repair)
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
                 if expected_reviews:
@@ -804,6 +823,24 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertEqual("environment_error", interactive.stop_reason)
             self.assertFalse(interactive.passed)
 
+    @unittest.skipUnless(shutil.which("npm"), "npm required")
+    def test_only_shared_missing_executable_is_a_setup_error(self) -> None:
+        lp = _lp()
+        plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            manifest = {"scripts": {"test": "missing_runner_4611"}}
+            base = _make_git_repo(repo, {"package.json": json.dumps(manifest), "index.js": "let n = 0;"})
+            (repo / "index.js").write_text("let n = 1;")
+            result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertIn("missing_runner_4611", result.environment_error)
+            self.assertEqual("UNVERIFIED", result.verdict.status)
+            manifest["scripts"]["test"] = "candidate_only_missing_4611"
+            (repo / "package.json").write_text(json.dumps(manifest))
+            changed = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertFalse(changed.environment_error)
+            self.assertNotEqual("PASS", changed.verdict.status)
+
     def test_generated_import_built_from_each_source_and_candidate_only_error_is_not_setup(self) -> None:
         lp = _lp()
         verify = importlib.import_module("autocode.proof.verify")
@@ -914,6 +951,31 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     (sibling / "test_calc.py").unlink()
                     lost = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
                     self.assertNotEqual("PASS", lost.verdict.status)
+
+    def test_new_discovery_root_is_not_an_original_suite(self) -> None:
+        lp = _lp()
+        raw = _plan_json(guard_only=True, guards=[{"criterion_id": "G", "test_name": "tests.test_old.T.test_ok"}])
+        plan = lp.parse_architect_output(raw, revision=1).plan
+        for extra in ("audit/tests", "integration"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                test = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n"
+                base = _make_git_repo(repo, {"tests/__init__.py": "", "tests/test_old.py": test})
+                (repo / extra).mkdir(parents=True)
+                added = repo / extra / "test_new.py"
+                added.write_text(test)
+                proof = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("PASS", proof.verdict.status, proof.verdict)
+                self.assertIn("tests.test_old.T.test_ok", proof.verdict.pass_to_pass)
+                added.write_text(test.replace("True)", "False)"))
+                self.assertEqual(
+                    "FAIL", lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base).verdict.status
+                )
+                added.write_text(test)
+                (repo / "tests/test_old.py").unlink()
+                self.assertNotEqual(
+                    "PASS", lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base).verdict.status
+                )
 
     def test_package_import_proof_uses_the_test_module(self) -> None:
         lp = _lp()
@@ -2576,6 +2638,15 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         )
         request = "Write the report to review/results.json"
         architect = lp.build_architect_prompt(request)
+        self.assertNotIn("runtime_depends_on", architect)
+        task = "Produce architecture/components.json with runtime blocks"
+        for prompt in (
+            lp.build_architect_prompt(task),
+            lp.build_plan_reviewer_prompt(task, plan, round_number=1),
+            lp.build_builder_prompt(task, plan, plan.milestones[0]),
+        ):
+            self.assertIn("runtime_depends_on", prompt)
+            self.assertIn("PORT", prompt)
         self.assertIn(request, architect)
         self.assertIn("Only the Builder", architect)
         self.assertIn("Never ask for tools, permissions", architect)
@@ -2589,6 +2660,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("fresh Builder", architect)
         self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
+        self.assertIn(plan.canonical_bytes().decode(), pr_prompt)
+        self.assertIn("predetermine findings", pr_prompt)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
         self.assertIn("fresh Builder", pr_prompt)
         self.assertIn("verifiable worktree change", pr_prompt)
@@ -2615,6 +2688,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             repair_feedback=("Fix concrete defect X",),
             all_milestones=plan.milestones,
         )
+        self.assertIn("unmet requirement for each blocker", bld_prompt)
         self.assertIn("Keep repairs minimal and scoped", bld_prompt)
         for prompt in (bld_prompt, lp.build_builder_prompt("Fix bug", plan, plan.milestones[0])):
             self.assertIn(plan.constraints[0], prompt)
@@ -2650,6 +2724,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             unified_diff="--- a/x.py\n+++ b/x.py\n",
         )
         v0 = lp.build_verifier_prompt("Fix bug", plan, diff_sum, verdict, repair_round=0)
+        self.assertIn("each blocking claim", v0)
+        self.assertIn("runtime_depends_on", lp.build_verifier_prompt(task, plan, diff_sum, verdict))
         self.assertIn("pre-existing codebase limitations outside the approved plan", v0)
         self.assertIn("analogous", v0)
 
