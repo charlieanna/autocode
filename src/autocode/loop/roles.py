@@ -323,6 +323,9 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
 
 
 _GUARD_GUIDANCE = (
+    "For a purely behavior-preserving refactor use guard_only=true on the plan and each milestone, "
+    "with existing tests that pass before and after. Do not require a failing test for unchanged behavior. "
+    "If the task replaces tests, supersedes needs one entry per replaced test with its exact title and file. "
     "The proof runs command guards on the base and with all candidate changes staged against that base. "
     "A new file appears as added, never untracked. For a single allowed file, use git diff --exit-code HEAD "
     "-- . ':(exclude)path/to/file' with its actual path. A test_name must identify an individual test. "

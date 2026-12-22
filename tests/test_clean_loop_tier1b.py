@@ -2708,6 +2708,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("all candidate changes staged", prompt)
             self.assertIn(":(exclude)", prompt)
             self.assertIn("individual test", prompt)
+            self.assertIn("behavior-preserving refactor", prompt)
+            self.assertIn("guard_only=true on the plan and each milestone", prompt)
+            self.assertIn("one entry per replaced test", prompt)
             self.assertIn("start with 'check: run '", prompt)
 
         bld_prompt = lp.build_builder_prompt(
