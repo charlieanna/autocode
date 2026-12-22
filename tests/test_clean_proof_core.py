@@ -484,6 +484,38 @@ class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
             )
             self.assertEqual({"old": "0xf != <A object>"}, verify.parse_junit_xml(path)["failure_messages"])
 
+    def test_original_runner_identifies_nonstandard_test_modules_for_both_replays(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        for module in ("checks/arithmetic.py", "specimens/nested/examples.py"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "observed"
+                original = "from maths import double\ndef test_zero(): assert double(0) == 0\n"
+                if module.startswith("specimens/"):
+                    original = (
+                        "from maths import double\nclass TestValue:\n    def test_zero(self): assert double(0) == 0\n"
+                    )
+                unrelated = "other/" + Path(module).name
+                base = _make_git_repo(
+                    repo,
+                    {
+                        "pytest.ini": f"[pytest]\npython_files = {module}\n",
+                        "maths.py": "def double(n): return n\n",
+                        module: original,
+                        unrelated: original,
+                    },
+                )
+                (repo / "maths.py").write_text("def double(n): return n * 2\n")
+                (repo / unrelated).write_text(original + "# Same basename only\n")
+                (repo / module).write_text(original + "def test_four(): assert double(4) == 8\n")
+                plan = lp.CanonicalPlan(
+                    revision=1, summary="Double", milestones=(lp.PlanMilestone("M1", "Fix", "Double"),)
+                )
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("PASS", result.verdict.status, result.verdict)
+                self.assertTrue(any("test_four" in t for t in result.verdict.fail_to_pass))
+                self.assertTrue(any(module in note for note in result.verdict.notes))
+                self.assertFalse(any(unrelated in note for note in result.verdict.notes))
+
     def test_stable_baseline_still_runs_product_mutations(self) -> None:
         lp = importlib.import_module("autocode.loop")
         with tempfile.TemporaryDirectory() as tmp:

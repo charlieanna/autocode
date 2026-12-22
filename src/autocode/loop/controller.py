@@ -53,7 +53,7 @@ from autocode.proof import (
     verify,
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
-from autocode.proof.classify import LANGUAGES
+from autocode.proof.classify import LANGUAGES, declared_test_names, strip_test_parameters
 from autocode.proof.judgment import stable_baseline_failures
 from autocode.providers import (
     AgyBackend,
@@ -1155,6 +1155,50 @@ def run_unified_proof(
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
             eb_receipt = _to_command_receipt(eb_raw, original_fw.suite)
 
+            # The original runner can collect test modules outside conventional paths.
+            # Only trust full module identities and definitions from the pinned source.
+            base_suite = eb_receipt.results
+            if (
+                original_fw.name == "pytest"
+                and eb_receipt.completed
+                and base_suite
+                and base_suite.complete
+                and not base_suite.aborted
+            ):
+                ids = [
+                    strip_test_parameters(t).partition("::")
+                    for t in (*base_suite.passed, *base_suite.failed, *base_suite.skipped)
+                ]
+                for rel in diff_cls.product_files:
+                    if not rel.endswith(".py") or changes[rel] != "modified" or rel not in candidate_blobs:
+                        continue
+                    module = rel[:-3].replace("/", ".")
+                    source = effective_base.files[rel].decode(errors="replace")
+                    names = declared_test_names(rel, source)
+                    if not names or not any(
+                        name in names
+                        and (
+                            owner == module
+                            or (owner.rpartition(".")[0] == module and f"class {owner.rpartition('.')[2]}" in source)
+                        )
+                        for owner, _, name in ids
+                    ):
+                        continue
+                    # These two fresh scratch copies still contain the opposite bytes.
+                    original_file = replays.base_with_candidate_tests / rel
+                    edited_file = replays.candidate_with_base_tests / rel
+                    if original_file.resolve() != original_file or edited_file.resolve() != edited_file:
+                        continue
+                    swap = work_scratch / f"swap-{attempt_id}"
+                    original_file.replace(swap)
+                    edited_file.replace(original_file)
+                    swap.replace(edited_file)
+                    proof_notes.append(f"Original pytest run identified test module {rel} for both crossed replays.")
+                    effective_base = replace(effective_base, test_files=effective_base.test_files | {rel})
+                diff_cls = classify_diff(
+                    changes, roots=effective_base.roots, known_test_files=effective_base.test_files
+                )
+
             if diff_cls.kind == "docs_only":
                 # On docs-only diffs no test files changed, so candidate and candidate_with_base_tests are identical.
                 cand_with_base_receipt = cand_receipt
@@ -1451,6 +1495,7 @@ def run_unified_proof(
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,
             effective_base_paths=effective_base.files.keys(),
+            observed_test_files=effective_base.test_files,
             mutants=mutants,
             uncovered_hunks=uncovered_hunks,
             candidate_blobs=candidate_blobs,

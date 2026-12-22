@@ -1475,13 +1475,14 @@ def judge_proof(
     allow_import_seam: bool = True,
     effective_base_texts: Mapping[str, str] | None = None,
     effective_base_paths: Collection[str] | None = None,
+    observed_test_files: frozenset[str] = frozenset(),
     mutants: Sequence[MutantRecord] = (),
     uncovered_hunks: Sequence[UncoveredHunk] = (),
     candidate_blobs: Mapping[str, bytes] | None = None,
     roots: frozenset[str] = frozenset(),
 ) -> ProofVerdict:
     """Compute the unified deterministic verdict across code, refactor, doc, and mixed diffs."""
-    diff: DiffClassification = classify_diff(changes, roots=roots)
+    diff: DiffClassification = classify_diff(changes, roots=roots, known_test_files=observed_test_files)
     gap_map = build_surviving_mutant_map(mutants, uncovered_hunks, file_blobs=candidate_blobs)
 
     if diff.kind == "empty":
