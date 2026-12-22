@@ -1664,11 +1664,15 @@ class LoopController:
                     )
             clear_inflight_launch(self.run_dir, lease)
 
-            if (
-                result.timed_out
-                and not retried_timeout
-                and (readonly or snapshot_source_tree(ws).sha256 == before_snap.sha256)
-            ):
+            if result.timed_out and role == "builder" and snapshot_source_tree(ws).sha256 != before_snap.sha256:
+                # The original exit and usage stay recorded. Only proof and the independent
+                # Verifier can accept these bytes. Never replay a paid edit on a changed tree.
+                self.store.append_event(
+                    "builder_timeout_with_edits", {"attempt_id": attempt_id, "milestone": milestone_id}
+                )
+                return cur_state, active_route, replace(result, timed_out_with_edits=True)
+
+            if result.timed_out and not retried_timeout:
                 if role == "plan_reviewer":
                     if cur_state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS:
                         return cur_state, active_route, result
@@ -2292,7 +2296,9 @@ class LoopController:
                         "auth_failed",
                         f"Primary Builder backend {primary_route.backend!r} auth failed on {ms.id}: {build_res.error_message}",
                     )
-                if build_res.exit_code != 0:
+                if build_res.exit_code != 0 and not (
+                    build_res.timed_out_with_edits and idx + 1 == len(plan.milestones)
+                ):
                     return self._stop(cur, "provider_error", f"Builder failed on {ms.id}: {build_res.error_message}")
                 completed_set.add(ms.id)
                 cur = self.store.save(
@@ -2353,7 +2359,7 @@ class LoopController:
                         "auth_failed",
                         f"Primary Builder backend {primary_route.backend!r} auth failed during resumed repair: {rfix_res.error_message}",
                     )
-                if rfix_res.exit_code != 0:
+                if rfix_res.exit_code != 0 and not rfix_res.timed_out_with_edits:
                     return self._stop(cur, "provider_error", f"Builder resumed repair failed: {rfix_res.error_message}")
                 cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
 
@@ -2608,7 +2614,7 @@ class LoopController:
                     "auth_failed",
                     f"Primary Builder backend {primary_route.backend!r} auth failed during repair round {next_round}: {fix_res.error_message}",
                 )
-            if fix_res.exit_code != 0:
+            if fix_res.exit_code != 0 and not fix_res.timed_out_with_edits:
                 return self._stop(cur, "provider_error", f"Builder repair failed: {fix_res.error_message}")
             cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
 

@@ -2741,6 +2741,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("pre-existing baseline limitations", v1)
 
     def test_single_file_report_delivers_approved_boundaries_and_guards_to_builder_and_repair(self) -> None:
+        for timeout in ("none", "edited", "unchanged", "incomplete"):
+            with self.subTest(timeout=timeout):
+                self._exercise_report_repair(timeout)
+
+    def _exercise_report_repair(self, timeout: str) -> None:
         lp, pr = _lp(), _pr()
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -2795,10 +2800,14 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     return pr.RunResult(exit_code=0, final_text=plan_payload)
                 if req.role == "builder":
                     builder_prompts.append(req.prompt)
+                    if timeout == "unchanged":
+                        return pr.RunResult(exit_code=-1, timed_out=True, error_message="timeout")
                     out = req.workspace / "review" / "results.json"
                     out.parent.mkdir(parents=True, exist_ok=True)
                     payload = {"ok": len(builder_prompts) > 1}
                     out.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                    if timeout in ("edited", "incomplete"):
+                        return pr.RunResult(exit_code=-1, timed_out=True, error_message="timeout")
                     return pr.RunResult(exit_code=0, final_text="Wrote review/results.json")
                 raise AssertionError(req.role)
 
@@ -2822,12 +2831,26 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 primary_route=pr.RouteSpec("claude", "claude-sonnet-4-5"),
                 verifier_route=pr.RouteSpec("codex", "gpt-5.4"),
                 max_cost_usd=0.0,
+                max_repair_rounds=0 if timeout == "incomplete" else 2,
             )
             ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
             st = ctrl.start(project_root=repo, task="Audit src/app.py and write review/results.json")
             self.assertEqual("NEEDS_INPUT", st.status)
             done = ctrl.approve_plan(st.pending_approval_token)
+            if timeout == "incomplete":
+                self.assertEqual("STOPPED", done.status)
+                self.assertEqual("repair_cap_reached", done.stop_reason)
+                self.assertEqual(1, len(builder_prompts))
+                self.assertNotIn("verifier", done.usage_by_role)
+                return
+            if timeout == "unchanged":
+                self.assertEqual("STOPPED", done.status)
+                self.assertEqual(2, len(builder_prompts))
+                self.assertNotIn("verifier", done.usage_by_role)
+                return
             self.assertEqual("DONE", done.status, f"{done.stop_reason}: {done.stop_detail}")
+            self.assertEqual(1, done.usage_by_role["verifier"].calls)
+            self.assertEqual(1, done.repair_round)
             self.assertEqual(1, len(reviewer_prompts))
             self.assertIn("fresh Builder", reviewer_prompts[0])
             self.assertEqual(2, len(builder_prompts))

@@ -185,6 +185,7 @@ class RunResult:
     final_text: str = ""
     timed_out: bool = False
     missing_report: bool = False
+    timed_out_with_edits: bool = False
 
 
 @dataclass(frozen=True, slots=True)
