@@ -437,7 +437,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(results[0] is empty, sum(row["event"] == "architect_report_repair" for row in events))
                 self.assertAlmostEqual(0.01 * calls, state.usage_by_role["architect"].cost_usd)
                 if results[0] is empty and calls == 2:
-                    self.assertIn("REPORT REPAIR", primary.calls[1].prompt)
+                    self.assertTrue(primary.calls[1].prompt.startswith("REPORT REPAIR"))
+                    self.assertNotIn("Use file search", primary.calls[1].prompt)
+                    self.assertIn("Fix pagination", primary.calls[1].prompt)
 
     def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
         lp, pr = _lp(), _pr()
@@ -2686,6 +2688,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("do not perform the task", architect)
         pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
         self.assertIn(plan.canonical_bytes().decode(), pr_prompt)
+        self.assertIn("batch", pr_prompt)
         self.assertIn("predetermine findings", pr_prompt)
         self.assertIn("pre-existing baseline architecture", pr_prompt)
         self.assertIn("fresh Builder", pr_prompt)
@@ -2698,6 +2701,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             prior_plan=plan,
             prior_concerns=(lp.ReviewConcern("C1", "blocking", "Combine read and write", "", "Merge into M1"),),
         )
+        self.assertIn("only the affected excerpts", pr_round2)
         self.assertIn("ROUND-2 DIFF-LOCKED CHECK", pr_round2)
         self.assertNotIn("do not ask to split a single deliverable", pr_round2)
         for prompt in (architect, pr_prompt):
