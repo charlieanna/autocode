@@ -212,6 +212,18 @@ def _plan_json(
 
 
 class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
+    def test_architect_can_ask_a_plain_question_without_fabricating_a_plan(self) -> None:
+        roles = importlib.import_module("autocode.loop.roles")
+        self.assertEqual(["object", "null"], roles.ARCHITECT_SCHEMA["properties"]["plan"]["type"])
+        report = {"status": "needs_input", "questions": ["Which input?"], "plan": None}
+        outcome = roles.parse_architect_output(json.dumps(report), revision=1)
+        self.assertEqual(("Which input?",), outcome.questions)
+        self.assertIsNone(outcome.plan)
+        for invalid in ({"status": "ready"}, {"questions": [{"question": "Which input?"}]}):
+            with self.assertRaises(roles.PlanError):
+                roles.parse_architect_output(json.dumps({**report, **invalid}), revision=1)
+        self.assertIn('"questions":["Which', roles.build_architect_prompt("Clarify inputs"))
+
     def test_architect_guard_schema_matches_plan_and_rejects_missing_checks(self) -> None:
         lp = _lp()
         roles = importlib.import_module("autocode.loop.roles")
@@ -2590,6 +2602,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         )
         self.assertIn("ROUND-2 DIFF-LOCKED CHECK", pr_round2)
         self.assertNotIn("do not ask to split a single deliverable", pr_round2)
+        for prompt in (architect, pr_prompt):
+            self.assertIn("all candidate changes staged", prompt)
+            self.assertIn(":(exclude)", prompt)
+            self.assertIn("individual test", prompt)
+            self.assertIn("start with 'check: run '", prompt)
 
         bld_prompt = lp.build_builder_prompt(
             "Fix bug",

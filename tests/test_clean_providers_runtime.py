@@ -816,6 +816,8 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         rw_policy = p.AgyBackend.policy_settings(readonly=False)
         self.assertIn("write_file(*)", ro_policy["permissions"]["deny"])
         self.assertIn("mcp(*)", ro_policy["permissions"]["deny"])
+        self.assertIn("command(*)", ro_policy["permissions"]["deny"])
+        self.assertNotIn("command(*)", rw_policy["permissions"]["deny"])
         self.assertNotIn("write_file(*)", rw_policy["permissions"]["deny"])
         # Stdin wrapped as Antigravity NDJSON user event.
         envelope = json.loads(agy.format_stdin(req_ro))
