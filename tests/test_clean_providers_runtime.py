@@ -1230,7 +1230,11 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
                         continue
                     agent = config["agent"][argv[argv.index("--agent") + 1]]
                     self.assertEqual("primary", agent["mode"])
-                    self.assertEqual(8, agent["steps"])
+                    self.assertEqual(5, agent["steps"])
+                    repair = p.RunRequest(role, route, self.ws, "Repair", readonly=True, report_repair=True)
+                    retry = json.loads(backend._execution_env(repair)[key])["agent"]["autocode-architect"]
+                    self.assertEqual({"*": "deny"}, retry["permission"])
+                    self.assertEqual(2, retry["steps"])
                     self.assertEqual("deny", agent["permission"]["bash"])
                     self.assertEqual("deny", agent["permission"]["write"])
                     self.assertIn("Builder", agent["prompt"])

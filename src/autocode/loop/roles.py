@@ -331,6 +331,20 @@ _GUARD_GUIDANCE = (
 )
 
 
+def _task_context(task: str) -> str:
+    # Empty design workspaces have no consumer code for the agents to inspect.
+    if "architecture/components.json" in task and "runtime" in task.lower():
+        return (
+            task.strip()
+            + "\n\nAutoCode component runtime contract for HTTP services (unless the task specifies another format): "
+            "runtime contains kind='service', integer port, health path, and exactly one of start "
+            "(shell command in python:3.12-slim) or dockerfile (relative path). Only two other keys are allowed: "
+            "runtime_depends_on (array of component IDs, separate from build dependencies) and env "
+            "(string map). PORT and dependency URLs such as MY_SERVICE_URL are injected. Never override them."
+        )
+    return task.strip()
+
+
 def build_architect_prompt(
     task: str,
     *,
@@ -345,7 +359,7 @@ def build_architect_prompt(
         "You are AutoCode's Architect (read-only). Do NOT create, edit, or delete any repository files.",
         "Plan the work below, do not perform the task. Only the Builder creates deliverables, including "
         "review reports and JSON files. Use file search and reading tools to inspect the repository.",
-        f"TASK FOR THE BUILDER:\n{task.strip()}",
+        f"TASK FOR THE BUILDER:\n{_task_context(task)}",
     ]
     if requirements is not None:
         parts.append(
@@ -367,7 +381,7 @@ def build_architect_prompt(
     if prior_plan is not None and review_concerns:
         parts.append(
             f"REVISE PRIOR PLAN (r{prior_plan.revision} -> r{revision}) TO RESOLVE ONLY THESE REVIEW CONCERNS:\n"
-            + json.dumps(prior_plan.to_dict(), indent=2)
+            + prior_plan.canonical_bytes().decode()
             + "\nCONCERNS:\n"
             + "\n".join(
                 f"- [{c.id}] ({c.severity}) {c.summary}"
@@ -378,7 +392,10 @@ def build_architect_prompt(
         )
     parts.append(
         "INSTRUCTIONS:\n"
-        "- Inspect the relevant files in this repository before drafting.\n"
+        "- Keep the plan compact. Reference the task instead of copying it. Omit implementation code and "
+        "long inline scripts. Use short, independent executable checks where possible.\n"
+        "- For review deliverables, plan how to verify findings. Leave the verdict and findings open.\n"
+        "- Inspect relevant repository excerpts before drafting, except during REPORT REPAIR.\n"
         "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
         '  Use plain strings, e.g. {"status":"needs_input","questions":["Which input?"],"plan":null}. '
         'For ready plans set "questions":[] and provide the complete plan object.\n'
@@ -426,8 +443,8 @@ def build_plan_reviewer_prompt(
         f"You are AutoCode's independent Plan Reviewer (strictly read-only, review call {round_number} of 2).",
         "Do NOT create, edit, or delete any files.",
         _GUARD_GUIDANCE,
-        f"TASK:\n{task.strip()}",
-        f"CANONICAL PLAN (r{plan.revision}):\n{json.dumps(plan.to_dict(), indent=2)}",
+        f"TASK:\n{_task_context(task)}",
+        f"CANONICAL PLAN (r{plan.revision}):\n{plan.canonical_bytes().decode()}",
     ]
     if round_number >= 2 and prior_plan is not None:
         parts.append(
@@ -443,6 +460,7 @@ def build_plan_reviewer_prompt(
             "containment, missing edge-case, or test-preservation defects as severity='blocking'. "
             "Require an executable guard for explicit path boundaries. Inspect whether acceptance commands check "
             "stated edge cases and the requested entrypoint with independent expected values. "
+            "For review tasks flag checks that predetermine findings or a verdict without an explicit requirement. "
             "Each milestone runs a fresh Builder who inherits worktree files but no prior reasoning: flag "
             "reading- or analysis-only milestones with no verifiable worktree change as severity='blocking', "
             "and do not ask to split a single deliverable across separate investigation and editing milestones."
@@ -473,7 +491,10 @@ def build_builder_prompt(
         "You are AutoCode's Builder. Implement the milestone directly in this isolated repository worktree.",
         "Do NOT run `git commit` or `git push`. Produce only the requested changes, including any required "
         "report files. Run the applicable checks and the project's tests. No separate JSON self-report is required.",
-        f"TASK:\n{task.strip()}",
+        f"TASK:\n{_task_context(task)}",
+        "For review deliverables, cross-check each concern against the source and any answers. "
+        "Keep distinct issues separate. Cite a concrete failure or unmet requirement for each blocker. "
+        "Treat unstated preferences as advisory.",
         f"APPROVED PLAN SUMMARY:\n{plan.summary}",
     ]
     if plan.constraints:
@@ -568,8 +589,8 @@ def build_verifier_prompt(
     parts = [
         "You are AutoCode's independent Verifier/QA (STRICTLY READ-ONLY).",
         "Do NOT create, modify, or delete any repository files.",
-        f"TASK:\n{task.strip()}",
-        f"APPROVED PLAN (r{plan.revision}):\n{json.dumps(plan.to_dict(), indent=2)}",
+        f"TASK:\n{_task_context(task)}",
+        f"APPROVED PLAN (r{plan.revision}):\n{plan.canonical_bytes().decode()}",
         "DETERMINISTIC PROOF SUMMARY:\n"
         + json.dumps(
             {
@@ -655,7 +676,12 @@ def build_verifier_prompt(
         "  read-only sandbox on this exact workspace tree; NEVER block approval solely because your read-only\n"
         "  sandbox prevents running a compiler or test runner — base blocking findings strictly on concrete code,\n"
         "  contract, security, or test-coverage defects.\n"
-        "- Grade strictly against the approved plan's contract and declared types: reserve severity='blocking' for\n"
+        "- Check machine-readable artifacts against the consuming contract, including reserved fields. "
+        "Passing candidate-authored checks alone cannot establish compatibility.\n"
+        "- For review deliverables trace each blocking claim to an explicit requirement or concrete failure. "
+        "Check the original source and subsequent answers for resolutions. Block invented requirements "
+        "and findings contradicted by the evidence. Separate unresolved questions from proven defects.\n"
+        "- Grade strictly against the task, approved plan and declared types: reserve severity='blocking' for\n"
         "  concrete correctness, contract, security, data-loss, or missing acceptance-criterion failures under realistic\n"
         "  typed inputs. WAIVE (with exact (gap_id, blob_sha256, reason)) surviving mutants or uncovered hunks that only\n"
         "  exercise defensive/unreachable fallbacks, reflection/unexported-field/signaling-vs-quiet NaN bit corners,\n"
@@ -773,6 +799,13 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
         ),
     )
     plan.validate()
+    for guard in plan.guards:
+        if guard.test_name and re.match(r"cd\s+.+?\s*&&\s*\S", guard.test_name):
+            raise PlanError(f"Put the shell command in guard {guard.criterion_id!r}'s command field, not test_name")
+    for milestone in plan.milestones:
+        for criterion in milestone.acceptance_criteria:
+            if re.match(r"(?i)^(?:AC[- ]?)?\d+[.:)]\s*check: run\s", criterion):
+                raise PlanError("Start executable criteria with 'check: run ' without a label")
     if any(command.startswith("`") for command in plan.acceptance_commands()):
         raise PlanError("Write check: run commands as plain shell without Markdown or trailing explanations")
     return ArchitectOutcome(status="ready", questions=(), plan=plan)

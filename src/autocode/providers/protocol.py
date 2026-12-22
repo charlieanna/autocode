@@ -165,6 +165,7 @@ class RunRequest:
     report_path: Path | None = None
     readonly: bool = False
     timeout_seconds: float | None = None
+    report_repair: bool = False
 
 
 @dataclass(frozen=True, slots=True)

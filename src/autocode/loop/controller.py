@@ -1067,8 +1067,18 @@ def run_unified_proof(
         proof_notes: list[str] = []
         if fw is not None:
             cand_raw = verify.run_suite(fw, fw.suite, replays.candidate, ev_dir, "candidate", timeout=timeout_seconds)
+            # Both original-test replays must discover the same base suites. A
+            # candidate-only discovery root need not even exist on the base.
+            original_fw = fw
+            if fw.components:
+                original_fw = verify.detect_framework(replays.effective_base) or fw
             eb_raw = verify.run_suite(
-                fw, fw.suite, replays.effective_base, ev_dir, "effective_base", timeout=timeout_seconds
+                original_fw,
+                original_fw.suite,
+                replays.effective_base,
+                ev_dir,
+                "effective_base",
+                timeout=timeout_seconds,
             )
             missing_modules = verify.missing_imports(eb_raw) & verify.missing_imports(cand_raw)
             if missing_modules and fw.name in ("pytest", "unittest"):
@@ -1094,7 +1104,12 @@ def run_unified_proof(
                         "Built missing modules separately for base and candidate: " + ", ".join(sorted(generated))
                     )
                     eb_raw = verify.run_suite(
-                        fw, fw.suite, replays.effective_base, ev_dir, "effective_base_built", timeout=timeout_seconds
+                        original_fw,
+                        original_fw.suite,
+                        replays.effective_base,
+                        ev_dir,
+                        "effective_base_built",
+                        timeout=timeout_seconds,
                     )
                     cand_raw = verify.run_suite(
                         fw, fw.suite, replays.candidate, ev_dir, "candidate_built", timeout=timeout_seconds
@@ -1105,6 +1120,12 @@ def run_unified_proof(
                 setup_error = "Base and candidate cannot collect tests. Missing modules: " + ", ".join(
                     sorted(missing_modules)
                 )
+            elif eb_raw.get("exit_code") == cand_raw.get("exit_code") == 127:
+                # A different missing executable can be a regression in the candidate's test script.
+                missing_tool = re.compile(r": ([\w./+-]+): (?:command )?not found\s*$", re.MULTILINE)
+                absent = set(missing_tool.findall(eb_raw["tail"])) & set(missing_tool.findall(cand_raw["tail"]))
+                if absent:
+                    setup_error = "Base and candidate are missing test executables: " + ", ".join(sorted(absent))
             elif eb_raw.get("timed_out") and cand_raw.get("timed_out"):
                 setup_error = f"Base and candidate test suites both timed out after {timeout_seconds:g}s."
             elif eb_raw.get("error") and eb_raw["error"] == cand_raw.get("error"):
@@ -1129,21 +1150,21 @@ def run_unified_proof(
                     ),
                 )
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
-            eb_receipt = _to_command_receipt(eb_raw, fw.suite)
+            eb_receipt = _to_command_receipt(eb_raw, original_fw.suite)
 
             if diff_cls.kind == "docs_only":
                 # On docs-only diffs no test files changed, so candidate and candidate_with_base_tests are identical.
                 cand_with_base_receipt = cand_receipt
             else:
                 cb_raw = verify.run_suite(
-                    fw,
-                    fw.suite,
+                    original_fw,
+                    original_fw.suite,
                     replays.candidate_with_base_tests,
                     ev_dir,
                     "candidate_with_base_tests",
                     timeout=timeout_seconds,
                 )
-                cand_with_base_receipt = _to_command_receipt(cb_raw, fw.suite)
+                cand_with_base_receipt = _to_command_receipt(cb_raw, original_fw.suite)
 
             # In compiled Go packages, a breaking API rename removes a symbol referenced by an approved
             # superseded test, blocking the entire package from compiling in `candidate_with_base_tests`.
@@ -1433,7 +1454,7 @@ def _stage_schema_file(run_dir: Path, name: str, schema: Mapping[str, Any]) -> P
     schemas_dir = Path(run_dir).resolve() / "schemas"
     schemas_dir.mkdir(parents=True, exist_ok=True)
     path = schemas_dir / f"{name}.json"
-    path.write_text(json.dumps(schema, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(schema, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
     return path
 
 
@@ -1602,6 +1623,7 @@ class LoopController:
                 report_path=report_path,
                 readonly=readonly,
                 timeout_seconds=self.config.stage_timeout_seconds,
+                report_repair=repairing_architect_report,
             )
             with LeaseKeeper(self.run_dir, lease, interval_seconds=30.0) as keeper:
                 try:
@@ -1678,6 +1700,7 @@ class LoopController:
                         prompt += (
                             "\nREPORT REPAIR:\n"
                             f"The previous plan report was rejected. {error}\n"
+                            "Respond directly without tools. Leave unknown repository details to Builder inspection. "
                             "Use the same task, requirements and revision above. Return one complete JSON "
                             "object. Escape code and shell text inside JSON strings. Keep criteria concise "
                             "so the report fits. End after the closing brace. No follow-up or checkpoint.\n"
