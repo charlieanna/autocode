@@ -542,6 +542,22 @@ class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
             result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
             self.assertEqual("PASS", result.verdict.status, result.verdict)
             self.assertGreater(result.verdict.gap_map.killed_count, 0)
+            if importlib.util.find_spec("coverage"):
+                self.assertEqual("ok", result.coverage_status)
+                from unittest.mock import patch
+
+                verify = importlib.import_module("autocode.proof.verify")
+                run = verify.run_suite
+
+                def changed_failure(framework, command, tree, evidence_dir, label, **kwargs):
+                    receipt = run(framework, command, tree, evidence_dir, label, **kwargs)
+                    if label == "run":
+                        receipt["results"]["failure_messages"].clear()
+                    return receipt
+
+                with patch.object(verify, "run_suite", changed_failure):
+                    changed = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("failed", changed.coverage_status)
 
     def test_group_guard_requires_all_members(self) -> None:
         p = _proof()

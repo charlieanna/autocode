@@ -1352,10 +1352,23 @@ def run_unified_proof(
                 elif cov_spec is None:
                     coverage_status = "unsupported"
                 else:
-                    cov_run = verify.run_command(
-                        cov_spec["command"], replays.candidate, cov_dir / "run.log", timeout=timeout_seconds
-                    )
-                    if cov_run.get("exit_code") != 0:
+                    if cand_receipt.exit_code != 0:
+                        # Coverage on a red baseline must reproduce the exact candidate suite.
+                        raw = verify.run_suite(
+                            fw, cov_spec["command"], replays.candidate, cov_dir, "run", timeout=timeout_seconds
+                        )
+                        instrumented = _to_command_receipt(raw, cov_spec["command"])
+                        coverage_ok = (
+                            instrumented.completed
+                            and instrumented.exit_code == cand_receipt.exit_code
+                            and instrumented.results == cand_receipt.results
+                        )
+                    else:
+                        cov_run = verify.run_command(
+                            cov_spec["command"], replays.candidate, cov_dir / "run.log", timeout=timeout_seconds
+                        )
+                        coverage_ok = cov_run.get("exit_code") == 0
+                    if not coverage_ok:
                         coverage_status = "failed"
                     else:
                         finalize_ok = True
