@@ -3363,7 +3363,7 @@ class AuditFindings6To9Tests(unittest.TestCase):
 
     def test_rust_missing_item_diagnostic_requires_an_explicit_missing_name(self) -> None:
         missing = importlib.import_module("autocode.proof.judgment")._missing_names_from_output
-        for kind in ("method", "associated item", "function or associated item"):
+        for kind in ("method", "function or associated item", "associated function or constant"):
             message = f"error[E0599]: no {kind} named `read_total` found for struct `Counter`"
             self.assertEqual({"read_total"}, missing(message))
             self.assertEqual(set(), missing(message.removeprefix("error[E0599]: ")))
