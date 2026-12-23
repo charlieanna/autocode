@@ -194,7 +194,9 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--run-dir", type=Path, help="stream this saved run; otherwise the workspace's only run")
     result.add_argument("--follow", action="store_true", help="keep printing new events until the run ends the stream")
     result.add_argument(
-        "--timeout", type=float, help="with --follow, stop after this many seconds; no bound by default"
+        "--timeout",
+        type=util.positive_finite_float,
+        help="with --follow, stop after this many seconds; no bound by default",
     )
     return result
 
@@ -204,8 +206,6 @@ def cli(argv: list[str] | None = None) -> int:
     args = arguments.parse_args(argv)
     if args.timeout is not None and not args.follow:
         arguments.error("--timeout needs --follow")
-    if args.timeout is not None and args.timeout <= 0:
-        arguments.error("--timeout must be greater than zero")
     try:
         run_dir, workspace = resolve(args.workspace, args.run_dir)
         return stream(run_dir, workspace, follow=args.follow, timeout=args.timeout)

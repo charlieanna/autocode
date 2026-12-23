@@ -180,7 +180,9 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--workspace", type=Path, help="project whose saved run to wait on; the run's own by default")
     result.add_argument("--run-dir", type=Path, help="wait on this saved run; otherwise the workspace's only run")
-    result.add_argument("--timeout", type=float, help="stop waiting after this many seconds; no bound by default")
+    result.add_argument(
+        "--timeout", type=util.positive_finite_float, help="stop waiting after this many seconds; no bound by default"
+    )
     result.add_argument("--json", action="store_true", help="print the outcome as one JSON object on stdout")
     return result
 
@@ -188,8 +190,6 @@ def parser() -> argparse.ArgumentParser:
 def cli(argv: list[str] | None = None) -> int:
     arguments = parser()
     args = arguments.parse_args(argv)
-    if args.timeout is not None and args.timeout <= 0:
-        arguments.error("--timeout must be greater than zero")
     try:
         run_dir, workspace = events.resolve(args.workspace, args.run_dir)
         return wait(run_dir, workspace, timeout=args.timeout, as_json=args.json)

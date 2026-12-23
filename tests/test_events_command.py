@@ -253,6 +253,23 @@ class EventsCommandTests(unittest.TestCase):
         self.assertEqual(RECORDED, self.lines(out))
         self.assertIn("--timeout 3s reached with the run still working", err)
 
+    def test_a_nonpositive_or_nonfinite_timeout_is_a_usage_error(self):
+        # Same shared bound as `autocode wait`: nan/inf must not turn the
+        # bounded follow into an unbounded one.
+        root = project()
+        for value in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(timeout=value):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    events.cli(["--workspace", str(root), "--follow", f"--timeout={value}"])
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn("positive, finite", err.getvalue())
+                self.assertEqual("", out.getvalue())
+
     def test_a_bound_without_a_follow_is_a_usage_error(self):
         root = project()
         out, err = io.StringIO(), io.StringIO()

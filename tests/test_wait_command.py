@@ -198,18 +198,22 @@ class WaitCommandTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertIn("unreadable", out)
 
-    def test_a_nonpositive_timeout_is_a_usage_error(self):
+    def test_a_nonpositive_or_nonfinite_timeout_is_a_usage_error(self):
+        # nan/inf used to pass the `<= 0` check and set a deadline that never
+        # arrives, so the bounded wait hung instead of timing out.
         root = project()
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-            self.assertRaises(SystemExit) as raised,
-        ):
-            wait_command.cli(["--workspace", str(root), "--timeout", "0"])
-        self.assertEqual(2, raised.exception.code)
-        self.assertIn("--timeout must be greater than zero", err.getvalue())
-        self.assertEqual("", out.getvalue())
+        for value in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(timeout=value):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    wait_command.cli(["--workspace", str(root), f"--timeout={value}"])
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn("positive, finite", err.getvalue())
+                self.assertEqual("", out.getvalue())
 
     def test_a_status_view_that_cannot_read_the_checkpoint_is_a_stop_not_a_crash(self):
         root = project()

@@ -13,6 +13,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+- **`autocode wait` and `autocode events --follow` refuse a non-finite `--timeout`.** `nan` passed the old
+  `<= 0` check and `inf` set a deadline that never arrives, so a bounded wait hung; both now read one shared
+  positive-finite parser type, and omitting `--timeout` remains the unbounded spelling.
 
 ### Changed
 
