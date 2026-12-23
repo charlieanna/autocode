@@ -241,7 +241,7 @@ def node_test_step(command: str) -> tuple[list[str], int] | None:
     return (steps, matches[0]) if len(matches) == 1 else None
 
 
-def detect_framework(tree: Path | str, *, original: Path | None = None) -> Framework | None:
+def detect_framework(tree: Path | str, *, original: Path | None = None, static_only: bool = False) -> Framework | None:
     """Detect the primary test framework of ``tree`` across 10 languages."""
     root = Path(tree).resolve()
 
@@ -379,6 +379,8 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
     # 7. Python (pytest / unittest — root or single nested subproject such as docutils/)
     nested_py = _nested_python_subproject(root)
     if nested_py is not None:
+        if static_only:
+            return None  # Never run a project interpreter during planning.
         py = _venv_python(nested_py) or _venv_python(root) or sys.executable or shutil.which("python3") or "python3"
         wants_pytest = _wants_pytest(nested_py)
         tdir = "tests" if (nested_py / "tests").is_dir() else "test"
@@ -401,6 +403,8 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
         _has_files_matching(root, "test_*.py") or _has_files_matching(root, "*_test.py") or (root / "tests").is_dir()
     )
     if py_tests or any((root / m).is_file() for m in _PY_MANIFESTS):
+        if static_only:
+            return None
         py = _python_executable(root)
         wants_pytest = _wants_pytest(root)
         if wants_pytest and _has_python_module(py, "pytest", root):
