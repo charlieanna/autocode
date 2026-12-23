@@ -323,6 +323,10 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
 
 
 _GUARD_GUIDANCE = (
+    "Verify each existing test on the unchanged checkout. Do not prescribe new test names. Never use "
+    "a proposed regression test as a pass-to-pass guard. For baseline probes check import roots, flags, "
+    "whitespace and optional formatting against the source. Compare semantic values with the unchanged "
+    "control under identical settings. Do not hard-code incidental output. Keep executable checks short. "
     "For a purely behavior-preserving refactor use guard_only=true on the plan and each milestone, "
     "with existing tests that pass before and after. Do not require a failing test for unchanged behavior. "
     "If the task replaces tests, supersedes needs one entry per replaced test with its exact title and file. "
@@ -399,7 +403,7 @@ def build_architect_prompt(
         )
     parts.append(
         "INSTRUCTIONS:\n"
-        "- Keep the plan compact. Reference the task instead of copying it. Omit implementation code and "
+        "- Target 600 words for a single deliverable. Keep the plan compact. Reference the task instead of copying it. Omit implementation code and "
         "long inline scripts. Use short, independent executable checks where possible. The proof already runs "
         "the suite. Avoid duplicating it.\n"
         "- For review deliverables, plan how to verify findings. Leave the verdict and findings open.\n"
@@ -508,7 +512,9 @@ def build_builder_prompt(
         f"TASK:\n{_task_context(task)}",
         "For review deliverables, cross-check each concern against the source and any answers. "
         "Keep distinct issues separate. Cite a concrete failure or unmet requirement for each blocker. "
-        "Treat unstated preferences as advisory.",
+        "Treat unstated preferences as advisory. For every blocker give a counterexample using only "
+        "documented inputs and transitions. If the failure requires an unspecified policy, label that "
+        "uncertainty advisory or ask a question unless a decision is explicitly required before approval.",
         f"APPROVED PLAN SUMMARY:\n{plan.summary}",
     ]
     if plan.constraints:
@@ -549,7 +555,7 @@ def build_builder_prompt(
     if repair_feedback:
         if any("no changed files" in item for item in repair_feedback):
             parts.append(
-                "No edits reached the worktree. Write the deliverable to the requested path now, in small sections. "
+                "No edits reached the worktree. After the minimum necessary reads, write the deliverable to the requested path now, in small sections. "
                 "Check the saved file before continuing. Text in a chat response cannot be delivered."
             )
         shown_feedback = _bounded_prompt_list(
@@ -698,7 +704,9 @@ def build_verifier_prompt(
         "- Check machine-readable artifacts against the consuming contract, including reserved fields. "
         "Passing candidate-authored checks alone cannot establish compatibility.\n"
         "- For review deliverables trace each blocking claim to an explicit requirement or concrete failure. "
-        "Check the original source and subsequent answers for resolutions. Block invented requirements "
+        "Check the original source and subsequent answers for resolutions. Try to refute each blocker with a "
+        "permitted interpretation of unspecified behavior. Reject a report that treats a possible "
+        "implementation choice as inevitable without evidence. Block invented requirements "
         "and findings contradicted by the evidence. Separate unresolved questions from proven defects.\n"
         "- Grade strictly against the task, approved plan and declared types: reserve severity='blocking' for\n"
         "  concrete correctness, contract, security, data-loss, or missing acceptance-criterion failures under realistic\n"
@@ -764,12 +772,27 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
     raw_questions = data.get("questions")
     if status_norm == "needs_input" and isinstance(raw_questions, list):
         for i, item in enumerate(raw_questions):
-            if isinstance(item, dict) and item.keys() == {"question", "options"}:
-                title, options = item["question"], item["options"]
-                if isinstance(title, str) and title.strip() and isinstance(options, list):
-                    choices = _require_str_list(options, field_name="Architect.questions.options")
-                    if len(choices) == len(options):
-                        raw_questions[i] = title.strip() + "".join(f"\n- {choice}" for choice in choices)
+            if not isinstance(item, dict) or item.keys() - {"question", "options", "id"}:
+                continue
+            title, options = item.get("question"), item.get("options", [])
+            if not isinstance(title, str) or not title.strip() or not isinstance(options, list):
+                continue
+            if "id" in item and not isinstance(item["id"], str):
+                continue
+            choices = []
+            for option in options:
+                if isinstance(option, str) and option.strip():
+                    choices.append(option.strip())
+                elif (
+                    isinstance(option, dict)
+                    and option
+                    and all(isinstance(value, str) and value.strip() for value in option.values())
+                ):
+                    choices.append(json.dumps(option, ensure_ascii=False))
+                else:
+                    raise PlanError("Invalid Architect.questions option")
+            prefix = f"{item['id']}: " if item.get("id") else ""
+            raw_questions[i] = prefix + title.strip() + "".join(f"\n- {choice}" for choice in choices)
     questions = _require_str_list(raw_questions, field_name="Architect.questions")
     if questions and status_norm == "ready":
         raise PlanError("A ready plan cannot have unanswered questions. Use needs_input for open requirements.")

@@ -324,6 +324,23 @@ class ProcessCustodyAndSandboxContainmentTests(unittest.TestCase):
 class SixConcreteBackendAdaptersTests(unittest.TestCase):
     """End-to-end subprocess proof of all 6 approved CLI adapters + Tier 1A failover integration."""
 
+    def test_agy_retries_transient_catalog_timeout_without_treating_it_as_signout(self) -> None:
+        from unittest.mock import patch
+
+        p = _prov()
+        agy = p.AgyBackend()
+        timeout = p.ProcessReceipt(("agy", "models"), ".", 1, None, 1, True, False, 30, "", "")
+        good = p.ProcessReceipt(
+            ("agy", "models"), ".", 1, None, 0, False, False, 1, "claude-opus-5-5-high  Claude Opus 5.5 (High)", ""
+        )
+        with patch.object(agy, "_run_probe", side_effect=[timeout, good]) as probe:
+            self.assertIn("claude-opus-5-5", agy.available_models())
+            self.assertEqual(2, probe.call_count)
+        with patch.object(agy, "_run_probe", side_effect=[timeout, timeout]) as probe:
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                agy.available_models()
+            self.assertEqual(2, probe.call_count)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="autocode-b1-adapters-")
         self.addCleanup(self._tmp.cleanup)

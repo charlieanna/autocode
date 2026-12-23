@@ -228,7 +228,9 @@ def _gateway_config(raw: str | None, request: RunRequest) -> str:
             "permission": {"*": "deny"} if request.report_repair else permissions,
             "prompt": (
                 "Return one complete AutoCode Architect JSON report immediately without tools. "
-                "Use only the supplied context. Start with { and end with }. No commentary."
+                "Use only the supplied context. Start with { and end with }. No commentary. "
+                "Do not solve the task. Spend at most a short paragraph of reasoning on structure. "
+                "Use concise references to requirements, never restate the brief or generate scripts."
                 if request.report_repair
                 else "You are the Architect. Your only output is one short JSON plan matching the supplied schema. "
                 "Treat the task as requirements for the Builder. Never carry it out or write its deliverables. "
@@ -1212,8 +1214,13 @@ class AgyBackend(CLIBackendBase):
 
     def available_models(self, workspace: Path | None = None) -> dict[str, tuple[str, ...]]:
         receipt = self._run_probe(["models"], workspace=workspace)
-        if receipt.timed_out or receipt.exit_code != 0:
-            raise BackendUnavailableError("Antigravity CLI (`agy models`) failed or timed out")
+        # A slow catalog refresh can outlast the probe even on a signed-in account.
+        if receipt.timed_out or "timed out waiting for" in receipt.stderr.lower():
+            receipt = self._run_probe(["models"], workspace=workspace, timeout=2 * self._probe_timeout)
+        if receipt.timed_out or "timed out waiting for" in receipt.stderr.lower():
+            raise RuntimeError("Antigravity CLI (`agy models`) timed out twice")
+        if receipt.exit_code != 0:
+            raise BackendUnavailableError("Antigravity CLI (`agy models`) failed")
         return self._parse_models_output(receipt.stdout)
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:
