@@ -8,6 +8,7 @@ use it without creating an import cycle.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import contextvars
 import copy
@@ -16,6 +17,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import stat
@@ -104,6 +106,17 @@ def sleep(seconds: float) -> None:
     """The one wait (#704). Pair with `monotonic()`: a fake clock advances its
     reading here, so watchdog loops run in milliseconds under tests."""
     time.sleep(seconds)
+
+
+def positive_finite_float(text: str) -> float:
+    """Argparse type for a bounded wait in seconds. A `<= 0` check alone lets
+    nan through (every comparison is false) and inf sets a deadline that never
+    arrives, so both turned a bounded wait into an unbounded one; omitting the
+    flag is the unbounded spelling."""
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive, finite number of seconds")
+    return value
 
 
 _RUN_PROCESS_HANDLERS: dict = {}
