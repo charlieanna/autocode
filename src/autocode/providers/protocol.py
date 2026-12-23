@@ -186,6 +186,7 @@ class RunResult:
     timed_out: bool = False
     missing_report: bool = False
     timed_out_with_edits: bool = False
+    reasoning_exhausted: bool = False
 
 
 @dataclass(frozen=True, slots=True)

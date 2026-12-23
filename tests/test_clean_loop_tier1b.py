@@ -2934,7 +2934,20 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("pre-existing baseline limitations", v1)
 
     def test_single_file_report_delivers_approved_boundaries_and_guards_to_builder_and_repair(self) -> None:
-        for timeout in ("none", "edited", "unchanged", "incomplete"):
+        for timeout in (
+            "none",
+            "edited",
+            "unchanged",
+            "incomplete",
+            "limit",
+            "limit_twice",
+            "limit_empty",
+            "limit_repair",
+            "limit_edited",
+            "limit_budget",
+            "limit_other",
+            "limit_zero",
+        ):
             with self.subTest(timeout=timeout):
                 self._exercise_report_repair(timeout)
 
@@ -2986,19 +2999,32 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 }
             )
             builder_prompts: list[str] = []
+            efforts = []
+            limit = timeout.startswith("limit")
+            exhausted = pr.RunResult(exit_code=0, reasoning_exhausted=True, output_tokens=32000, cost_usd=0.01)
             reviewer_prompts: list[str] = []
 
             def primary_handler(req: Any) -> Any:
                 if req.role == "architect":
-                    return pr.RunResult(exit_code=0, final_text=plan_payload)
+                    return pr.RunResult(exit_code=0, cost_usd=0.0, final_text=plan_payload)
                 if req.role == "builder":
                     builder_prompts.append(req.prompt)
+                    efforts.append(req.route.reasoning_effort)
+                    if limit and timeout != "limit_edited" and (len(efforts) == 1 or timeout == "limit_twice"):
+                        return exhausted
+                    if timeout == "limit_empty":
+                        return pr.RunResult(exit_code=0)
                     if timeout == "unchanged":
                         return pr.RunResult(exit_code=-1, timed_out=True, error_message="timeout")
                     out = req.workspace / "review" / "results.json"
                     out.parent.mkdir(parents=True, exist_ok=True)
-                    payload = {"ok": len(builder_prompts) > 1}
+                    payload = {
+                        "ok": len(builder_prompts) > (2 if timeout == "limit_repair" else 1)
+                        or timeout == "limit_edited"
+                    }
                     out.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                    if timeout == "limit_edited":
+                        return exhausted
                     if timeout in ("edited", "incomplete"):
                         return pr.RunResult(exit_code=-1, timed_out=True, error_message="timeout")
                     return pr.RunResult(exit_code=0, final_text="Wrote review/results.json")
@@ -3008,7 +3034,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 if req.role == "plan_reviewer":
                     reviewer_prompts.append(req.prompt)
                     return pr.RunResult(
-                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "OK", "concerns": []})
+                        exit_code=0,
+                        cost_usd=0.0,
+                        final_text=json.dumps({"approved": True, "summary": "OK", "concerns": []}),
                     )
                 if req.role == "verifier":
                     return pr.RunResult(
@@ -3018,18 +3046,51 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 raise AssertionError(req.role)
 
             reg = pr.BackendRegistry()
-            reg.register(_ScriptedBackend("claude", handler=primary_handler))
+            route = (
+                pr.RouteSpec("kilocode", "zai-coding-plan/glm-5.4", "high")
+                if limit and timeout != "limit_other"
+                else pr.RouteSpec("claude", "claude-sonnet-4-5", "high")
+            )
+            reg.register(_ScriptedBackend(route.backend, handler=primary_handler))
             reg.register(_ScriptedBackend("codex", handler=verifier_handler))
             cfg = lp.LoopConfig(
-                primary_route=pr.RouteSpec("claude", "claude-sonnet-4-5"),
+                primary_route=route,
                 verifier_route=pr.RouteSpec("codex", "gpt-5.4"),
-                max_cost_usd=0.0,
-                max_repair_rounds=0 if timeout == "incomplete" else 2,
+                max_cost_usd=0.01 if timeout == "limit_budget" else 0.0,
+                max_repair_rounds=0 if timeout in ("incomplete", "limit_zero") else 2,
             )
             ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
             st = ctrl.start(project_root=repo, task="Audit src/app.py and write review/results.json")
             self.assertEqual("NEEDS_INPUT", st.status)
             done = ctrl.approve_plan(st.pending_approval_token)
+            if limit:
+                expected = {
+                    "limit": ["high", "low"],
+                    "limit_twice": ["high", "low"],
+                    "limit_empty": ["high", "low"],
+                    "limit_other": ["high", "high"],
+                    "limit_repair": ["high", "low", "high"],
+                }.get(timeout, ["high"])
+                events = ctrl.store.read_events()
+                self.assertEqual(
+                    expected, [e["reasoning_effort"] for e in events if e["event"] == "role_builder_finished"]
+                )
+                self.assertEqual(expected.count("low"), sum(e["event"] == "builder_reasoning_retry" for e in events))
+                self.assertEqual(expected, efforts)
+                self.assertEqual(
+                    64000 if timeout == "limit_twice" else 32000, done.usage_by_role["builder"].output_tokens
+                )
+                self.assertEqual(len(efforts), done.usage_by_role["builder"].calls)
+                if timeout in ("limit", "limit_edited", "limit_other", "limit_repair"):
+                    self.assertEqual("DONE", done.status, done.stop_detail)
+                    self.assertEqual(1, done.usage_by_role["verifier"].calls)
+                else:
+                    self.assertEqual("STOPPED", done.status)
+                    self.assertNotIn("verifier", done.usage_by_role)
+                    self.assertEqual(
+                        "budget_exceeded" if timeout == "limit_budget" else "provider_error", done.stop_reason
+                    )
+                return
             if timeout == "incomplete":
                 self.assertEqual("STOPPED", done.status)
                 self.assertEqual("repair_cap_reached", done.stop_reason)
