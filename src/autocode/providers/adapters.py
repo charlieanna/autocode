@@ -843,6 +843,8 @@ class CLIBackendBase:
         if missing_report:
             exit_code = 1
             error_msg = f"{self.label} exited 0 without producing required structured output"
+        reasoning_exhausted = False
+        if missing_report or (request.role == "builder" and exit_code == 0 and self.name in ("kilocode", "opencode")):
             for line in reversed(receipt.stdout.splitlines()):
                 try:
                     row = json.loads(line)
@@ -851,7 +853,21 @@ class CLIBackendBase:
                 if isinstance(row, dict) and row.get("type") == "step_finish":
                     part = row.get("part")
                     reason = part.get("reason") if isinstance(part, dict) else None
-                    if reason in ("length", "stop", "tool-calls", "content-filter", "error", "other"):
+                    tokens = part.get("tokens") if isinstance(part, dict) else None
+                    # A gateway can exit successfully with a synthetic text message
+                    # when reasoning consumed the entire generation before a tool call.
+                    if reason == "length" and isinstance(tokens, dict) and not missing_report:
+                        reasoning_exhausted = bool(_non_neg_int(tokens.get("reasoning"))) and _non_neg_int(
+                            tokens.get("output")
+                        ) in (0, 1)
+                    if missing_report and reason in (
+                        "length",
+                        "stop",
+                        "tool-calls",
+                        "content-filter",
+                        "error",
+                        "other",
+                    ):
                         error_msg += f" (finish reason: {reason})"
                     break
         # A successful turn (exit_code == 0 with no stream error) is NEVER a quota or auth failure.
@@ -876,6 +892,7 @@ class CLIBackendBase:
             final_text=final_text,
             timed_out=receipt.timed_out,
             missing_report=missing_report,
+            reasoning_exhausted=reasoning_exhausted,
         )
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:

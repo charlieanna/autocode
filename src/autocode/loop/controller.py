@@ -1810,6 +1810,8 @@ class LoopController:
                     "quota_exceeded": result.quota_exceeded,
                     "auth_failed": result.auth_failed,
                     "timed_out": result.timed_out,
+                    "reasoning_exhausted": result.reasoning_exhausted,
+                    "reasoning_effort": active_route.reasoning_effort,
                 },
             )
 
@@ -1831,6 +1833,42 @@ class LoopController:
                     "builder_timeout_with_edits", {"attempt_id": attempt_id, "milestone": milestone_id}
                 )
                 return cur_state, active_route, replace(result, timed_out_with_edits=True)
+
+            # Kilo can report success after GLM spends the entire generation
+            # reasoning. Keep any edits for proof. Only retry an unchanged tree.
+            if (
+                role == "builder"
+                and active_route.backend == "kilocode"
+                and active_route.model == "zai-coding-plan/glm-5.4"
+                and route.reasoning_effort == "high"
+                and result.exit_code == 0
+                and (result.reasoning_exhausted or active_route.reasoning_effort == "low")
+                and snapshot_source_tree(ws).sha256 == before_snap.sha256
+            ):
+                if self._budget_exceeded_detail(cur_state):
+                    return cur_state, active_route, result
+                if (
+                    retried_provider
+                    or cur_state.repair_round >= cur_state.max_repair_rounds
+                    or any(ev.get("event") == "builder_reasoning_retry" for ev in self.store.read_events())
+                ):
+                    return (
+                        cur_state,
+                        active_route,
+                        replace(
+                            result,
+                            exit_code=1,
+                            error_message="Builder exhausted reasoning without edits and no recovery remains.",
+                        ),
+                    )
+                self.store.append_event(
+                    "builder_reasoning_retry",
+                    {"attempt_id": attempt_id, "milestone": milestone_id, "from": "high", "to": "low"},
+                )
+                active_route = replace(active_route, reasoning_effort="low")
+                retried_provider = True
+                prompt += "\nReasoning exhausted the previous output without edits. Write the first small change immediately after focused reads, then finish and check the work."
+                continue
 
             transient_checker = (
                 active_route.backend == "agy"

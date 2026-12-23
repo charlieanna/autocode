@@ -954,6 +954,45 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         step = json.dumps({"type": "step_finish", "part": {"tokens": cached}})
         self.assertEqual((168, 54, 56, 0.02), p.parse_jsonl_usage(oc_stream + "\n" + step))
 
+    def test_gateway_builder_reasoning_exhaustion_uses_last_step_only(self) -> None:
+        from unittest.mock import patch
+
+        p = _prov()
+        backend = p.KiloBackend(env=self.base_env)
+        req = p.RunRequest("builder", p.RouteSpec("kilocode", "zhipuai-coding-plan/glm-5.3", "high"), self.ws, "Edit")
+        for reason, reasoning, output, expected in (
+            ("length", 31999, 1, True),
+            ("length", 32000, 0, True),
+            ("length", 0, 32000, False),
+            ("length", 2000, 30, False),
+            ("stop", 32000, 0, False),
+            ("length", None, None, False),
+        ):
+            with self.subTest(reason=reason, reasoning=reasoning, output=output):
+                lines = [
+                    {"type": "step_finish", "part": {"reason": "length", "tokens": {"reasoning": 100, "output": 0}}},
+                    {
+                        "type": "step_finish",
+                        "part": {"reason": reason, "tokens": {"reasoning": reasoning, "output": output}},
+                    },
+                    {
+                        "type": "text",
+                        "part": {
+                            "text": "The model hit its output limit while reasoning and produced no actionable output."
+                        },
+                    },
+                ]
+                stdout = "\n".join(map(json.dumps, lines))
+                receipt = p.ProcessReceipt(("kilo", "run"), ".", 1, None, 0, False, False, 1, stdout, "")
+                with (
+                    patch.object(backend, "check_route"),
+                    patch("autocode.providers.adapters.run_managed_command", return_value=receipt),
+                ):
+                    result = backend.run(req)
+                self.assertEqual(expected, result.reasoning_exhausted)
+                self.assertEqual(100 + (reasoning or 0) + (output or 0), result.output_tokens)
+                self.assertFalse(result.missing_report)
+
     def test_empty_gateway_report_preserves_final_finish_reason_and_reasoning_usage(self) -> None:
         p = _prov()
         kilo = p.KiloBackend(env={**self.base_env, "SHIM_KILO_MODE": "empty"})
