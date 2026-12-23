@@ -1299,6 +1299,7 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     current_target = ""
+    cargo_targets: dict[str, str] = {}
     build_errors: list[str] = []
     doc_tests: list[tuple[str, str]] = []
     if "error[E" in output or "could not compile `" in output:
@@ -1322,6 +1323,14 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
         if run_m:
             flush_docs()
             current_target = run_m.group(1).strip()
+            # Cargo prints the compiled target after the source path. A custom
+            # test target can have a different name from the source file.
+            binary = line.strip()[run_m.end() :]
+            target = re.search(r"(?:^|[/\\])([\w-]+)-[0-9a-f]{16}(?:\.exe)?\)$", binary)
+            label = target.group(1) if target else ""
+            if cargo_targets.setdefault(current_target, label) != label:
+                # Reused sources have no unique target-qualified alias.
+                cargo_targets[current_target] = ""
             continue
         if _CARGO_DOCS_RE.match(line.strip()):
             flush_docs()
@@ -1353,6 +1362,7 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
+        "cargo_targets": cargo_targets,
         "collection_errors": build_errors,
         "collection_diagnostics": {err: output[-4000:].strip() for err in build_errors},
         "complete": not build_errors,
