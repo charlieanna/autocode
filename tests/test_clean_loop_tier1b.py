@@ -2590,6 +2590,46 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("[F12]", verifier_prompts[1])
 
     @unittest.skipUnless(shutil.which("node"), "requires node")
+    def test_original_node_suite_display_names_must_be_unique(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "nested"
+            path = "tests/legacy.test.js"
+            header = "import { describe, test } from 'node:test';\n"
+            base = _make_git_repo(
+                repo,
+                {
+                    "package.json": '{"type":"module","scripts":{"test":"node --test"}}',
+                    "lib.js": "export const old = 1; export const value = 0;\n",
+                    path: header + "import { old } from '../lib.js';\n"
+                    "describe('old api', () => { test('first case', () => old); test('second', () => old) });\n"
+                    "describe('old', () => test('api second', () => old));\n",
+                    "tests/keep.test.js": header + "test('keep', () => {});\n",
+                },
+            )
+            (repo / path).unlink()
+            (repo / "lib.js").write_text("export const value = 1;\n")
+            (repo / "tests/new.test.js").write_text(
+                header + "import { value } from '../lib.js';\ntest('new', () => { if (value !== 1) throw Error(); });\n"
+            )
+            for title, second, valid in (
+                ("api first case", "old api > second", False),
+                ("old api first case", "old api second", False),
+                ("old api first case", "old api > second", True),
+                ("old api > first case", "old api > second", True),
+            ):
+                plan = lp.CanonicalPlan(
+                    1,
+                    "Replace old",
+                    (lp.PlanMilestone("M1", "Change", "Remove old"),),
+                    supersedes=tuple(
+                        lp.SupersedesSpec("M1", path, t, "Replaced") for t in (title, second, "old > api second")
+                    ),
+                )
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base, max_total_mutants=1)
+                self.assertEqual(valid, result.verdict.status == "PASS", result.verdict)
+
+    @unittest.skipUnless(shutil.which("node"), "requires node")
     def test_deleted_superseded_file_must_account_for_every_original_test(self) -> None:
         lp = _lp()
         with tempfile.TemporaryDirectory() as tmp:

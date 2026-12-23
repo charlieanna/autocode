@@ -1068,6 +1068,7 @@ def run_unified_proof(
             )
 
         proof_notes: list[str] = []
+        sup_specs = plan.proof_supersedes()
         if fw is not None:
             cand_raw = verify.run_suite(fw, fw.suite, replays.candidate, ev_dir, "candidate", timeout=timeout_seconds)
             # Both original-test replays must discover the same base suites. A
@@ -1155,6 +1156,29 @@ def run_unified_proof(
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
             eb_receipt = _to_command_receipt(eb_raw, original_fw.suite)
 
+            # Node reports nested titles with " > " while plans may display the full
+            # hierarchy with spaces. Resolve once before file replay and judgment.
+            reported = eb_receipt.results
+            if (
+                sup_specs
+                and original_fw.name == "node"
+                and eb_receipt.completed
+                and reported
+                and reported.complete
+                and not reported.aborted
+            ):
+                by_title: dict[tuple[str, str], list[str]] = {}
+                for test_id in (*reported.passed, *reported.failed, *reported.skipped):
+                    path, _, title = test_id.partition("::")
+                    by_title.setdefault((path, title.replace(" > ", " ")), []).append(title)
+                bound = list(sup_specs)
+                for index, entry in enumerate(sup_specs):
+                    titles = by_title.get((entry.file, entry.test), [])
+                    if len(titles) == 1 and titles[0] != entry.test:
+                        bound[index] = replace(entry, test=titles[0])
+                        proof_notes.append(f"Original Node test identity: {entry.file}::{titles[0]}")
+                sup_specs = tuple(bound)
+
             # The original runner can collect test modules outside conventional paths.
             # Only trust full module identities and definitions from the pinned source.
             base_suite = eb_receipt.results
@@ -1217,7 +1241,6 @@ def run_unified_proof(
             # superseded test, blocking the entire package from compiling in `candidate_with_base_tests`.
             # Stub ONLY the validated superseded test function body in the scratch replay so every
             # non-superseded original test still compiles and runs immutably (100% fail-closed!).
-            sup_specs = plan.proof_supersedes()
             if (
                 fw.name == "go"
                 and sup_specs
@@ -1500,7 +1523,7 @@ def run_unified_proof(
             base_with_candidate_tests_receipt=base_with_cand_receipt,
             effective_base_receipt=eb_receipt,
             candidate_with_base_tests_receipt=cand_with_base_receipt,
-            superseded=plan.proof_supersedes(),
+            superseded=sup_specs,
             guards=plan.proof_guards(),
             guard_command_receipts={cmd: pair for cmd, pair in guard_cmd_receipts.items() if cmd in guard_commands},
             acceptance_command_receipts={cmd: guard_cmd_receipts[cmd][1] for cmd in acceptance_commands},
