@@ -1643,6 +1643,47 @@ class AuditFindings6To9Tests(unittest.TestCase):
             tree = v.make_tree(repo, sha, root / "changed", dependencies_from=repo)
             self.assertFalse((tree / "pkg/built.py").exists())
 
+    def test_cargo_guard_uses_observed_target_and_exact_selector(self) -> None:
+        p = _proof()
+        convert = importlib.import_module("autocode.loop.controller")._to_command_receipt
+
+        def receipt(target="checks", outcome="ok"):
+            output = (
+                f"Running custom/other.rs (target/debug/deps/{target}-1a2b3c4d5e6f7a8b)\n"
+                f"test nested::same ... {outcome}\n"
+                "Running tests/checks.rs (target/debug/deps/unrelated-0a2b3c4d5e6f7a8b)\n"
+                "test nested::same ... ok\n"
+            )
+            return convert({"results": p.verify.parse_cargo_output(output), "exit_code": 0}, "cargo test")
+
+        base = receipt()
+        repeated = p.verify.parse_cargo_output(
+            "Running shared.rs (debug/deps/first-0a2b3c4d5e6f7a8b)\ntest same ... ok\n"
+            "Running shared.rs (debug/deps/second-0a2b3c4d5e6f7a8b)\ntest other ... ok\n"
+        )
+        self.assertFalse(repeated["cargo_targets"].get("shared.rs"))
+        for name, candidate, passes in (
+            ("checks::nested::same", base, True),
+            ("custom/other.rs::nested::same", base, True),
+            ("checks::same", base, False),
+            ("wrong::nested::same", base, False),
+            ("checks::nested::same", receipt("renamed"), False),
+            ("checks::nested::same", receipt(outcome="ignored"), False),
+            ("checks::nested::same", receipt(outcome="FAILED"), False),
+        ):
+            with self.subTest(name=name, candidate=candidate):
+                verdict = p.judge_proof(
+                    changes={"src/lib.rs": "modified"},
+                    candidate_receipt=candidate,
+                    effective_base_receipt=base,
+                    candidate_with_base_tests_receipt=candidate,
+                    guards=[p.GuardCriterion("keep", test_name=name)],
+                    guard_only=True,
+                )
+                self.assertEqual(passes, verdict.status == "PASS", verdict)
+                if passes:
+                    self.assertIn("custom/other.rs::nested::same", verdict.pass_to_pass)
+
     def test_cargo_keeps_target_headings_in_order_and_uses_selectable_names(self) -> None:
         proof = _proof()
         with tempfile.TemporaryDirectory() as tmp:

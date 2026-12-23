@@ -57,6 +57,17 @@ class SuiteResults:
     aborted: bool = False
     collection_diagnostics: Mapping[str, str] = field(default_factory=dict)
     failure_messages: Mapping[str, str] = field(default_factory=dict)
+    cargo_targets: Mapping[str, str] = field(default_factory=dict)
+
+    def guard_hits(self, name: str, ids: Sequence[str]) -> list[str]:
+        hits = _match_guard_test(name, ids)
+        if self.cargo_targets:
+            for tid in ids:
+                source, _, selector = tid.partition("::")
+                target = self.cargo_targets.get(source)
+                if target and name == f"{target}::{selector}" and tid not in hits:
+                    hits.append(tid)
+        return hits
 
 
 @dataclass(frozen=True, slots=True)
@@ -1654,11 +1665,11 @@ def judge_proof(
             if base_res is None or not base_res.complete or cand_res is None or not cand_res.complete:
                 unverified.append(f"guard {guard.criterion_id} ({guard.test_name}) lacks complete per-test results")
             else:
-                base_hits = _match_guard_test(guard.test_name, base_res.passed)
-                cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
-                if not base_hits or _match_guard_test(guard.test_name, (*base_res.failed, *base_res.skipped)):
+                base_hits = base_res.guard_hits(guard.test_name, base_res.passed)
+                cand_hits = cand_res.guard_hits(guard.test_name, cand_res.passed)
+                if not base_hits or base_res.guard_hits(guard.test_name, (*base_res.failed, *base_res.skipped)):
                     failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
-                elif not set(base_hits).issubset(cand_hits) or _match_guard_test(
+                elif not set(base_hits).issubset(cand_hits) or cand_res.guard_hits(
                     guard.test_name, (*cand_res.failed, *cand_res.skipped)
                 ):
                     failures.append(

@@ -254,6 +254,7 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
             aborted=bool(raw_res.get("aborted", False)),
             collection_diagnostics=diags,
             failure_messages=raw_res.get("failure_messages") or {},
+            cargo_targets=raw_res.get("cargo_targets") or {},
         )
     raw_exit = raw.get("exit_code")
     exit_code = int(raw_exit) if isinstance(raw_exit, int) and type(raw_exit) is not bool else None
