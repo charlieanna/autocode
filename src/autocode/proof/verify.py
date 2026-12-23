@@ -1506,10 +1506,16 @@ def run_suite(
     sidecar: Path | None = None
     npm_separator = " --" if command.startswith("npm test --silent") and " -- " not in command else ""
 
+    reporter_env = None
     if framework.name == "pytest":
         sidecar = ev_dir / f"{label}.junit.xml"
         if "--junitxml" not in command:
-            exec_cmd = f"{command} --junitxml={shlex.quote(str(sidecar))}"
+            exec_cmd = f"{command} -p autocode_subtests --junitxml={shlex.quote(str(sidecar))}"
+            reporter_env = {
+                "PYTHONPATH": os.pathsep.join(
+                    filter(None, (scrub_env(os.environ).get("PYTHONPATH"), str(REPORTERS_DIR)))
+                )
+            }
     elif framework.name == "go":
         if " -json" not in f" {command}":
             exec_cmd = command.replace("go test", "go test -json", 1)
@@ -1545,7 +1551,9 @@ def run_suite(
         sidecar.unlink(missing_ok=True)
 
     # Cargo writes target headings to stderr and their test results to stdout.
-    receipt = run_command(exec_cmd, root, log_path, timeout=timeout, merge_stderr=framework.name == "cargo")
+    receipt = run_command(
+        exec_cmd, root, log_path, timeout=timeout, env=reporter_env, merge_stderr=framework.name == "cargo"
+    )
     raw_output = log_path.read_text(encoding="utf-8", errors="replace")
 
     results: dict[str, Any] | None = None
