@@ -272,6 +272,20 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         raw = _plan_json(guards=[{"criterion_id": "G", "test_name": "handles a && b"}])
         self.assertIsNotNone(lp.parse_architect_output(raw, revision=1).plan)
 
+    def test_named_guard_admission_does_not_probe_project_python(self) -> None:
+        controller = importlib.import_module("autocode.loop.controller")
+        named = _plan_json(guards=[{"criterion_id": "keep", "test_name": "test_keep"}])
+        with tempfile.TemporaryDirectory() as tmp, patch("autocode.proof.verify._has_python_module") as probe:
+            root = Path(tmp)
+            project = root / "library"
+            (project / "tests").mkdir(parents=True)
+            (project / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+            (project / "tests/test_keep.py").write_text("def test_keep(): pass\n")
+            for workspace in (root, project):
+                outcome = controller._admit_architect_report(named, 1, workspace)
+                self.assertEqual("test_keep", outcome.plan.guards[0].test_name)
+            probe.assert_not_called()
+
     def test_malformed_architect_reports_repair_once_on_the_same_route(self) -> None:
         lp, pr = _lp(), _pr()
         valid = _plan_json(summary="Fix pagination and preserve the original tests.")
@@ -281,7 +295,12 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             valid + '\nCheckpoint: {"status":"ready"}',
         )
 
+        named = _plan_json(guards=[{"criterion_id": "keep", "test_name": "test_keep"}])
+        command = _plan_json(guards=[{"criterion_id": "keep", "command": "mvn -Dtest=KeepTest#test_keep test"}])
         for name, replies, expected, expected_reviews, cost_limit in (
+            ("maven", [named, command], "NEEDS_INPUT", 1, 1.0),
+            ("make", [named, named], "STOPPED", 0, 1.0),
+            ("opaque", [named, named], "STOPPED", 0, 1.0),
             ("outer_brace", [valid[:-1]], "NEEDS_INPUT", 1, 1.0),
             ("duplicate", [valid + "\n" + valid], "NEEDS_INPUT", 1, 1.0),
             ("conflict", [valid + "\n" + valid.replace("pagination", "sorting"), valid], "NEEDS_INPUT", 1, 1.0),
@@ -319,7 +338,12 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as workspace:
                 tmp = Path(workspace)
                 repo = tmp / "repo"
-                _make_git_repo(repo, {"calc.py": "answer = 1\n"})
+                fixtures = {
+                    "maven": {"pom.xml": "<project/>"},
+                    "make": {"Makefile": "test:\n\ttrue\n"},
+                    "opaque": {"package.json": '{"scripts":{"test":"custom-suite"}}'},
+                }
+                _make_git_repo(repo, fixtures.get(name, {"calc.py": "answer = 1\n"}))
                 reports = iter(replies)
                 reviews = iter(
                     [
@@ -370,6 +394,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertTrue(primary.calls[-1].report_repair)
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
+                    if name in fixtures:
+                        self.assertIn("cannot report individual results", primary.calls[-1].prompt)
+                        self.assertIn("test_keep", primary.calls[-1].prompt)
                     if name == "object_questions":
                         self.assertIn("Which behavior?", primary.calls[-1].prompt)
                         self.assertIn("preserve every option", primary.calls[-1].prompt)

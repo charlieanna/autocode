@@ -1679,6 +1679,18 @@ def _deserialize_repair_items(raw: str) -> list[str]:
     return [raw.strip()]
 
 
+def _admit_architect_report(text: str, revision: int, workspace: Path) -> ArchitectOutcome:
+    outcome = parse_architect_output(text, revision=revision)
+    if outcome.plan and (names := [g.test_name for g in outcome.plan.guards if g.test_name]):
+        framework = verify.detect_framework(workspace, static_only=True)
+        if framework and not framework.per_test:
+            raise PlanError(
+                f"{framework.name} cannot report individual results for named guards {names}. "
+                "Use command guards that run the same tests on both base and candidate. Keep every criterion."
+            )
+    return outcome
+
+
 class LoopController:
     """Durable 4-role, 4-state AutoCode controller with worker lease fencing & strict failover."""
 
@@ -1840,7 +1852,7 @@ class LoopController:
                     and not repairing_architect_report
                 ):
                     try:
-                        parse_architect_output(result.final_text, revision=1)
+                        _admit_architect_report(result.final_text, 1, ws)
                     except PlanError as error:
                         repairing_architect_report = True
                         self.store.append_event(
@@ -2110,7 +2122,7 @@ class LoopController:
                 if arch_res.exit_code != 0:
                     return self._stop(cur, "provider_error", f"Architect failed: {arch_res.error_message}")
             try:
-                arch_out: ArchitectOutcome = parse_architect_output(arch_res.final_text, revision=next_rev)
+                arch_out: ArchitectOutcome = _admit_architect_report(arch_res.final_text, next_rev, Path(cur.workspace))
             except PlanError as error:
                 return self._stop(cur, "provider_error", str(error))
 
@@ -2299,7 +2311,7 @@ class LoopController:
             if rev_arch_res.exit_code != 0:
                 return self._stop(cur, "provider_error", f"Architect revision failed: {rev_arch_res.error_message}")
             try:
-                revised_out = parse_architect_output(rev_arch_res.final_text, revision=rev_next)
+                revised_out = _admit_architect_report(rev_arch_res.final_text, rev_next, Path(cur.workspace))
             except PlanError as error:
                 return self._stop(cur, "provider_error", str(error))
             if revised_out.status == "needs_input" or revised_out.plan is None:
