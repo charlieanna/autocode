@@ -474,6 +474,38 @@ class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
             with self.subTest(override=override):
                 self.assertNotEqual("PASS", p.judge_proof(**(receipts | override)).status)
 
+    def test_pytest_keeps_skipped_and_failing_subtests_distinct(self) -> None:
+        if importlib.util.find_spec("_pytest") is None or importlib.util.find_spec("_pytest.subtests") is None:
+            self.skipTest("requires pytest with native subtests")
+        verify = _proof().verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root / "test_sample.py"
+            framework = verify.Framework("pytest", f"{shlex.quote(sys.executable)} -m pytest -q")
+            for fixed in (False, True):
+                module.write_text(
+                    "import unittest\n"
+                    "class Checks(unittest.TestCase):\n"
+                    "    def test_values(self):\n"
+                    "        for n in (1, 2, 3):\n"
+                    "            with self.subTest():\n"
+                    "                if n == 2: self.skipTest('optional')\n"
+                    f"                self.assertTrue({fixed} or n == 1)\n"
+                )
+                receipt = verify.run_suite(framework, framework.suite, root, root / "results", str(fixed))
+                self.assertEqual(int(not fixed), receipt["exit_code"], receipt["tail"])
+                result = receipt["results"]
+                self.assertEqual(1, len(result["skipped"]))
+                if not fixed:
+                    self.assertEqual(1, len(result["failed"]))
+                    failed = result["failed"][0]
+                    skipped = result["skipped"][0]
+                    self.assertNotEqual(skipped, failed)
+                else:
+                    self.assertIn(failed, result["passed"])
+                    self.assertEqual([skipped], result["skipped"])
+                    self.assertNotIn(skipped, result["passed"])
+
     def test_junit_failure_message_keeps_assertion_values_without_pytest_object_reprs(self) -> None:
         verify = importlib.import_module("autocode.proof.verify")
         with tempfile.TemporaryDirectory() as tmp:
