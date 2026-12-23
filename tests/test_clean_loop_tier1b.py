@@ -2912,6 +2912,12 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         v0 = lp.build_verifier_prompt("Fix bug", plan, diff_sum, verdict, repair_round=0)
         self.assertIn("each blocking claim", v0)
         self.assertIn("permitted interpretation", v0)
+        for prompt in (bld_prompt, bare_prompt, v0):
+            with self.subTest(role=prompt[:60]):
+                self.assertIn("missing guarantee", prompt)
+                self.assertIn("choice of remedy", prompt)
+                self.assertIn("hypothetical policy", prompt)
+        self.assertIn("advisories and questions", v0)
         self.assertIn("runtime_depends_on", lp.build_verifier_prompt(task, plan, diff_sum, verdict))
         self.assertIn("pre-existing codebase limitations outside the approved plan", v0)
         self.assertIn("analogous", v0)

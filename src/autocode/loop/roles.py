@@ -494,6 +494,16 @@ def build_plan_reviewer_prompt(
     return "\n\n".join(parts) + "\n"
 
 
+_REVIEW_SEVERITY = (
+    "For review deliverables, apply the requested severity rules. Distinguish a missing guarantee from "
+    "the choice of remedy. If a documented transition can violate a required invariant and the design "
+    "provides no safeguard, the gap blocks approval even when the owner must choose how to fix it. "
+    "Show the counterexample and check for protections in the source and subsequent answers. "
+    "If the failure depends solely on a hypothetical policy or unstated preference, raise a question "
+    "or advisory instead."
+)
+
+
 def build_builder_prompt(
     task: str,
     plan: CanonicalPlan,
@@ -510,11 +520,8 @@ def build_builder_prompt(
         "the diff. AutoCode runs the full suite and approved checks independently. Limit logs to relevant failures. "
         "Never skip a regression test when the required behavior is missing. No separate JSON self-report is required.",
         f"TASK:\n{_task_context(task)}",
-        "For review deliverables, cross-check each concern against the source and any answers. "
-        "Keep distinct issues separate. Cite a concrete failure or unmet requirement for each blocker. "
-        "Treat unstated preferences as advisory. For every blocker give a counterexample using only "
-        "documented inputs and transitions. If the failure requires an unspecified policy, label that "
-        "uncertainty advisory or ask a question unless a decision is explicitly required before approval.",
+        _REVIEW_SEVERITY
+        + " Keep distinct issues separate. Cite a concrete failure or unmet requirement for each blocker.",
         f"APPROVED PLAN SUMMARY:\n{plan.summary}",
     ]
     if plan.constraints:
@@ -703,11 +710,9 @@ def build_verifier_prompt(
         "  contract, security, or test-coverage defects.\n"
         "- Check machine-readable artifacts against the consuming contract, including reserved fields. "
         "Passing candidate-authored checks alone cannot establish compatibility.\n"
-        "- For review deliverables trace each blocking claim to an explicit requirement or concrete failure. "
-        "Check the original source and subsequent answers for resolutions. Try to refute each blocker with a "
-        "permitted interpretation of unspecified behavior. Reject a report that treats a possible "
-        "implementation choice as inevitable without evidence. Block invented requirements "
-        "and findings contradicted by the evidence. Separate unresolved questions from proven defects.\n"
+        f"- {_REVIEW_SEVERITY} Audit advisories and questions for overlooked blockers as well as "
+        "each blocking claim for invented requirements. Reject a report that downgrades a proven defect "
+        "because a fix is undecided, or treats one permitted interpretation as inevitable.\n"
         "- Grade strictly against the task, approved plan and declared types: reserve severity='blocking' for\n"
         "  concrete correctness, contract, security, data-loss, or missing acceptance-criterion failures under realistic\n"
         "  typed inputs. WAIVE (with exact (gap_id, blob_sha256, reason)) surviving mutants or uncovered hunks that only\n"
