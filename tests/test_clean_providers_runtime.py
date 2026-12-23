@@ -325,6 +325,7 @@ class SixConcreteBackendAdaptersTests(unittest.TestCase):
     """End-to-end subprocess proof of all 6 approved CLI adapters + Tier 1A failover integration."""
 
     def test_agy_retries_transient_catalog_timeout_without_treating_it_as_signout(self) -> None:
+        from dataclasses import replace
         from unittest.mock import patch
 
         p = _prov()
@@ -340,6 +341,25 @@ class SixConcreteBackendAdaptersTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 agy.available_models()
             self.assertEqual(2, probe.call_count)
+
+        for role in ("plan_reviewer", "verifier", "builder"):
+            req = p.RunRequest(
+                role=role,
+                route=p.RouteSpec("agy", "claude-opus-5-5", reasoning_effort="high"),
+                workspace=self.ws,
+                prompt="review",
+                readonly=role != "builder",
+            )
+            with self.subTest(role=role), patch.object(agy, "_run_probe", side_effect=[timeout, timeout]) as probe:
+                result = agy.run(req)
+                self.assertTrue(result.timed_out)
+                self.assertFalse(result.auth_failed)
+                self.assertNotEqual(0, result.exit_code)
+                self.assertIn("agy models", result.error_message)
+                self.assertEqual(2, probe.call_count)
+            with patch.object(agy, "_run_probe", return_value=good):
+                with self.assertRaisesRegex(RuntimeError, "does not serve"):
+                    agy.run(replace(req, route=p.RouteSpec("agy", "unlisted")))
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="autocode-b1-adapters-")
