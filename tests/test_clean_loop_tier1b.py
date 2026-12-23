@@ -220,7 +220,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         outcome = roles.parse_architect_output(json.dumps(report), revision=1)
         self.assertEqual(("Which input?",), outcome.questions)
         self.assertIsNone(outcome.plan)
-        for invalid in ({"status": "ready"}, {"questions": [{"question": "Which input?"}]}):
+        for invalid in ({"status": "ready"}, {"questions": [{"question": "Which input?", "answer": "assumed"}]}):
             with self.assertRaises(roles.PlanError):
                 roles.parse_architect_output(json.dumps({**report, **invalid}), revision=1)
         self.assertIn('"questions":["Which', roles.build_architect_prompt("Clarify inputs"))
@@ -394,6 +394,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertTrue(primary.calls[-1].report_repair)
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
+                    if name == "draft":
+                        self.assertIn("compact plan now", primary.calls[-1].prompt)
                     if name in fixtures:
                         self.assertIn("cannot report individual results", primary.calls[-1].prompt)
                         self.assertIn("test_keep", primary.calls[-1].prompt)
@@ -2763,6 +2765,18 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         outcome = roles.parse_architect_output(json.dumps(data), revision=1)
         self.assertEqual(("Which mode?\n- fast\n- safe", "When?"), outcome.questions)
         self.assertIsNone(outcome.plan)
+        rich = {
+            "id": "Q1",
+            "question": "Which mode?",
+            "options": [{"label": "Safe", "description": "Slow"}, {"label": "Fast", "description": "Quick"}],
+        }
+        for item in ({"question": "When?"}, rich):
+            outcome = roles.parse_architect_output(json.dumps({**data, "questions": [item]}), revision=1)
+            self.assertIsNone(outcome.plan)
+            self.assertIn(item["question"], outcome.questions[0])
+            if item is rich:
+                for value in ("Safe", "Slow", "Fast", "Quick", "Q1"):
+                    self.assertIn(value, outcome.questions[0])
         for extra in ({"default": "safe"}, {"options": [None]}, {"question": ""}):
             with self.assertRaises(roles.PlanError):
                 roles.parse_architect_output(json.dumps({**data, "questions": [question | extra]}), revision=1)
@@ -2794,6 +2808,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("runtime_depends_on", prompt)
             self.assertIn("PORT", prompt)
         self.assertIn(request, architect)
+        for prompt in (architect, lp.build_plan_reviewer_prompt(request, plan, round_number=1)):
+            self.assertIn("existing test", prompt)
+            self.assertIn("on the unchanged checkout", prompt)
+            self.assertIn("new test names", prompt)
+        self.assertIn("counterexample", lp.build_builder_prompt(request, plan, plan.milestones[0]))
         self.assertIn("original test files", architect)
         builder = lp.build_builder_prompt(request, plan, plan.milestones[0])
         self.assertIn("focused tests", builder)
@@ -2892,6 +2911,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         )
         v0 = lp.build_verifier_prompt("Fix bug", plan, diff_sum, verdict, repair_round=0)
         self.assertIn("each blocking claim", v0)
+        self.assertIn("permitted interpretation", v0)
         self.assertIn("runtime_depends_on", lp.build_verifier_prompt(task, plan, diff_sum, verdict))
         self.assertIn("pre-existing codebase limitations outside the approved plan", v0)
         self.assertIn("analogous", v0)
@@ -3048,6 +3068,37 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             updated = (tree / "a_test.go").read_text(encoding="utf-8")
             self.assertIn('_ "strings"', updated)
             self.assertNotIn('str "strings"', updated)
+
+    def test_transient_agy_checker_failure_is_bounded_and_charged(self) -> None:
+        lp, pr = _lp(), _pr()
+        missing = pr.RunResult(exit_code=1, error_message="NOT_FOUND (code 404): Requested entity was not found.")
+        ok = pr.RunResult(exit_code=0, final_text='{"approved":true,"summary":"OK","concerns":[]}')
+        for replies, expected in (
+            ([missing, ok], "NEEDS_INPUT"),
+            ([missing, missing], "STOPPED"),
+            ([pr.RunResult(exit_code=1, error_message="unknown model")], "STOPPED"),
+        ):
+            with self.subTest(expected=expected, calls=len(replies)), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                _make_git_repo(tmp / "repo", {"app.py": "value = 1\n"})
+                reg = pr.BackendRegistry()
+                reg.register(
+                    _ScriptedBackend("kilocode", handler=lambda _: pr.RunResult(exit_code=0, final_text=_plan_json()))
+                )
+                responses = iter(replies)
+                reviewer = _ScriptedBackend("agy", handler=lambda _: next(responses))
+                reg.register(reviewer)
+                cfg = lp.LoopConfig(
+                    primary_route=pr.RouteSpec("kilocode", "zai-coding-plan/glm-5.4", "high"),
+                    verifier_route=pr.RouteSpec("agy", "claude-opus-5-5", "high"),
+                    which=lambda exe: f"/usr/bin/{exe}",
+                )
+                ctrl = lp.LoopController(run_dir=tmp / "run", registry=reg, config=cfg)
+                state = ctrl.start(project_root=tmp / "repo", task="Fix pagination", mode="plan_only")
+                self.assertEqual(expected, state.status, state.stop_detail)
+                self.assertEqual(len(replies), len(reviewer.calls))
+                self.assertEqual(len(replies), state.plan_review_calls)
+                self.assertEqual(len(replies), state.usage_by_role["plan_reviewer"].calls)
 
     def test_issue_4612_plan_reviewer_timeout_retries_count_toward_hard_cap(self) -> None:
         """#4612-9: Injecting a timeout before blocking review must never launch more than MAX_PLAN_REVIEW_CALLS times."""

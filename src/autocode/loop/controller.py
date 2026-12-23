@@ -127,6 +127,7 @@ from .roles import (
     PLAN_REVIEWER_SCHEMA,
     VERIFIER_SCHEMA,
     ArchitectOutcome,
+    MalformedRoleJSON,
     VerifierOutcome,
     build_architect_prompt,
     build_builder_prompt,
@@ -1741,7 +1742,7 @@ class LoopController:
         spent_set = set(cur_state.spent_backends)
         dead_accounts: set[str] = set(cur_state.dead_accounts)
         repairing_architect_report = False
-        retried_timeout = False
+        retried_provider = False
 
         while True:
             # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
@@ -1830,19 +1831,27 @@ class LoopController:
                 )
                 return cur_state, active_route, replace(result, timed_out_with_edits=True)
 
-            if result.timed_out and not retried_timeout:
+            transient_checker = (
+                active_route.backend == "agy"
+                and role in ("plan_reviewer", "verifier")
+                and result.exit_code != 0
+                and not (result.auth_failed or result.quota_exceeded or result.input_tokens or result.output_tokens)
+                and result.error_message.strip() == "NOT_FOUND (code 404): Requested entity was not found."
+            )
+            if (result.timed_out or transient_checker) and not retried_provider:
+                retry_event = "provider_timeout_retry" if result.timed_out else "agy_not_found_retry"
                 if role == "plan_reviewer":
                     if cur_state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS:
                         return cur_state, active_route, result
                     next_calls = cur_state.plan_review_calls + 1
                     cur_state = self.store.save(
                         _with_state(cur_state, plan_review_calls=next_calls),
-                        event="provider_timeout_retry",
+                        event=retry_event,
                         detail={"role": role, "attempt_id": attempt_id, "plan_review_calls": next_calls},
                     )
                 else:
-                    self.store.append_event("provider_timeout_retry", {"role": role, "attempt_id": attempt_id})
-                retried_timeout = True
+                    self.store.append_event(retry_event, {"role": role, "attempt_id": attempt_id})
+                retried_provider = True
                 continue
 
             if not (result.quota_exceeded or result.auth_failed):
@@ -1859,12 +1868,14 @@ class LoopController:
                             "architect_report_repair",
                             {"report": report_name, "attempt_id": attempt_id, "reason": str(error)},
                         )
-                        if result.missing_report:
+                        if result.missing_report or isinstance(error, MalformedRoleJSON):
                             # A tool-free retry cannot repeat the inspection phase. Keep the entire
                             # task, answers, prior plan and review concerns before the instruction block.
                             prompt = prompt.rpartition("\n\nINSTRUCTIONS:\n")[0] + (
                                 "\nDraft a compact plan now. Reuse unchanged fields on revision. "
                                 "Use one milestone per independent deliverable. Keep descriptions to one sentence. "
+                                "Target 600 words total. Reference examples in the brief by name. Leave long "
+                                "behavior probes to the regression tests. Never invent a named test or shell output. "
                                 "Use short check: run commands for explicit examples and pass-to-pass guards for "
                                 "scope. No implementation or long scripts. Use guard_only for unchanged behavior, "
                                 "require regression tests for behavior changes. Preserve any supersedes. "
