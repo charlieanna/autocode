@@ -643,6 +643,10 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
     return _unwrap_fenced_json(final_text), stream_error
 
 
+class _CatalogTimeout(RuntimeError):
+    """Discovery timed out before the model was launched."""
+
+
 class CLIBackendBase:
     """Shared base implementation for concrete CLI provider backends."""
 
@@ -786,7 +790,11 @@ class CLIBackendBase:
         self.check_forbidden_env(request.workspace)
         if request.report_path is not None:
             check_safe_report_path(request.workspace, request.report_path)
-        self.check_route(request.role, request.route, request.workspace)
+        try:
+            self.check_route(request.role, request.route, request.workspace)
+        except _CatalogTimeout as error:
+            # Share the stage's bounded timeout retry and review budget.
+            return RunResult(exit_code=1, timed_out=True, error_message=str(error))
         # Remove any stale report from an earlier attempt before launching so a silent 0-exit
         # turn can NEVER recycle an earlier run's approval payload (audit finding B2-26).
         if request.report_path is not None and request.report_path.is_file():
@@ -1218,7 +1226,7 @@ class AgyBackend(CLIBackendBase):
         if receipt.timed_out or "timed out waiting for" in receipt.stderr.lower():
             receipt = self._run_probe(["models"], workspace=workspace, timeout=2 * self._probe_timeout)
         if receipt.timed_out or "timed out waiting for" in receipt.stderr.lower():
-            raise RuntimeError("Antigravity CLI (`agy models`) timed out twice")
+            raise _CatalogTimeout("Antigravity CLI (`agy models`) timed out twice")
         if receipt.exit_code != 0:
             raise BackendUnavailableError("Antigravity CLI (`agy models`) failed")
         return self._parse_models_output(receipt.stdout)
