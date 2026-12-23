@@ -251,6 +251,7 @@ def classify_diff(
     changes: Mapping[str, str],
     *,
     roots: frozenset[str] = frozenset(),
+    known_test_files: frozenset[str] = frozenset(),
 ) -> DiffClassification:
     """Classify changed files into ``empty``, ``docs_only``, ``mixed``, or ``code``."""
     if not changes:
@@ -264,7 +265,7 @@ def classify_diff(
             doc_files.append(path)
         else:
             code_files.append(path)
-            if is_test_path(path, roots):
+            if path in known_test_files or is_test_path(path, roots):
                 test_files.append(path)
             else:
                 product_files.append(path)

@@ -440,6 +440,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertTrue(primary.calls[1].prompt.startswith("REPORT REPAIR"))
                     self.assertNotIn("Use file search", primary.calls[1].prompt)
                     self.assertIn("Fix pagination", primary.calls[1].prompt)
+                    self.assertIn("compact plan now", primary.calls[1].prompt)
+                    self.assertLess(len(primary.calls[1].prompt), len(primary.calls[0].prompt))
 
     def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
         lp, pr = _lp(), _pr()
@@ -2687,6 +2689,17 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             res_broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base_sha, max_mutants_per_file=1)
             self.assertNotEqual("PASS", res_broken.verdict.status)
 
+    def test_structured_questions_preserve_choices_without_approving(self) -> None:
+        roles = importlib.import_module("autocode.loop.roles")
+        question = {"question": "Which mode?", "options": ["fast", "safe"]}
+        data = {"status": "needs_input", "questions": [question, "When?"]}
+        outcome = roles.parse_architect_output(json.dumps(data), revision=1)
+        self.assertEqual(("Which mode?\n- fast\n- safe", "When?"), outcome.questions)
+        self.assertIsNone(outcome.plan)
+        for extra in ({"default": "safe"}, {"options": [None]}, {"question": ""}):
+            with self.assertRaises(roles.PlanError):
+                roles.parse_architect_output(json.dumps({**data, "questions": [question | extra]}), revision=1)
+
     def test_prompts_guard_against_preexisting_baseline_limitations_and_repair_spirals(self) -> None:
         lp = _lp()
         pf = importlib.import_module("autocode.proof")
@@ -2714,6 +2727,22 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("runtime_depends_on", prompt)
             self.assertIn("PORT", prompt)
         self.assertIn(request, architect)
+        self.assertIn("original test files", architect)
+        builder = lp.build_builder_prompt(request, plan, plan.milestones[0])
+        self.assertIn("focused tests", builder)
+        self.assertIn("on disk", builder)
+        repaired = lp.build_builder_prompt(
+            request,
+            plan,
+            plan.milestones[0],
+            repair_feedback=("no changed files found against effective base",),
+            all_milestones=(
+                lp.PlanMilestone("M", "Report", "Save it to result.txt", acceptance_criteria=("Check text",)),
+            ),
+        )
+        self.assertIn("Save it to result.txt", repaired)
+        self.assertIn("Check text", repaired)
+        self.assertIn("No edits reached", repaired)
         self.assertIn("Only the Builder", architect)
         self.assertIn("Never ask for tools, permissions", architect)
         self.assertIn("without requiring answers first", architect)

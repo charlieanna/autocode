@@ -1228,7 +1228,7 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertFalse(res_a401.quota_exceeded)
         self.assertTrue(res_a401.auth_failed)
 
-    def test_architect_uses_a_bounded_readonly_agent_without_changing_other_roles(self) -> None:
+    def test_bounded_gateway_agents_preserve_routes_and_permissions(self) -> None:
         p = _PROVIDERS
         for cls, key in ((p.KiloBackend, "KILO_CONFIG_CONTENT"), (p.OpenCodeBackend, "OPENCODE_CONFIG_CONTENT")):
             saved = {"agent": {"custom": {"steps": 2}}, "theme": "system"}
@@ -1242,6 +1242,12 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
                     self.assertEqual(route.model, argv[argv.index("--model") + 1])
                     self.assertEqual("high", argv[argv.index("--variant") + 1])
                     self.assertEqual(saved["agent"]["custom"], config["agent"]["custom"])
+                    if role == "builder":
+                        agent = config["agent"][argv[argv.index("--agent") + 1]]
+                        self.assertEqual(config["permission"], agent["permission"])
+                        self.assertEqual(20, agent["steps"])
+                        self.assertIn("write", agent["prompt"])
+                        continue
                     if role != "architect":
                         self.assertNotIn("--agent", argv)
                         self.assertEqual(saved["agent"], config["agent"])

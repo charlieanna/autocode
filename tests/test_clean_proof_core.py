@@ -441,6 +441,124 @@ class Tier1AEffectiveBaseAndSupersedesTests(unittest.TestCase):
 class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
     """Tier 1A #3: docs-only, guard: pass-to-pass refactors, mixed RFC+code, supersedes validation, gap_id."""
 
+    def test_stable_baseline_requires_crossed_replays_and_new_red_to_green(self) -> None:
+        p = _proof()
+        old, keep, new = "test_env::test_old", "test_api::test_keep", "test_api::test_new"
+
+        def red(failed=(old,), passed=(keep,), **kwargs):
+            kwargs.setdefault("failure_messages", {old: "bad environment"})
+            return p.CommandReceipt("pytest", 1, results=p.SuiteResults(failed=failed, passed=passed, **kwargs))
+
+        receipts = dict(
+            changes={"app.py": "modified", "tests/test_api.py": "modified"},
+            effective_base_receipt=red(),
+            candidate_with_base_tests_receipt=red(),
+            base_with_candidate_tests_receipt=red((old, new)),
+            candidate_receipt=red(passed=(keep, new)),
+        )
+        verdict = p.judge_proof(**receipts)
+        self.assertEqual("PASS", verdict.status, verdict)
+        self.assertEqual((new,), verdict.fail_to_pass)
+        for override in (
+            dict(candidate_receipt=red((old, "extra"), (keep, new))),
+            dict(candidate_receipt=red(passed=(new,))),
+            dict(candidate_receipt=red(passed=(keep, new), aborted=True)),
+            dict(candidate_with_base_tests_receipt=None),
+            dict(effective_base_receipt=red(failure_messages={})),
+            dict(candidate_receipt=red(passed=(keep, new), failure_messages={old: "new assertion"})),
+            dict(candidate_with_base_tests_receipt=red(complete=False)),
+            dict(base_with_candidate_tests_receipt=red((new,))),
+            dict(base_with_candidate_tests_receipt=red(passed=(keep, new))),
+            dict(effective_base_receipt=red(collection_errors=("broken",))),
+        ):
+            with self.subTest(override=override):
+                self.assertNotEqual("PASS", p.judge_proof(**(receipts | override)).status)
+
+    def test_junit_failure_message_keeps_assertion_values_without_pytest_object_reprs(self) -> None:
+        verify = importlib.import_module("autocode.proof.verify")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "suite.xml"
+            path.write_text(
+                '<testsuite><testcase name="old"><failure message="assert 0xf != 3&#10; +  where 3 = &lt;A object at 0x1aF&gt;.n"/></testcase>'
+                '<testcase name="time"><failure message="assert 3 == 0&#10; +  where 3 = &lt;Result duration=0.01s&gt;.ret"/></testcase>'
+                '<testcase name="detail"><failure message="different&#10;actual: 0.02s"/></testcase>'
+                '<testcase name="unknown"><failure/></testcase></testsuite>'
+            )
+            self.assertEqual(
+                {"old": "assert 0xf != 3", "time": "assert 3 == 0", "detail": "different\nactual: 0.02s"},
+                verify.parse_junit_xml(path)["failure_messages"],
+            )
+
+    def test_original_runner_identifies_nonstandard_test_modules_for_both_replays(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        for module in ("checks/arithmetic.py", "specimens/nested/examples.py"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "observed"
+                original = "from maths import double\ndef test_zero(): assert double(0) == 0\n"
+                if module.startswith("specimens/"):
+                    original = (
+                        "from maths import double\nclass TestValue:\n    def test_zero(self): assert double(0) == 0\n"
+                    )
+                unrelated = "other/" + Path(module).name
+                base = _make_git_repo(
+                    repo,
+                    {
+                        "pytest.ini": f"[pytest]\npython_files = {module}\n",
+                        "maths.py": "def double(n): return n\n",
+                        module: original,
+                        unrelated: original,
+                    },
+                )
+                (repo / "maths.py").write_text("def double(n): return n * 2\n")
+                (repo / unrelated).write_text(original + "# Same basename only\n")
+                (repo / module).write_text(original + "def test_four(): assert double(4) == 8\n")
+                plan = lp.CanonicalPlan(
+                    revision=1, summary="Double", milestones=(lp.PlanMilestone("M1", "Fix", "Double"),)
+                )
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("PASS", result.verdict.status, result.verdict)
+                self.assertTrue(any("test_four" in t for t in result.verdict.fail_to_pass))
+                self.assertTrue(any(module in note for note in result.verdict.notes))
+                self.assertFalse(any(unrelated in note for note in result.verdict.notes))
+
+    def test_stable_baseline_still_runs_product_mutations(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "red"
+            base = _make_git_repo(
+                repo,
+                {
+                    "pytest.ini": "[pytest]\n",
+                    "maths.py": "def double(n): return n\n",
+                    "tests/__init__.py": "",
+                    "tests/test_env.py": "import unittest\nclass Env(unittest.TestCase):\n    def test_env(self): self.fail()\n",
+                },
+            )
+            (repo / "maths.py").write_text("def double(n): return n * 2\n")
+            (repo / "tests/test_double.py").write_text(
+                "import unittest, maths\nclass Maths(unittest.TestCase):\n    def test_double(self): self.assertEqual(maths.double(4), 8)\n"
+            )
+            plan = lp.CanonicalPlan(revision=1, summary="Double", milestones=(lp.PlanMilestone("M1", "Fix", "Double"),))
+            result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertEqual("PASS", result.verdict.status, result.verdict)
+            self.assertGreater(result.verdict.gap_map.killed_count, 0)
+            if importlib.util.find_spec("coverage"):
+                self.assertEqual("ok", result.coverage_status)
+                from unittest.mock import patch
+
+                verify = importlib.import_module("autocode.proof.verify")
+                run = verify.run_suite
+
+                def changed_failure(framework, command, tree, evidence_dir, label, **kwargs):
+                    receipt = run(framework, command, tree, evidence_dir, label, **kwargs)
+                    if label == "run":
+                        receipt["results"]["failure_messages"].clear()
+                    return receipt
+
+                with patch.object(verify, "run_suite", changed_failure):
+                    changed = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("failed", changed.coverage_status)
+
     def test_group_guard_requires_all_members(self) -> None:
         p = _proof()
         first, second = "tests.test_api::test_first", "tests.test_api::test_second"

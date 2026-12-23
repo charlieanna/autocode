@@ -53,7 +53,8 @@ from autocode.proof import (
     verify,
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
-from autocode.proof.classify import LANGUAGES
+from autocode.proof.classify import LANGUAGES, declared_test_names, strip_test_parameters
+from autocode.proof.judgment import stable_baseline_failures
 from autocode.providers import (
     AgyBackend,
     BackendRegistry,
@@ -251,6 +252,7 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
             complete=bool(raw_res.get("complete", False)),
             aborted=bool(raw_res.get("aborted", False)),
             collection_diagnostics=diags,
+            failure_messages=raw_res.get("failure_messages") or {},
         )
     raw_exit = raw.get("exit_code")
     exit_code = int(raw_exit) if isinstance(raw_exit, int) and type(raw_exit) is not bool else None
@@ -1153,6 +1155,50 @@ def run_unified_proof(
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
             eb_receipt = _to_command_receipt(eb_raw, original_fw.suite)
 
+            # The original runner can collect test modules outside conventional paths.
+            # Only trust full module identities and definitions from the pinned source.
+            base_suite = eb_receipt.results
+            if (
+                original_fw.name == "pytest"
+                and eb_receipt.completed
+                and base_suite
+                and base_suite.complete
+                and not base_suite.aborted
+            ):
+                ids = [
+                    strip_test_parameters(t).partition("::")
+                    for t in (*base_suite.passed, *base_suite.failed, *base_suite.skipped)
+                ]
+                for rel in diff_cls.product_files:
+                    if not rel.endswith(".py") or changes[rel] != "modified" or rel not in candidate_blobs:
+                        continue
+                    module = rel[:-3].replace("/", ".")
+                    source = effective_base.files[rel].decode(errors="replace")
+                    names = declared_test_names(rel, source)
+                    if not names or not any(
+                        name in names
+                        and (
+                            owner == module
+                            or (owner.rpartition(".")[0] == module and f"class {owner.rpartition('.')[2]}" in source)
+                        )
+                        for owner, _, name in ids
+                    ):
+                        continue
+                    # These two fresh scratch copies still contain the opposite bytes.
+                    original_file = replays.base_with_candidate_tests / rel
+                    edited_file = replays.candidate_with_base_tests / rel
+                    if original_file.resolve() != original_file or edited_file.resolve() != edited_file:
+                        continue
+                    swap = work_scratch / f"swap-{attempt_id}"
+                    original_file.replace(swap)
+                    edited_file.replace(original_file)
+                    swap.replace(edited_file)
+                    proof_notes.append(f"Original pytest run identified test module {rel} for both crossed replays.")
+                    effective_base = replace(effective_base, test_files=effective_base.test_files | {rel})
+                diff_cls = classify_diff(
+                    changes, roots=effective_base.roots, known_test_files=effective_base.test_files
+                )
+
             if diff_cls.kind == "docs_only":
                 # On docs-only diffs no test files changed, so candidate and candidate_with_base_tests are identical.
                 cand_with_base_receipt = cand_receipt
@@ -1279,7 +1325,19 @@ def run_unified_proof(
                 base_with_cand_receipt = _to_command_receipt(bc_raw, fw.suite)
 
             # Diff coverage & bounded changed-line mutation strictly on product files (never mutate test files!).
-            if cand_receipt.completed and cand_receipt.exit_code == 0 and diff_cls.product_files:
+            if (
+                diff_cls.product_files
+                and cand_receipt.completed
+                and (
+                    cand_receipt.exit_code == 0
+                    or (
+                        not plan.guard_only
+                        and stable_baseline_failures(
+                            eb_receipt, cand_with_base_receipt, base_with_cand_receipt, cand_receipt
+                        )
+                    )
+                )
+            ):
                 file_hunks = [
                     item
                     for item in diff_coverage.hunks(diff_summary.unified_diff)
@@ -1294,10 +1352,23 @@ def run_unified_proof(
                 elif cov_spec is None:
                     coverage_status = "unsupported"
                 else:
-                    cov_run = verify.run_command(
-                        cov_spec["command"], replays.candidate, cov_dir / "run.log", timeout=timeout_seconds
-                    )
-                    if cov_run.get("exit_code") != 0:
+                    if cand_receipt.exit_code != 0:
+                        # Coverage on a red baseline must reproduce the exact candidate suite.
+                        raw = verify.run_suite(
+                            fw, cov_spec["command"], replays.candidate, cov_dir, "run", timeout=timeout_seconds
+                        )
+                        instrumented = _to_command_receipt(raw, cov_spec["command"])
+                        coverage_ok = (
+                            instrumented.completed
+                            and instrumented.exit_code == cand_receipt.exit_code
+                            and instrumented.results == cand_receipt.results
+                        )
+                    else:
+                        cov_run = verify.run_command(
+                            cov_spec["command"], replays.candidate, cov_dir / "run.log", timeout=timeout_seconds
+                        )
+                        coverage_ok = cov_run.get("exit_code") == 0
+                    if not coverage_ok:
                         coverage_status = "failed"
                     else:
                         finalize_ok = True
@@ -1437,6 +1508,7 @@ def run_unified_proof(
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,
             effective_base_paths=effective_base.files.keys(),
+            observed_test_files=effective_base.test_files,
             mutants=mutants,
             uncovered_hunks=uncovered_hunks,
             candidate_blobs=candidate_blobs,
@@ -1752,6 +1824,17 @@ class LoopController:
                             "architect_report_repair",
                             {"report": report_name, "attempt_id": attempt_id, "reason": str(error)},
                         )
+                        if result.missing_report:
+                            # A tool-free retry cannot repeat the inspection phase. Keep the entire
+                            # task, answers, prior plan and review concerns before the instruction block.
+                            prompt = prompt.rpartition("\n\nINSTRUCTIONS:\n")[0] + (
+                                "\nDraft a compact plan now. Reuse unchanged fields on revision. "
+                                "Use one milestone per independent deliverable. Keep descriptions to one sentence. "
+                                "Use short check: run commands for explicit examples and pass-to-pass guards for "
+                                "scope. No implementation or long scripts. Use guard_only for unchanged behavior, "
+                                "require regression tests for behavior changes. Preserve any supersedes. "
+                                "For unresolved requirements return needs_input with plain string questions."
+                            )
                         prompt = (
                             "REPORT REPAIR: Return one JSON object without tools.\n"
                             f"The previous plan report was rejected. {error}\n"
