@@ -13,6 +13,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+- **Negative `--context-soft-tokens` and `--rotate-after-input-tokens` are refused** like every other numeric
+  limit, instead of being saved: a negative rotation threshold read as already reached on every check, so
+  sessions rotated constantly, and a negative soft budget read as always over budget.
 
 ### Changed
 
