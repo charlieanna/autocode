@@ -130,10 +130,16 @@ class ActivityRuntimeTests(unittest.TestCase):
         self.assertEqual(90, configured["limits"]["idle_timeout_seconds"])
         self.assertEqual(0, configured["limits"]["tool_timeout_seconds"])
 
-    def test_cli_rejects_negative_activity_limits_before_touching_state(self):
+    def test_cli_rejects_negative_numeric_limits_before_touching_state(self):
         support.atomic_json(self.run / "state.json", self.state)
         original = (self.run / "state.json").read_bytes()
-        for flag in ("--max-stage-seconds", "--max-idle-seconds", "--max-tool-seconds"):
+        for flag in (
+            "--max-stage-seconds",
+            "--max-idle-seconds",
+            "--max-tool-seconds",
+            "--context-soft-tokens",
+            "--rotate-after-input-tokens",
+        ):
             with self.subTest(flag=flag):
                 error = io.StringIO()
                 with (
