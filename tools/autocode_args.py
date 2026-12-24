@@ -902,6 +902,8 @@ def parse(unit, argv, default_models):
         "max_milestone_replans",
         "max_milestone_stalled_reviews",
         "max_findings_per_task",
+        "context_soft_tokens",
+        "rotate_after_input_tokens",
     ):
         if getattr(args, flag) is not None and getattr(args, flag) < 0:
             parser.error(f"--{flag.replace('_', '-')} must be nonnegative")
