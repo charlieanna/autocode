@@ -3090,6 +3090,10 @@ class LoopController:
                 loaded_patch = _load_persisted_base_patch(
                     self.run_dir, cur.base_patch_sha256, override_patch=base_patch
                 )
+                # Persist the single recovered Builder handoff in run_resumed.
+                # A later Verifier interruption must resume proof, not rebuild.
+                if effective_skip and len(plan.milestones) == 1 and not all_ms_done:
+                    cur = _with_state(cur, milestone_index=1, completed_milestones=(plan.milestones[0].id,))
                 resumed = self.store.save(
                     _with_state(cur, status="RUNNING", stop_reason=None, stop_detail="", stopped_tree_sha256=None),
                     event="run_resumed",

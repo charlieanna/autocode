@@ -1554,10 +1554,20 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 ),
                 event="simulated_crash",
             )
+            # A second interruption during verification must not replay the
+            # recovered Builder or silently skip the independent review.
+            from unittest.mock import patch
+
+            with patch.object(clean_codex, "run", return_value=pr.RunResult(exit_code=1, error_message="offline")):
+                paused = ctrl_c.resume()
+            self.assertEqual("STOPPED", paused.status)
+            self.assertEqual("provider_error", paused.stop_reason)
+            self.assertEqual(0, builder_calls["n"])
             s_resumed = ctrl_c.resume()
             self.assertEqual("DONE", s_resumed.status)
+            self.assertEqual(2, s_resumed.usage_by_role["verifier"].calls)
             self.assertEqual(0, builder_calls["n"])  # Builder was NOT re-run; edits preserved and verified!
-            self.assertEqual(2, s_resumed.lease_epoch)
+            self.assertEqual(3, s_resumed.lease_epoch)
 
             # 4. Interactive verify_plan_workspace parity on bugfix-superseded-test (approved vs unapproved)!
             sup_plan = lp.CanonicalPlan(
