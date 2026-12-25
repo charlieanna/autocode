@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -83,6 +84,8 @@ def cli(argv=None):
         values, extra = values[:offset], values[offset + 1 :]
     cli_parser = parser()
     args = cli_parser.parse_args(values)
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        cli_parser.error("timeout must be finite and positive")
     if extra and args.action != "start":
         cli_parser.error("Only conversation start accepts creation options after --")
     resolve_placeholders(
