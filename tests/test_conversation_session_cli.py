@@ -837,3 +837,18 @@ class ConversationSessionCliTests(unittest.TestCase):
                 self.assertEqual([], TaskRun.runs_in(self.workspace))
                 self.assertEqual([], self.calls())
                 self.assertEqual(self.before, self.footprint())
+
+    def test_nonpositive_or_nonfinite_timeout_is_a_usage_error_before_any_run_is_touched(self):
+        for value in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(timeout=value):
+                result = self.cli(
+                    "read",
+                    f"--timeout={value}",
+                    "--run-dir",
+                    str(self.workspace / ".autocode" / "runs" / "none"),
+                    expected=2,
+                )
+                self.assertIn("timeout must be finite and positive", result.stderr)
+                self.assertEqual([], TaskRun.runs_in(self.workspace))
+                self.assertEqual([], self.calls())
+                self.assertEqual(self.before, self.footprint())

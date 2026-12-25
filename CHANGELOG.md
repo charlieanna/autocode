@@ -13,6 +13,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+- **`autocode conversation --timeout` refuses a non-positive or non-finite value** instead of passing it to
+  the task-run subprocess, where `inf` crashed with an `OverflowError` traceback and `nan` set no real deadline.
+  The usage error names the invalid input before any run is touched, as `visual-capture --timeout` already did.
 
 ### Changed
 
