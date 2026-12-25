@@ -8,6 +8,7 @@ use it without creating an import cycle.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import contextvars
 import copy
@@ -54,6 +55,14 @@ GIT_REPOSITORY_VARIABLES = (
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
 )
+
+
+def positive_int(text: str) -> int:
+    """An argparse type for a budget that must leave room to run: timeouts, advance caps."""
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
 
 
 def attempt_id(record):
