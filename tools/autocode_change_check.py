@@ -34,7 +34,8 @@ test shows is ``untested``, and the engine is told so (``note_unshown``), which 
 standing in for a failure where the engine skips a check once the proof has failed.
 ``outcome`` is what the check can say (#4362): ``defects``, ``no_defects``
 when a test shows the change or the review read it, ``not_checked`` when neither did (no test command, or
-no test shows the change, and no review ran), and ``nothing_to_check``; ``defects`` 0 alone never means
+no test shows the change, and no review ran), ``requirements_unverified`` when a material requirement
+is unknown, and ``nothing_to_check``; ``defects`` 0 alone never means
 the change was checked. The second part is one read-only review of the diff and those
 results by another vendor's model (autocode_change_review); its blocking findings count as defects
 too, and a review that could not run or answered out of format is reported as not established. The
@@ -842,6 +843,8 @@ def outcome(report: dict) -> str:
         return "defects"
     if report_text.unchecked(report):
         return "not_checked"
+    if report.get("review_outcome") == report_text.UNVERIFIED:
+        return report_text.UNVERIFIED
     review_ran = bool((report.get("review") or {}).get("verdict"))
     tests_show = (
         bool(report["test_command"])

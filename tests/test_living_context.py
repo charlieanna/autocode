@@ -60,6 +60,144 @@ class LivingContextTests(unittest.TestCase):
             self.assertEqual("", living_context.prompt_block(self.consumer, mode="verify"))
             self.assertIsNone(living_context.for_stage({"workspace": str(self.consumer)}))
 
+    def commit(self):
+        subprocess.run(["git", "-C", str(self.consumer), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.consumer), "commit", "-qm", "rules"], check=True)
+        return subprocess.check_output(["git", "-C", str(self.consumer), "rev-parse", "HEAD"], text=True).strip()
+
+    def test_first_review_uses_design_without_persisting_then_plans_one_pointer(self):
+        (self.consumer / "design.md").write_text("Retry count excludes the initial attempt.")
+        (self.consumer / "AGENTS.md").write_text("Keep the existing safeguards.\n")
+        (self.consumer / "CLAUDE.md").write_text("@AGENTS.md\n")
+        base = self.commit()
+        state = {"workspace": str(self.consumer), "base_commit": base, "settings": {"review_only": True}}
+        review = living_context.for_stage(state)
+        self.assertEqual("Retry count excludes the initial attempt.", review["base"]["sources"]["design.md"])
+        self.assertNotIn("documentation", review)
+        self.assertFalse((self.consumer / "CONTEXT.md").exists())
+        self.assertIn("excludes the initial attempt", living_context.prompt_block(self.consumer))
+        state["settings"].clear()
+        docs = living_context.for_stage(state)["documentation"]
+        self.assertEqual("CONTEXT.md", docs["context"])
+        self.assertEqual("AGENTS.md", docs["instructions"])
+        instructions = self.consumer / docs["instructions"]
+        instructions.write_text(instructions.read_text() + docs["pointer"])
+        (self.consumer / docs["context"]).write_text("Exclude the initial attempt. See design.md.")
+        state["base_commit"] = self.commit()
+        self.assertNotIn("instructions", living_context.for_stage(state)["documentation"])
+        self.assertEqual(1, instructions.read_text().count("CONTEXT.md"))
+        fresh = self.base / "fresh-checkout"
+        subprocess.run(["git", "clone", "-q", str(self.consumer), str(fresh)], check=True)
+        self.assertIn("CONTEXT.md", (fresh / "AGENTS.md").read_text())
+        self.assertIn("Exclude the initial attempt", living_context.prompt_block(fresh, mode="simplify"))
+
+    def test_instructions_choose_existing_entry_point_and_only_skip_a_real_pointer(self):
+        state = {"workspace": str(self.consumer), "task": "fix retry"}
+        (self.consumer / "CLAUDE.md").write_text("@AGENTS.md\n")
+        self.assertEqual("AGENTS.md", living_context.for_stage(state)["documentation"]["instructions"])
+        (self.consumer / "AGENTS.md").write_text("The list of files contains CONTEXT.md.\n")
+        self.assertEqual("AGENTS.md", living_context.for_stage(state)["documentation"]["instructions"])
+        (self.consumer / "AGENTS.md").write_text("Read CONTEXT.md before modifying the project.\n")
+        self.assertNotIn("instructions", living_context.for_stage(state)["documentation"])
+
+    def test_execution_carries_requirements_and_sources_from_intake(self):
+        from tests.saved_diagnosis import state_for
+
+        state = state_for(str(self.consumer))
+        report = {
+            "intended_outcome": "Correct the retry count",
+            "requirements": [{"id": "R1", "text": "Exclude the initial attempt", "source_quote": "No first attempt"}],
+            "constraints": ["Do not charge twice"],
+            "source_refs": ["docs/design.md:2"],
+        }
+        state["requirements_handoff"] = {"report": report}
+        with patch.object(stage_context.support, "snapshot", return_value={"revision": "r1", "head": "h1"}):
+            prompt, _ = stage_context.context_packet(state, "tester", self.consumer / "state.json")
+        handoff = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])["requirements_context"]
+        self.assertEqual(report, handoff)
+
+    def test_first_project_document_paths_reach_the_planner(self):
+        from tests.saved_diagnosis import state_for
+
+        (self.consumer / "design.md").write_text("Partial pages count as a page.\n")
+        base = self.commit()
+        state = state_for(str(self.consumer))
+        state.update(task="Fix pagination", base_commit=base)
+        with patch.dict(os.environ, {"AUTOCODE_HOME": str(self.autocode_home)}):
+            prompt, _ = autoplanner.context(state, "draft_plan", self.consumer / "state.json")
+        project = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])["living_context"]
+        self.assertEqual("CONTEXT.md", project["documentation"]["context"])
+        self.assertEqual("AGENTS.md", project["documentation"]["instructions"])
+        self.assertIn("Partial pages count", project["base"]["sources"]["design.md"])
+        self.assertIn("before approval", project["rule"])
+
+    def test_long_discovered_documents_are_marked_for_full_inspection(self):
+        (self.consumer / "design.md").write_text("Background. " * 200 + "The retry limit is three.\n")
+        base = self.commit()
+        data = living_context.for_stage({"workspace": str(self.consumer), "base_commit": base, "task": "retry"})
+        self.assertIn("design.md", data["base"]["truncated"])
+        self.assertNotIn("retry limit", data["base"]["sources"]["design.md"])
+
+    def test_compare_exact_pr_revisions_even_if_working_copy_lacks_the_old_decision(self):
+        docs = self.consumer / "docs"
+        docs.mkdir()
+        (docs / "CONTEXT.md").write_text("Three retries only.")
+        (docs / "SYSTEM.md").write_text("Only the worker retries.")
+        base = self.commit()
+        (docs / "CONTEXT.md").unlink()
+        (docs / "SYSTEM.md").unlink()
+        (self.consumer / "CONTEXT.md").write_text("PR claims approval for eight.")
+        head = self.commit()
+        (self.consumer / "CONTEXT.md").write_text("Unrelated local edits")
+        state = {"workspace": str(self.consumer), "base_commit": head, "settings": {"review_only": True}}
+        linked = [{"id": "pr:org:api:77", "base_commit": base, "head_commit": head}]
+        data = living_context.for_stage(state, linked)
+        self.assertEqual(base, data["base"]["revision"])
+        self.assertEqual("Three retries only.", data["base"]["sources"]["docs/CONTEXT.md"])
+        self.assertEqual("Only the worker retries.", data["base"]["sources"]["docs/SYSTEM.md"])
+        self.assertEqual(head, data["proposal"]["revision"])
+        self.assertIn("eight", data["proposal"]["sources"]["CONTEXT.md"])
+        self.assertNotIn("Unrelated local edits", str(data))
+        for mode in ("verify", "simplify"):
+            text = living_context.prompt_block(self.consumer, mode=mode, base=base)
+            self.assertIn("Three retries only.", text)
+            self.assertIn("Unrelated local edits", text)
+
+    def test_unsafe_existing_files_are_gaps_never_creation_targets(self):
+        (self.consumer / "CONTEXT.md").symlink_to(self.primary / "secret")
+        (self.consumer / "AGENTS.md").write_bytes(b"\xff")
+        (self.consumer / "SYSTEM.md").write_bytes(b"x" * (living_context.MAX_SYSTEM_CONTEXT_BYTES + 1))
+        data = living_context.for_stage({"workspace": str(self.consumer), "task": "fix"})
+        self.assertCountEqual(data["unavailable"], ["CONTEXT.md", "SYSTEM.md", "AGENTS.md"])
+        self.assertFalse(data.get("documentation"))
+
+    def test_external_context_and_cache_reject_symlink_components(self):
+        self._write_catalog(self.primary, self.consumer)
+        real = self.primary / "real"
+        real.mkdir()
+        (real / "SYSTEM.md").write_text("The worker owns retries.\n")
+        (self.primary / "alias").symlink_to(real, target_is_directory=True)
+        settings = self.consumer / ".autocode"
+        settings.mkdir()
+        (settings / "config.toml").write_text('system-context = "../primary-repo/alias/SYSTEM.md"\n')
+        with patch.dict(os.environ, {"AUTOCODE_HOME": str(self.autocode_home)}):
+            self.assertIsNone(living_context.resolve_system_context(self.consumer))
+            (settings / "config.toml").write_text('system-context = "../primary-repo/real/SYSTEM.md"\n')
+            outside = self.base / "outside-cache"
+            outside.mkdir()
+            (outside / "system-context.md").write_text("Do not overwrite.\n")
+            (settings / "cache").symlink_to(outside, target_is_directory=True)
+            state = {"workspace": str(self.consumer)}
+            living_context.install(state, self.consumer)
+            self.assertNotIn("private_source_exceptions", state)
+            self.assertEqual("Do not overwrite.\n", (outside / "system-context.md").read_text())
+            local = self.consumer / "local"
+            local.mkdir()
+            (local / "SYSTEM.md").write_text("The worker owns retries.\n")
+            (self.consumer / "local-alias").symlink_to(local, target_is_directory=True)
+            (settings / "config.toml").write_text('system-context = "local-alias/SYSTEM.md"\n')
+            self.assertIsNone(living_context.resolve_system_context(self.consumer))
+
     def test_external_system_context_requires_registered_catalog_and_stages_private_cache(self) -> None:
         sys_text = "# System Contracts\n- gRPC StepwiseService.SubmitAttempt preserves replay nonces.\n"
         (self.primary / "SYSTEM.md").write_text(sys_text, encoding="utf-8")

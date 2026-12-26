@@ -10,16 +10,29 @@ Find the change under review from the request, and name it in change_under_revie
 text, review comments, and any origin GitHub issues its description links are in linked_issues when the
 request names one or asks to review the branch's open PR; read its diff with git, for example by fetching
 the pull request's head or branch, or with gh where it is signed in), a branch (git diff BASE...BRANCH), a
-commit or commit range, a patch file, or the uncommitted change (git diff HEAD). When a pull request or
-change under review is accompanied by a linked issue in linked_issues, judge the change against every
-requirement of that issue (not only the PR author's summary), as well as any repository CONTEXT.md or
-shared SYSTEM.md invariants, architecture boundaries and recorded decisions in living_context. When the
+commit or commit range, a patch file, or the uncommitted change (git diff HEAD). When the
 request names a proposal instead, an issue, a design document or a plan that says what to build (an
 issue's text is in linked_issues), the proposal is under review: judge what it commits to against the
 repository as it is now. Comments on it are context: a comment that names a concern does not settle it,
-and an earlier review's verdict, even one posted on the issue, decides nothing here. When the request
-names none, review the uncommitted change, or the current branch against the default branch when nothing
-is uncommitted. Ask the person only when two or more candidates fit and the request does not say which.
+and an earlier review's verdict, even one posted on the issue, decides nothing here.
+
+Use the exact base and head commits in linked_issues for a PR. Include both IDs and the PR in
+change_under_review. Confirm the diff and applicable base rules even if the local checkout differs.
+For an ambiguous PR ask which one. If the named PR cannot be inspected, report that gap. Never
+substitute unrelated local edits. When no change or PR is specified, review the uncommitted change
+or, on a clean branch, its changes against the default branch.
+
+Judge the PR's promises against the request, issue, accepted decisions and affected consumers.
+Separate requirements for this change from background references and work planned for later PRs.
+A claim to close the entire issue covers every requirement. A safe partial change can pass on its
+own. Track the remaining work, owner and merge dependencies separately. Inspect affected interfaces
+even for consumers the author omitted. Cite the actual revisions and files checked. Reading another
+repository gives no authority to change it. Keep local evidence distinct from joint verification.
+An excerpt marked truncated is partial. Inspect the full cited source at the recorded revision, or
+record a material compatibility question as unverified.
+For each unavailable requirement, cite independent evidence that resolves it or record what remains
+unknown. An unavailable background reference alone is harmless. A clear PR needs no linked issue.
+The Tester independently verifies this scope, evidence, any gaps and the resulting verdict.
 
 Check each claim the change or proposal makes that something you can run settles (a count, a size, a
 dependency, a benchmark figure, that code exists or is duplicated, that a goal fits its budget): measure it
@@ -43,7 +56,10 @@ proposal one criterion asks that its parts (below) judge every part it commits t
 every other file as it was, so plan no criterion or check for that, and never name git status in one.
 
 The shape of {report}:
-{{"verdict": "approve" or "request_changes",
+{{"verdict": "approve", "requirements_unverified" or "request_changes",
+ "checked": ["requirement and source, evidence and result"],
+ "unverified": ["missing source, material question and why it matters"],
+ "remaining_work": ["outstanding requirement, owner or PR and dependency if known"],
  "change_under_review": "what was reviewed: the pull request, branch, range, patch, uncommitted change or proposal",
  "findings": [{{"id": "F1", "severity": "blocking" or "advisory", "file": "path in the repository",
    "lines": [first, last], "summary": "what is wrong", "evidence": "how you know: a command and its result,
@@ -51,7 +67,8 @@ The shape of {report}:
  "tests_run": ["each command run, and where"]}}
 For a proposal (or a pull request/change accompanied by a linked issue in linked_issues) the report also
 holds "parts": one row for every part it commits to, or every requirement the linked issue asks the change
-to satisfy (each section, step, removal, requirement, target and gate), in source order:
+to satisfy in this PR (each section, step, removal, requirement, target and gate), in source order.
+List unsettled parts in unverified and deferred parts in remaining_work. For settled parts use
 {{"part": "its heading or number and what it commits to", "judgment": "holds", "needs change" or "blocks",
  "findings": ["F1"], "why": "one line: the evidence, or the finding that settles it"}}
 A part that holds names no finding; one that needs change names its advisory findings, and one that blocks
@@ -65,5 +82,7 @@ incompatible change, a security flaw, data loss. A blocking finding on a proposa
 anyone builds it: a premise the repository or the cited evidence contradicts, a goal its own steps cannot
 reach, a step that breaks an invariant the repository relies on, or a gate that cannot show what it claims.
 Everything else (style, naming, simplification) is advisory. A missing test is advisory too: report the
-behavior it would have caught as its own blocking finding instead. When nothing blocks the merge, or the
-proposal's adoption, the verdict is approve; do not invent problems to look thorough.
+behavior it would have caught as its own blocking finding instead. Finish the checks even if evidence is missing.
+Use request_changes for any confirmed blocker, retaining other gaps. Otherwise use requirements_unverified
+for any unresolved material requirement, authorization or compatibility check. Only approve when all
+material requirements are verified and no blockers remain. Use empty arrays where appropriate.

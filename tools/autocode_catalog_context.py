@@ -40,6 +40,14 @@ INSTRUCTION = (
     "Repository plans and the real combined regression will be prepared for one coordinated approval."
 )
 
+REVIEW_INSTRUCTION = (
+    "Investigate authorized sources read-only. Follow changed interfaces, schemas, calls and consumers, "
+    "including consumers the request did not name. Cite inspected catalog/ID/file:line sources in source_refs. "
+    "Check compatibility at each cited revision and identify work left for other changes. "
+    "Reading a repository does not assign it work. Keep unrelated projects outside this review. "
+    "If a necessary source cannot be inspected, identify the missing compatibility evidence."
+)
+
 
 UNREADABLE_INSTRUCTION = (
     "AutoCode could not read the checkouts listed in unreadable, so they are not in this inventory and "
@@ -215,9 +223,17 @@ def context(state: RunState):
     if saved is not None:
         if saved != result:
             raise ValueError("The task's saved source inventory changed; rediscover the task scope")
-        return result if result.get("repositories") else None
-    if receipt and result is not None:
+        if not result.get("repositories"):
+            return None
+    elif receipt and result is not None:
         util.atomic_json(receipt, result)
+    if result and (state.get("settings") or {}).get("review_only"):
+        instruction = REVIEW_INSTRUCTION
+        if result.get("unreadable"):
+            instruction += " " + UNREADABLE_INSTRUCTION
+        if result.get("not_searched"):
+            instruction += " " + NOT_SEARCHED_INSTRUCTION
+        result = {**result, "instruction": instruction}
     return result
 
 
@@ -226,16 +242,23 @@ def read_roots(state: RunState):
     return [row["path"] for row in (context(state) or {}).get("repositories", [])]
 
 
-def evidence(state: RunState, reference):
+def evidence(state: RunState, reference, *, include_text=False, discovery=None):
     """Resolve a catalog citation only when the file still matches its pinned Git blob."""
     if not isinstance(reference, str) or not reference.startswith("catalog/"):
         return None
     parts = reference.split("/", 2)
     if len(parts) != 3:
         return None
-    row = next((row for row in (context(state) or {}).get("repositories", []) if row["id"] == parts[1]), None)
+    saved = saved_inventory(state) if (state.get("settings") or {}).get("review_only") else None
+    inventory = saved if saved is not None else (context(state) or {})
+    row = next((row for row in inventory.get("repositories", []) if row["id"] == parts[1]), None)
     if not row:
         return None
+    if saved is not None:
+        discovery = discovery if discovery is not None else catalog.discover()
+        changes = binding_changes(saved, discovery)
+        if any(change in ("catalog", "catalog_identity") or change.startswith(row["path"] + ":") for change in changes):
+            return None
     cited = parts[2]
     span = re.search(r":([0-9]+)(?:-([0-9]+))?$", cited)
     relative = cited[: span.start()] if span else cited
@@ -259,4 +282,28 @@ def evidence(state: RunState, reference):
                 return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return {"repository": row["path"], "revision": row["head"], "file": cited}
+    result = {"repository": row["path"], "revision": row["head"], "file": cited}
+    if include_text:
+        lines = source.stdout.splitlines()
+        selected = lines[first - 1 : last] if span else lines[:80]
+        excerpt = b"\n".join(selected)
+        result["text"] = excerpt[:8192].decode("utf-8", errors="replace")
+        if len(excerpt) > 8192 or (not span and len(lines) > 80):
+            result["truncated"] = True
+    return result
+
+
+def review_evidence(state: RunState):
+    """Carry inspected consumer lines to stages that cannot read the source catalog themselves."""
+    if not (state.get("settings") or {}).get("review_only"):
+        return []
+    report = (state.get("requirements_handoff") or {}).get("report") or {}
+    references = dict.fromkeys(
+        ref for ref in report.get("source_refs") or [] if isinstance(ref, str) and ref.startswith("catalog/")
+    )
+    result = []
+    discovery = catalog.discover() if references else None
+    for reference in references:
+        found = evidence(state, reference, include_text=True, discovery=discovery)
+        result.append({"reference": reference, **(found or {"unavailable": "Source or cited revision changed."})})
+    return result

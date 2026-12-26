@@ -32,6 +32,7 @@ try:
     from . import autocode_open_work as open_work
     from . import autocode_operational_block as operational_denial
     from . import autocode_plan_only as plan_only
+    from . import autocode_review_only as review_only
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_pause as scope_pause
     from . import autocode_stop as stop
@@ -47,6 +48,7 @@ except ImportError:
     import autocode_open_work as open_work
     import autocode_operational_block as operational_denial
     import autocode_plan_only as plan_only
+    import autocode_review_only as review_only
     import autocode_runner_check as runner_check
     import autocode_scope_pause as scope_pause
     import autocode_stop as stop
@@ -1268,6 +1270,25 @@ def evidence(state: RunState) -> dict:
 def workflow_result(state: RunState):
     """Bounded job outcome facts; job completion is separate from code checks."""
     kind = (state.get("workflow") or {}).get("kind")
+    if kind == "review" and review_only.enabled(state):
+        if not (findings := review_only.current_findings(state)):
+            return None
+        try:
+            from . import autocode_source_log as source_log
+        except ImportError:
+            import autocode_source_log as source_log
+        linked, _ = source_log.review_issues(state)
+        pulls = [row for row in linked if row["id"].startswith("pr:")]
+        pull = {key: pulls[0].get(key) for key in ("url", "base_commit", "head_commit")} if len(pulls) == 1 else None
+        revision = (state.get("implementation") or {}).get("source_revision")
+        return {
+            "outcome": findings["verdict"],
+            "artifact": review_only.REPORT,
+            "artifact_sha256": findings.get("artifact_sha256"),
+            **({"source_revision": revision} if revision else {}),
+            **({"pull_request": pull} if pull else {}),
+            "summary": review_only.response(state),
+        }
     if kind == "review" and state.get("review"):
         row = state["review"]
         return {

@@ -511,11 +511,19 @@ When a repository keeps `CONTEXT.md` (or `.autocode/CONTEXT.md` / `docs/CONTEXT.
 cross-repository `SYSTEM.md` (in-repo or staged at `.autocode/cache/system-context.md` via
 `system-context` in `.autocode/config.toml`), AutoCode runs, `verify` and `simplify` read them
 automatically to check behavioral invariants, architecture boundaries, cross-repo contracts and
-recorded decisions. When you edit code directly outside an AutoCode run and a user-confirmed change
-alters user-visible behavior, module boundaries, cross-repo contracts or architectural decisions,
-update `CONTEXT.md` (and `SYSTEM.md` when in scope) in place in the same diff—replacing superseded
-rules rather than appending a task log, and recording only human-confirmed decisions—and pass
-`CONTEXT.md` / `SYSTEM.md` in `--files` when running `autocode agent-step verify`.
+recorded decisions. On first use, inspect existing project guidance and relevant code and tests. Treat
+observed behavior separately from confirmed requirements. A read-only review reports gaps and leaves
+project files alone. The first approved change that can include documentation saves a concise context
+file and a pointer in the project's agent instructions. Preserve existing instructions and avoid duplicate
+pointers. Record shared agreements in an in-scope `SYSTEM.md` when the project owns them.
+
+For a direct edit, compare the existing rules with the requested change. A specific user instruction,
+confirmed decision or matching approved plan can authorize changing a rule. Update the affected context
+file in the same diff, cite the decision and replace superseded text. Keep task history in the run or
+linked issue. Include changed context files in `--files` when running `autocode agent-step verify`.
+For a completed review, report `review_result.outcome`, its checked evidence, remaining work and
+`freshness`. `requirements_unverified` means the review completed with approval withheld. A confirmed
+blocker takes precedence. A stale or unknown PR result needs a fresh review before it can certify the PR.
 
 ## Never
 

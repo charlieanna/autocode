@@ -23,6 +23,7 @@ GAP_UNKNOWN = "the independence of the reviewer is unknown"
 
 DEFECTS, SHOWN, NOT_SHOWN, NOT_RUN, NOT_APPLICABLE = "defects", "shown", "not_shown", "not_run", "not_applicable"
 BLOCKING, APPROVED, SKIPPED, UNAVAILABLE, FAILED = "blocking", "approved", "skipped", "unavailable", "failed"
+UNVERIFIED = "requirements_unverified"
 CHANGED_VERDICT = "The change was not checked: the code tested is not what is in the folder now."
 MAX_FIX_ATTEMPTS = 2
 
@@ -47,7 +48,7 @@ def test_outcome(report: dict) -> str | None:
 
 
 def review_outcome(review: dict | None) -> str | None:
-    """None without a review record; else skipped, unavailable, failed, blocking or approved."""
+    """Keep a completed review with missing requirements distinct from a failed call."""
     if not review:
         return None
     if review.get("requested") is False:
@@ -56,7 +57,9 @@ def review_outcome(review: dict | None) -> str | None:
         return UNAVAILABLE
     if not review.get("verdict"):
         return FAILED
-    return BLOCKING if review.get("blocking") else APPROVED
+    if review.get("blocking"):
+        return BLOCKING
+    return UNVERIFIED if review["verdict"] == UNVERIFIED else APPROVED
 
 
 def gaps(report: dict) -> list[str]:
@@ -76,8 +79,10 @@ def gaps(report: dict) -> list[str]:
         found.append(GAP_UNAVAILABLE)
     elif outcome == FAILED:
         found.append(GAP_FAILED)
-    elif outcome in (APPROVED, BLOCKING) and not review.get("independent"):
+    elif outcome in (APPROVED, BLOCKING, UNVERIFIED) and not review.get("independent"):
         found.append(GAP_SAME_VENDOR if review.get("same_vendor") else GAP_UNKNOWN)
+    if outcome in (BLOCKING, UNVERIFIED):
+        found.extend(review.get("unverified") or [])
     return found + list(report.get("unverified") or [])
 
 
@@ -136,6 +141,8 @@ def last_line(report: dict) -> str:
         return CHANGED_VERDICT
     if report.get("outcome") == "not_checked":
         return "Not checked: " + "; ".join(found) + "." if found else "Not checked."
+    if report.get("review_outcome") == UNVERIFIED:
+        return "Requirements unverified. Approval withheld."
     if found:
         return "No defects found, but this does not show the change is right: " + "; ".join(found) + "."
     if report.get("doc_only") and report.get("test_outcome") == NOT_APPLICABLE:

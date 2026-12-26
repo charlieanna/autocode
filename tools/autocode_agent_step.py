@@ -903,6 +903,8 @@ class AgentStep:
             plan = person_plan(view, run) or brief
             if plan is not None:
                 summary["plan"] = plan
+        if not working and view.get("review_result"):
+            summary["review_result"] = view["review_result"]
         if full:
             summary["view"] = _bounded_view(view)
         return summary

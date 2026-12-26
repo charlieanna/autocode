@@ -6,6 +6,10 @@ cycles, and several naming schemes described the same roles. The goal right
 now is to make the existing workflow dependable and the code easier to change,
 not to add surface area. See `RELIABILITY.md` for product priorities.
 
+Read [project context](CONTEXT.md) and applicable `SYSTEM.md` agreements before work. Preserve existing
+rules. Update affected docs with the code and cite the confirmed decision or approved plan. Report gaps
+during read-only reviews.
+
 ## Agent autonomy for authorized work
 
 **Owner decision, 2026-10-29:** agents working on requested repository fixes and

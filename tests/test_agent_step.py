@@ -791,6 +791,54 @@ class VerifyChangeCommandLineTests(StepCommandLine):
     def setUp(self):
         self.workspace, self.env, self.flags = review_workspace(self)
 
+    def test_unverified_review_survives_the_skill_and_mcp_status(self):
+        import autocode_mcp as mcp
+
+        reference = self.workspace.parent / "unverified-reference"
+        shutil.copytree(catalog.load("review-planted-defects").reference, reference)
+        findings = reference / "review/findings.json"
+        report = json.loads(findings.read_text())
+        report.update(
+            verdict="requirements_unverified",
+            change_under_review="the uncommitted change",
+            findings=[],
+            checked=["The retry tests passed"],
+            unverified=["Issue #42 is unavailable and the retry limit is unknown"],
+            remaining_work=["Worker display is planned separately"],
+        )
+        findings.write_text(json.dumps(report))
+        config_path = Path(self.env["SCENARIO_FAKE_CONFIG"])
+        config = json.loads(config_path.read_text())
+        brief = "Review the uncommitted change and its retry requirements."
+        config.update(reference=str(reference), brief=brief)
+        config_path.write_text(json.dumps(config))
+        planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        done = self.summary(
+            "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
+        )
+        self.assertEqual("TASK_COMPLETE", done["status"], done)
+        result = done["review_result"]
+        self.assertEqual("requirements_unverified", result["outcome"])
+        self.assertIn("Issue #42", result["summary"])
+        self.assertIn("Worker display", result["summary"])
+        self.assertEqual(
+            "requirements_unverified", json.loads((self.workspace / "review/findings.json").read_text())["verdict"]
+        )
+
+        step = agent_step.AgentStep(self.workspace, self.flags, caller="mcp", env=self.env)
+        reply = mcp.Server(step, "test").handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "autocode_status", "arguments": {"run_dir": done["run_dir"]}},
+            }
+        )
+        self.assertFalse(reply["result"].get("isError"), reply)
+        mcp_status = json.loads(reply["result"]["content"][0]["text"])
+        self.assertEqual(result, mcp_status["review_result"])
+
     def test_a_review_of_the_agents_change_reports_its_recorded_evidence(self):
         files = (
             subprocess.check_output(
@@ -817,6 +865,8 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         self.assertEqual(
             ("TASK_COMPLETE", True, "review"), (reviewed["status"], reviewed["done"], reviewed["workflow"]), reviewed
         )
+        self.assertEqual("request_changes", reviewed["review_result"]["outcome"])
+        self.assertEqual("current", reviewed["review_result"]["freshness"])
         self.assertEqual(before, {name: (self.workspace / name).read_bytes() for name in before})
         # A review judges the folder with its uncommitted change, so it works there, not in a worktree of HEAD,
         # in the Review only mode, which writes nothing but its findings.
@@ -832,6 +882,63 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         self.assertTrue(report["markdown"].startswith("## AutoCode evidence"))
         self.assertEqual(report["markdown"], self.step("evidence", "--markdown").stdout.removesuffix("\n"))
         self.assertEqual({"agent-step"}, callers(reviewed["run_dir"]))
+
+
+class LivingContextCommandLineTests(StepCommandLine):
+    def test_approved_bug_fix_can_save_context_for_a_fresh_checkout(self):
+        scenario = catalog.load("bugfix-trivial")
+        temp = tempfile.TemporaryDirectory(prefix="agent-step-context-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.workspace = root / "project"
+        shutil.copytree(scenario.dir / "seed", self.workspace)
+        (self.workspace / "design.md").write_text("Partial pages count as a page.\n")
+        git = ["git", "-C", str(self.workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+
+        reference = root / "reference"
+        shutil.copytree(scenario.reference, reference)
+        (reference / "CONTEXT.md").write_text("Partial pages count as a page. See design.md.\n")
+        (reference / "AGENTS.md").write_text("Read CONTEXT.md before changing pagination.\n")
+        flags, env = driver.fake_setup(scenario, root / "fake", reference)
+        self.env = {**env, "AUTOCODE_HOME": str(root / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}
+        planned = self.summary("start", scenario.brief, "--wait", WAIT, "--", *flags)
+        if (planned.get("needs") or {}).get("kind") == "answer":
+            planned = self.confirmed(planned)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        self.assertIn("CONTEXT.md", planned["plan"])
+        self.assertIn("AGENTS.md", planned["plan"])
+        done = self.summary(
+            "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
+        )
+        self.assertEqual("TASK_COMPLETE", done["status"], done)
+        worktree = Path(done["worktree"]["path"])
+        self.assertIn("Partial pages", (worktree / "CONTEXT.md").read_text())
+        self.assertEqual(1, (worktree / "AGENTS.md").read_text().count("CONTEXT.md"))
+        subprocess.run(
+            ["git", "-C", str(worktree), "-c", "user.name=T", "-c", "user.email=t@example.test", "add", "."], check=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(worktree),
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-qm",
+                "approved fix",
+            ],
+            check=True,
+        )
+        fresh = root / "fresh"
+        subprocess.run(["git", "clone", "-q", str(worktree), str(fresh)], check=True)
+        self.assertIn("CONTEXT.md", (fresh / "AGENTS.md").read_text())
+        self.assertIn("Partial pages", (fresh / "CONTEXT.md").read_text())
 
 
 class DesignCritiqueCommandLineTests(StepCommandLine):

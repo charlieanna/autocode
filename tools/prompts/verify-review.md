@@ -16,8 +16,12 @@ For each defect give:
   show with a concrete input;
 - `summary`: one or two plain sentences that name the input and what goes wrong with it.
 
-Then give `verdict`: `request_changes` when any finding is blocking, otherwise `approve`, and `summary`: one
-sentence on what the change does and how it fared.
+Give `verdict` and a concise `summary`. A confirmed blocker means `request_changes`. If an important
+requirement, an exception to an established rule or compatibility with a consumer cannot be established
+from the available evidence, finish the review with `requirements_unverified` and explain which source
+and check are missing. Otherwise use `approve`. A missing background link alone is harmless. Report
+remaining uncertainty in `unverified` even with a blocker, and use an empty array when nothing remains.
+Passing tests alone do not establish the requested behavior.
 
 AutoCode already ran the project's tests on the original code and on the change, in scratch copies. Use their
 results as evidence, but do not repeat them as findings: a test the change breaks is already reported.

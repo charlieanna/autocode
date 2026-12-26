@@ -1,0 +1,21 @@
+# AutoCode project context
+
+AutoCode helps a person turn a request into a reviewed plan, implement it and verify the result. Its
+primary interfaces are the agent skill and MCP server. The terminal remains a supported client.
+See [RELIABILITY.md](RELIABILITY.md) for product priorities and [task-run.md](docs/task-run.md) for
+the public interface.
+
+## Requirements and boundaries
+
+- Preserve the person's requirements and the exact approved plan throughout a run. Planning and
+  implementation decisions use the public status and named actions. The core owns the workflow and
+  clients do not read private run state or launch models directly. See [AGENTS.md](AGENTS.md).
+- Independently test changed behavior and keep evidence bound to the code checked. Existing tests and
+  the project's verification gates remain authoritative. See [AGENTS.md](AGENTS.md) and
+  [named-test-proof.md](docs/named-test-proof.md).
+- A review completes with `approve`, `request_changes` or `requirements_unverified`. A confirmed
+  blocker takes precedence. Missing material requirements withhold approval. A review may report safe
+  partial work and the work remaining in an issue. The approved [project-context plan](https://chatgpt.com/space/page_5d1f18d3b97881918590f95112eb229d) records this decision.
+- Keep this file concise and current. Change an existing rule only for a specific user instruction,
+  confirmed decision or matching approved plan. Update the rule with the implementation and cite its
+  source. Preserve existing project instructions and respect package and read-only boundaries.

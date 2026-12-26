@@ -32,6 +32,7 @@ autocode_chat_history and by the completion gate. Imports only lower-level modul
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -46,12 +47,14 @@ try:
     from . import autocode_source_snapshot as source_snapshot
     from . import autocode_stray_writes as stray_writes
     from . import autocode_util as util
+    from .autocode_change_report import UNVERIFIED
 except ImportError:
     import autocode_code_checkpoints as code_checkpoints
     import autocode_prompts as prompts
     import autocode_source_snapshot as source_snapshot
     import autocode_stray_writes as stray_writes
     import autocode_util as util
+    from autocode_change_report import UNVERIFIED
 
 SETTING = "review_only"
 FLAG = "--review-only"
@@ -61,7 +64,7 @@ REPORT = "review/findings.json"
 # Builder attempts that changed a file outside WRITES and were sent straight back, per contract, before the
 # runner rejects one through its ordinary invalid-output path instead (the same bound as a spec-first Builder).
 DIRECT_RETRIES = 2
-VERDICTS = {"approve": "approve", "request_changes": "request changes"}
+VERDICTS = {"approve": "approve", "request_changes": "request changes", UNVERIFIED: "requirements unverified"}
 SHOWN_FINDINGS = 10
 
 
@@ -139,6 +142,11 @@ def builder_note(state: RunState) -> str:
         if last
         else ""
     )
+    problems = (state.get("review_only") or {}).get("report_repairs") or []
+    if problems and problems[-1].get("turn") == _turn(state) and not problems[-1].get("resolved"):
+        restored += (
+            "\nCorrect the findings report before it is independently checked: " + problems[-1]["problem"] + "\n"
+        )
     return restored + f"\nThis run is Review only: the only file you may create or change is {REPORT}.\n"
 
 
@@ -237,6 +245,52 @@ def check_writes(state: RunState, record: dict, workspace) -> bool:
     if not stray:
         for row in entry.get("builder_edits") or []:
             row["resolved"] = True  # a clean attempt: the Builder's prompt stops naming the old edit
+        try:
+            report = json.loads((Path(workspace) / REPORT).read_bytes())
+        except (OSError, ValueError):
+            return False  # the Tester's existing report criterion covers an absent or unreadable report
+        problem = ""
+        if (
+            not isinstance(report, dict)
+            or not isinstance(report.get("verdict"), str)
+            or report["verdict"] not in VERDICTS
+            or not isinstance(report.get("findings", []), list)
+            or not isinstance(report.get("unverified", []), list)
+        ):
+            problem = "The verdict, findings and unverified requirements must use the report's documented shape."
+        else:
+            blocking = any(
+                row.get("severity") == "blocking" for row in report.get("findings") or [] if isinstance(row, dict)
+            )
+            gaps = report.get("unverified") or []
+            expected = "request_changes" if blocking else UNVERIFIED if gaps else report["verdict"]
+            if report["verdict"] != expected:
+                problem = f"The findings and unverified requirements require verdict {expected}."
+        if not problem and report["verdict"] == UNVERIFIED and not gaps:
+            problem = "List each unverified requirement and its missing evidence in unverified."
+        elif not problem and report["verdict"] == "approve":
+            try:
+                from . import autocode_source_log as source_log
+            except ImportError:
+                import autocode_source_log as source_log
+            linked, missing = source_log.review_issues(state)
+            pulls = [row for row in linked if row["id"].startswith("pr:")]
+            if missing or (
+                pulls and (len(pulls) != 1 or not pulls[0].get("base_commit") or not pulls[0].get("head_commit"))
+            ):
+                problem = (
+                    "The pull request target or its exact revisions are unavailable. Record the gap in unverified."
+                )
+        repairs = entry.setdefault("report_repairs", [])
+        if problem:
+            attempts = [row for row in repairs if row.get("turn") == _turn(state)]
+            if len(attempts) >= DIRECT_RETRIES:
+                raise stray_writes.StrayWrites(problem, [])
+            repairs.append({"turn": _turn(state), "problem": problem})
+            state["next_stage"] = "builder"
+            return True
+        for row in repairs:
+            row["resolved"] = True
         return False
     try:
         if start_commit(state):
@@ -279,10 +333,17 @@ def record_findings(state: RunState, workspace) -> None:
 def summary(path: Path) -> dict | None:
     """The verdict and findings of a findings file, bounded, or None when it is missing or not the shape."""
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        report = json.loads(raw)
     except (OSError, ValueError):
         return None
-    if not isinstance(report, dict) or report.get("verdict") not in VERDICTS:
+    if (
+        not isinstance(report, dict)
+        or not isinstance(report.get("verdict"), str)
+        or report["verdict"] not in VERDICTS
+        or not isinstance(report.get("findings", []), list)
+        or not isinstance(report.get("unverified", []), list)
+    ):
         return None
     rows = [row for row in report.get("findings") or [] if isinstance(row, dict)]
 
@@ -297,8 +358,22 @@ def summary(path: Path) -> dict | None:
         }
 
     blocking = [row for row in rows if row.get("severity") == "blocking"]
+    details = []
+    for key, label in (("unverified", "Unverified"), ("remaining_work", "Remaining work"), ("checked", "Checked")):
+        items = report.get(key)
+        if isinstance(items, list):
+            details.extend(
+                f"{label}: {item[:500]}" for item in items[:SHOWN_FINDINGS] if isinstance(item, str) and item.strip()
+            )
+    verdict = report["verdict"]
+    if blocking:
+        verdict = "request_changes"
+    elif report.get("unverified"):
+        verdict = UNVERIFIED
     return {
-        "verdict": report["verdict"],
+        "verdict": verdict,
+        "details": details,
+        "artifact_sha256": hashlib.sha256(raw).hexdigest(),
         "change_under_review": str(report.get("change_under_review") or "")[:300],
         "blocking": [shown(row) for row in blocking[:SHOWN_FINDINGS]],
         "blocking_count": len(blocking),
@@ -306,12 +381,19 @@ def summary(path: Path) -> dict | None:
     }
 
 
+def current_findings(state: RunState) -> dict | None:
+    """Only a finished review of this turn may supply a verdict."""
+    if not enabled(state) or state.get("status") != "TASK_COMPLETE":
+        return None
+    entry = state.get("review_only") or {}
+    return entry.get("findings") if entry.get("findings_turn", 0) == _turn(state) else None
+
+
 def response(state: RunState) -> str | None:
     """The finished review as the chat shows it: verdict, counts and the blocking findings; None off this mode."""
     if not enabled(state) or state.get("status") != "TASK_COMPLETE":
         return None
-    entry = state.get("review_only") or {}
-    found = entry.get("findings") if entry.get("findings_turn", 0) == _turn(state) else None
+    found = current_findings(state)
     if not isinstance(found, dict):
         return f"Review complete. The findings are in {REPORT}; nothing else was changed."
     reviewed = f" of {found['change_under_review']}" if found.get("change_under_review") else ""
@@ -329,6 +411,7 @@ def response(state: RunState) -> str | None:
     more = int(found.get("blocking_count") or 0) - len(found.get("blocking") or [])
     if more > 0:
         lines.append(f"- and {more} more blocking findings")
+    lines.extend(found.get("details") or [])
     lines.append(f"\nEvery finding, with its evidence, is in {REPORT}.")
     return "\n".join(lines)
 

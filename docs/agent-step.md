@@ -180,7 +180,12 @@ document), the skill and the MCP instructions have the agent pass `--workflow re
 resolves short `origin` issue/PR references too, keeping the request framed as a review so
 `linked_issues` carries the issue text): without `--workflow review` Requirements may still
 name a review, but the run is planned as a build and no stage reads the review's rule (seen
-reviewing issue #4549, 2026-12-04).
+reviewing issue #4549, 2026-12-04). A finished review exposes `review_result` through the step
+and MCP. Its outcome is `approve`, `request_changes` or `requirements_unverified`. The last
+means the review completed but a material requirement remains unknown, so approval is withheld.
+Its summary includes the checked evidence and remaining work. A confirmed blocker takes precedence.
+For a PR, `freshness` also checks its current base and head. An unavailable or changed PR cannot
+be reported as current.
 
 A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's `start -- FLAGS`, the MCP server's own command line); later
@@ -456,7 +461,8 @@ skipped as `lost_tests`, whatever else the tests fail the change for as `other_f
 `findings`, and what it could not establish as `unverified`) and `defects`, its count of the tests it breaks,
 failing changed tests, lost tests, other failures and blocking findings, and `outcome`: `defects`, `no_defects`
 when a model reviewed the change, `no_defects_tests_only` (`review_ran: false`) when tests show the change
-without a model review, or `not_checked`, with `defects` then null rather than 0. `not_checked` has two
+without a model review, `requirements_unverified` when a material requirement remains unknown, or
+`not_checked`, with `defects` then null rather than 0. `not_checked` has two
 reasons: no test or review established the change (no test shows it and no model reviewed it), or the
 checkout changed, or could not be snapshotted again, while it was checked. A check ends `failed` with `error`
 when it could not check (not a Git checkout, an unknown base, a bad `--files` or `--goal`, a snapshot Git refused).
@@ -470,13 +476,12 @@ The result also says exactly what was checked, the same through the CLI, the age
 - `test_outcome`: `defects` (a test regressed, a changed test fails, a test was lost or the suite failed),
   `shown` (a test shows the change), `not_shown` (tests ran and none shows it) or `not_run` (no test
   command);
-- `review_outcome`: `blocking`, `approved`, `skipped` (`--no-review`), `unavailable` (no reviewer could be
+- `review_outcome`: `blocking`, `approved`, `requirements_unverified`, `skipped` (`--no-review`), `unavailable` (no reviewer could be
   chosen) or `failed` (a reviewer ran but gave no usable answer). A favorable review never hides a failing
   test, and green tests never hide a blocking finding;
 - `gaps`: what the check could not show even when it found no defect (no test shows the change, no or a
   same-vendor review, a reviewer of unknown independence, each unverified item). With no defect and gaps,
-  the text says "No defects found, but this does not show the change is right: ...", and the agent reports
-  the gaps to you;
+  the text describes what remains unverified, and the agent reports the gaps to you;
 - `check_id`: the name of the saved report under `.autocode/verify/`; `autocode verify --show CHECK_ID`
   prints it again without running anything, with its original snapshot;
 - `next`: structured continuation directive (`action` is `fix_and_reverify` with `files`, `ranges` and
