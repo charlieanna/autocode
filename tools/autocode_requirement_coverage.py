@@ -2,10 +2,18 @@
 
 import re
 
+_BLOCKQUOTE_PREFIX = re.compile(r"(?m)^[ \t]*(?:>[ \t]?)+")
+
+
+def unquote_markdown(text):
+    """Strip leading Markdown blockquote prefixes (single or nested) per line."""
+    return _BLOCKQUOTE_PREFIX.sub("", str(text or ""))
+
 
 def requirement_coverage_text(text):
-    """Ignore Markdown list markers when comparing already verified quotes."""
-    return re.sub(r"(?m)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", str(text)).strip()
+    """Ignore Markdown blockquote prefixes, list markers and line-wrap whitespace when comparing verified quotes."""
+    stripped = re.sub(r"(?m)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", unquote_markdown(text))
+    return " ".join(stripped.split())
 
 
 def missing_sentences(sentences, verified_quotes, ignored_statements):

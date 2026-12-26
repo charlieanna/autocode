@@ -1416,6 +1416,113 @@ class SourceCitationRuleTests(unittest.TestCase):
         )
         self.assertEqual([], report_ok)
 
+    def test_blockquoted_linked_issue_out_of_scope_and_nested_quotes_validate_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = make_state("Review PR #166 against its linked issue.")
+            issue_text = "\n".join(
+                [
+                    "Issue #163: Grounded follow-up",
+                    "URL: https://github.com/o/r/issues/163",
+                    "",
+                    "Issue description:",
+                    "",
+                    "> Child of #157 (Pillar 4: grounded diagnosis fallback and retention pilot support).",
+                    ">",
+                    "> ```sh",
+                    "> python -m pytest tests/test_grounded_follow_up.py -q",
+                    "> ```",
+                    ">",
+                    "> ### Scope",
+                    ">",
+                    "> Steps 1 to 6 need no provider and can merge first.",
+                    "> - Steps 1 to 6 have no dependency.",
+                    "> - #161: an attempt resolved through a follow-up is preceded by a `grading_follow_up` event.",
+                    "> > Provisional grades must never award mastery",
+                    "> > on replay across 2 retries.",
+                ]
+            )
+            records = [
+                {"id": "task:0", "kind": "task", "text": "Review PR #166 against its linked issue."},
+                {"id": "issue:o:r:163", "kind": "linked issue", "text": issue_text},
+            ]
+            draft = body(
+                [
+                    {
+                        "id": "C1",
+                        "criterion": (
+                            "Review PR #166 against its linked issue and verify provisional grades never award "
+                            "mastery on replay across 2 retries."
+                        ),
+                        "verification_method": "Inspect diff and tests",
+                        "sources": [
+                            {"source_id": "task:0", "quote": "Review PR #166 against its linked issue."},
+                            {
+                                "source_id": "issue:o:r:163",
+                                "quote": "Provisional grades must never award mastery on replay across 2 retries.",
+                            },
+                        ],
+                    }
+                ]
+            )
+            raw_trace = {
+                "out_of_scope": [
+                    {
+                        "source_id": "issue:o:r:163",
+                        "quote": "Child of #157 (Pillar 4: grounded diagnosis fallback and retention pilot support).",
+                        "reason": "Parent tracking metadata",
+                    },
+                    {
+                        "source_id": "issue:o:r:163",
+                        "quote": "Steps 1 to 6 need no provider and can merge first.",
+                        "reason": "Rollout sequencing note",
+                    },
+                    {
+                        "source_id": "issue:o:r:163",
+                        "quote": "Steps 1 to 6 have no dependency.",
+                        "reason": "Dependency note",
+                    },
+                    {
+                        "source_id": "issue:o:r:163",
+                        "quote": "#161: an attempt resolved through a follow-up is preceded by a `grading_follow_up` event.",
+                        "reason": "Sibling issue #161 note",
+                    },
+                ],
+                "negation_waivers": [],
+            }
+            output = root / "review.json"
+            output.write_text(json.dumps({"source_trace": raw_trace}))
+            events = root / "review.jsonl"
+            events.write_text(json.dumps({"type": "item.completed"}) + "\n")
+            sealed = trace.reviewed(
+                state,
+                draft,
+                raw_trace,
+                {"stage": "finalize_plan", "output": str(output), "events": str(events)},
+                records,
+            )
+            trace.verify(state, sealed, records, ready=True)
+
+            # Survival still enforces numbers/negations on cited blockquoted linked-issue sentences.
+            broken = body(
+                [
+                    {
+                        "id": "C1",
+                        "criterion": "Review PR #166 against its linked issue and check provisional grades.",
+                        "verification_method": "Inspect diff",
+                        "sources": draft["acceptance_criteria"][0]["sources"],
+                    }
+                ]
+            )
+            with self.assertRaisesRegex(ValueError, "changed a number.*2|dropped the source's negation"):
+                trace.reviewed(
+                    state,
+                    broken,
+                    raw_trace,
+                    {"stage": "finalize_plan", "output": str(output), "events": str(events)},
+                    records,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
