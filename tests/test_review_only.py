@@ -709,6 +709,8 @@ class RuleTests(unittest.TestCase):
         # the stages it removes, the clients it archives): every part a proposal commits to gets a judgment.
         self.assertIn("one row for every part it commits to", rule)
         self.assertIn('"judgment": "holds", "needs change" or "blocks"', rule)
+        self.assertIn("Unsettled parts go in unverified", rule)
+        self.assertIn("deferred parts go in remaining_work", rule)
         self.assertEqual("", review_only.instruction({"settings": {}}))
 
 

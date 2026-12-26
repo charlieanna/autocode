@@ -66,15 +66,16 @@ The shape of {report}:
    or the lines and the rule they break"}}],
  "tests_run": ["each command run, and where"]}}
 For a proposal (or a pull request/change accompanied by a linked issue in linked_issues) the report also
-holds "parts": one row for every part it commits to, or every requirement the linked issue asks the change
-to satisfy in this PR (each section, step, removal, requirement, target and gate), in source order.
-List unsettled parts in unverified and deferred parts in remaining_work. For settled parts use
+holds "parts": one row for every part it commits to that the evidence settles, or every settled requirement
+the linked issue asks the change to satisfy in this PR (each section, step, removal, requirement, target and
+gate), in source order. Unsettled parts go in unverified and deferred parts go in remaining_work. For settled
+parts use
 {{"part": "its heading or number and what it commits to", "judgment": "holds", "needs change" or "blocks",
  "findings": ["F1"], "why": "one line: the evidence, or the finding that settles it"}}
 A part that holds names no finding; one that needs change names its advisory findings, and one that blocks
 its blocking findings. Judge each part against what the repository already relies on, as well as its own
 claims: the interfaces and clients that use what it changes or removes, and the decisions recorded in the
-repository that it would reverse. A part no row judges was not reviewed, and the review is not complete.
+repository that it would reverse. A part omitted from all three lists was not reviewed.
 Order the findings most consequential first: the one that most changes whether the change should merge, or
 the proposal be built, comes first.
 A blocking finding must be fixed before merge: a behavior that regresses, a broken invariant, an
