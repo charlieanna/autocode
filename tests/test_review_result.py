@@ -37,6 +37,8 @@ class ReviewResultTests(unittest.TestCase):
                 self.assertIn("pull request", " ".join(stale["reasons"]).lower())
                 client.pull_request.side_effect = OSError("offline")
                 self.assertEqual("unknown", review_result.inspect(result, root, "source-a")["freshness"])
+                missing = {**result, "pull_request": {**result["pull_request"], "head_commit": None}}
+                self.assertEqual("stale_or_unverified", review_result.inspect(missing, root, "source-a")["freshness"])
 
     def test_current_missing_modified_unbound_and_unsafe_reports(self):
         with tempfile.TemporaryDirectory() as tmp:

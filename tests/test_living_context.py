@@ -133,10 +133,20 @@ class LivingContextTests(unittest.TestCase):
 
     def test_long_discovered_documents_are_marked_for_full_inspection(self):
         (self.consumer / "design.md").write_text("Background. " * 200 + "The retry limit is three.\n")
+        for number in range(6):
+            (self.consumer / f"notes-{number}.md").write_text("Other project guidance.\n")
         base = self.commit()
         data = living_context.for_stage({"workspace": str(self.consumer), "base_commit": base, "task": "retry"})
         self.assertIn("design.md", data["base"]["truncated"])
         self.assertNotIn("retry limit", data["base"]["sources"]["design.md"])
+        self.assertTrue(data["base"]["other_sources"])
+
+    def test_unsafe_context_at_the_base_revision_is_reported(self):
+        (self.consumer / "CONTEXT.md").symlink_to(self.primary / "secret")
+        (self.consumer / "SYSTEM.md").write_bytes(b"x" * (living_context.MAX_SYSTEM_CONTEXT_BYTES + 1))
+        base = self.commit()
+        state = {"workspace": str(self.consumer), "base_commit": base, "task": "fix"}
+        self.assertCountEqual(["CONTEXT.md", "SYSTEM.md"], living_context.for_stage(state)["base"]["unavailable"])
 
     def test_compare_exact_pr_revisions_even_if_working_copy_lacks_the_old_decision(self):
         docs = self.consumer / "docs"
@@ -197,6 +207,55 @@ class LivingContextTests(unittest.TestCase):
             (self.consumer / "local-alias").symlink_to(local, target_is_directory=True)
             (settings / "config.toml").write_text('system-context = "local-alias/SYSTEM.md"\n')
             self.assertIsNone(living_context.resolve_system_context(self.consumer))
+
+    def test_a_changed_external_system_is_not_substituted_for_the_pinned_one(self):
+        self._write_catalog(self.primary, self.consumer)
+        original = self.primary / "SYSTEM.md"
+        original.write_text("The worker owns retries.\n")
+        settings = self.consumer / ".autocode"
+        settings.mkdir()
+        (settings / "config.toml").write_text('system-context = "../primary-repo/SYSTEM.md"\n')
+        state = {"workspace": str(self.consumer), "task": "Review retries"}
+        with patch.dict(os.environ, {"AUTOCODE_HOME": str(self.autocode_home)}):
+            living_context.install(state, self.consumer)
+            cache = settings / "cache/system-context.md"
+            cache.write_text("Replaced cache.\n")
+            original.write_text("The API owns retries.\n")
+            data = living_context.for_stage(state)
+            self.assertNotIn("system_context", data)
+            self.assertIn("system-context", data["unavailable"])
+            self.assertEqual("Replaced cache.\n", cache.read_text())
+
+    def test_pr_context_reports_unavailable_revisions_and_keeps_a_pinned_system(self):
+        self._write_catalog(self.primary, self.consumer)
+        (self.primary / "SYSTEM.md").write_text("Only the worker retries.\n")
+        settings = self.consumer / ".autocode"
+        settings.mkdir()
+        (settings / "config.toml").write_text('system-context = "../primary-repo/SYSTEM.md"\n')
+        (self.consumer / "design.md").write_text("Retries are bounded.\n")
+        base = self.commit()
+        state = {"workspace": str(self.consumer), "settings": {"review_only": True}}
+        with patch.dict(os.environ, {"AUTOCODE_HOME": str(self.autocode_home)}):
+            living_context.install(state, self.consumer)
+            linked = [{"id": "pr:acme:api:7", "base_commit": base, "head_commit": "f" * 40}]
+            data = living_context.for_stage(state, linked)
+            self.assertEqual(["f" * 40], data["proposal"]["unavailable"])
+            self.assertIn("Only the worker retries", data["system_context"]["text"])
+            missing = living_context.for_stage(state, [{"id": "pr:acme:api:7"}])
+            self.assertCountEqual(["base_commit", "head_commit"], missing["unavailable"])
+            multiple = living_context.for_stage(state, linked + [{"id": "pr:acme:api:8"}])
+            self.assertIn("Identify the intended PR", multiple["unavailable"][0])
+            (settings / "cache/system-context.md").write_text("Changed cache.\n")
+            (self.primary / "SYSTEM.md").write_text("Changed source.\n")
+            self.assertIn("system-context", living_context.for_stage(state, linked)["unavailable"])
+
+    def test_unreadable_agent_instructions_are_preserved(self):
+        (self.consumer / "AGENTS.md").write_bytes(b"\xff")
+        state = {"workspace": str(self.consumer), "task": "Fix retry"}
+        result = living_context.for_stage(state)
+        self.assertIn("AGENTS.md", result["unavailable"])
+        self.assertNotIn("instructions", result["documentation"])
+        self.assertEqual(b"\xff", (self.consumer / "AGENTS.md").read_bytes())
 
     def test_external_system_context_requires_registered_catalog_and_stages_private_cache(self) -> None:
         sys_text = "# System Contracts\n- gRPC StepwiseService.SubmitAttempt preserves replay nonces.\n"

@@ -745,17 +745,37 @@ class ResultTests(unittest.TestCase):
             self.assertIn("findings", review_only.builder_note(state))
 
     def test_unresolved_pr_target_cannot_be_replaced_by_a_local_approval(self):
+        import autocode_source_log as source_log
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / review_only.REPORT
             path.parent.mkdir()
             state = {"workspace": str(root), "task": "Review this PR", "settings": {"review_only": True}}
+            packet = {}
+            source_log.add_linked_context(state, packet, "builder")
+            self.assertIn("could not be uniquely identified", packet["review_target_unavailable"])
             report = {"verdict": "approve", "findings": []}
             path.write_text(json.dumps(report))
             self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
             report.update(verdict="requirements_unverified", unverified=["The requested PR could not be identified."])
             path.write_text(json.dumps(report))
             self.assertFalse(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+
+    def test_unverified_verdict_requires_details_and_retries_are_bounded(self):
+        import autocode_stray_writes as stray_writes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            path.write_text(json.dumps({"verdict": "requirements_unverified", "findings": []}))
+            state = {"workspace": str(root), "settings": {"review_only": True}}
+            for _ in range(review_only.DIRECT_RETRIES):
+                self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+                self.assertIn("missing evidence", review_only.builder_note(state))
+            with self.assertRaises(stray_writes.StrayWrites):
+                review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root)
 
     def test_material_gap_survives_a_completed_review_and_not_the_next_turn(self):
         with tempfile.TemporaryDirectory() as directory:

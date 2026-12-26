@@ -210,6 +210,8 @@ class CatalogContextTests(unittest.TestCase):
         receipt = json.loads((Path(self.state["run_dir"]) / "planning/source-catalog.json").read_text())
         self.assertEqual(found["unreadable"], receipt["unreadable"])
         self.assertEqual(found, context.context(self.state))
+        review = context.context({**self.state, "settings": {"review_only": True}})
+        self.assertIn(context.UNREADABLE_INSTRUCTION, review["instruction"])
 
     def test_a_folder_past_the_depth_bound_is_recorded_and_intake_continues(self):
         deep = self.repo.parent.joinpath("snapshot", *(f"level-{n}" for n in range(2, catalog.MAX_DEPTH + 1)))
@@ -289,6 +291,11 @@ class CatalogContextTests(unittest.TestCase):
         self.assertEqual([citation], [item["reference"] for item in evidence])
         self.assertEqual(row["head"], evidence[0]["revision"])
         self.assertIn("module example.test/api", evidence[0]["text"])
+        from units import autoplanner
+
+        prompt, _ = autoplanner.context(state, "draft_plan", Path(state["run_dir"]) / "state.json")
+        planner = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+        self.assertEqual(evidence, planner["catalog_evidence"])
 
         (self.repo / "go.mod").write_text("module example.test/changed\n")
         stale = packet("tester")["catalog_evidence"][0]
