@@ -778,6 +778,21 @@ class ModuleTimeoutTests(unittest.TestCase):
                     code = run_suite.main(["--exclusions", str(root / "none.json"), "--jobs", "2", *argv])
                 self.assertEqual((0, expected), (code, given))
 
+    def test_a_nonfinite_or_negative_module_timeout_is_a_usage_error_not_no_bound(self):
+        # 0 is the documented "no limit" spelling; nan and negative values fell through the
+        # `override > 0` check in module_timeouts and silently removed the #4011 bound, and
+        # inf set a bound no module could ever reach. Refuse them before anything runs.
+        for value in ("nan", "inf", "-inf", "-5"):
+            with (
+                self.subTest(value=value),
+                mock.patch.object(run_suite, "compile_runtime") as compile_runtime,
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                run_suite.main(["--jobs", "2", "--module-timeout", value])
+            self.assertEqual(2, raised.exception.code)
+            compile_runtime.assert_not_called()
+
     def test_the_default_bounds_cover_the_longest_modules_measured_on_hosted_linux(self):
         # The bound is only useful if a genuinely long module still finishes inside it (#4011's evidence, 2026-11-21).
         self.assertGreater(run_suite.FAST_MODULE_TIMEOUT, 2551 * 1.25)
