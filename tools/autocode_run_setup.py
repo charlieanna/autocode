@@ -561,6 +561,11 @@ def resolve(runner, args, parser):
         project_memory_lifecycle.install(state, getattr(args, "_project_memory_input", None))
         # What earlier runs learned about the repository, frozen for this run (#2943).
         project_notes_lifecycle.install(state, project_notes_lifecycle.load(workspace))
+        try:
+            from . import autocode_living_context as living_context
+        except ImportError:
+            import autocode_living_context as living_context
+        living_context.install(state, workspace, getattr(args, "system_context", None))
         interaction_timing.begin(state, getattr(args, "_interaction_launched_at", None) or state["created_at"])
         isolated = {} if local_requirements else task_workspaces.metadata(workspace)
         if isolated:

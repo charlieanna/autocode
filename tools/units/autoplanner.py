@@ -1373,6 +1373,11 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         "planning": exchange,
         "budget": prompts.get("fragments/autoplanner/context.md").format(review_call_limit(state) or "Unlimited"),
         "execution_budget": planning_time.context(state),
+        **(
+            {"private_source_exceptions": state["private_source_exceptions"]}
+            if state.get("private_source_exceptions")
+            else {}
+        ),
         "recovery_context": state.get("recovery_context"),
     }
     if inv_guidance := stuck_job.guidance_payload(state, stage):
@@ -1412,11 +1417,15 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
             import autocode_project_memory_lifecycle as project_memory
         packet["project_memory"] = project_memory.context(state)
     try:
+        from .. import autocode_living_context as living_context
         from .. import autocode_project_notes_lifecycle as project_notes
     except ImportError:
+        import autocode_living_context as living_context
         import autocode_project_notes_lifecycle as project_notes
     if notes := project_notes.for_stage(state, stage):
         packet["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
+    if living := living_context.for_stage(state):
+        packet["living_context"] = living
     if outer_context := agent_context.for_stage(state, stage):
         packet["outer_agent_context"] = outer_context
     turn = requirement_cues.new_workflow_turn(state)

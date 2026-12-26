@@ -42,6 +42,7 @@ CONTRACT_PURE_KEYS: tuple[str, ...] = (
     "goal_contract",
     "linked_issues",
     "linked_issues_note",
+    "living_context",
     "output_transport",
     "package",
     "project_memory",

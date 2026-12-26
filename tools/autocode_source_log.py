@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 import hashlib
+from urllib.parse import urlsplit
 
 try:
     from . import autocode_conversation as conversation
@@ -173,6 +174,24 @@ def _linked_issue_authentic(record: dict, live: dict) -> bool:
     if hashlib.sha256(text.encode()).hexdigest() != record.get("sha256"):
         return False
     ident_lower = record["id"].lower()
+    if parent.get("kind") == linked_issues.LINKED_ISSUE_KIND:
+        parts = str(parent.get("id") or "").split(":")
+        if len(parts) != 4 or parts[0] != "pr" or not parts[3].isdigit() or not ident_lower.startswith("issue:"):
+            return False
+        parsed = urlsplit(str(parent.get("url") or ""))
+        host = (parsed.hostname or "github.com").lower()
+        port = 443 if parsed.port is None else parsed.port
+        return any(
+            link["id"].lower() == ident_lower
+            for link in linked_issues.extract_pr_issue_links(
+                parent.get("text") or "",
+                parts[1],
+                parts[2],
+                host=host,
+                port=port,
+                exclude_numbers={int(parts[3])},
+            )
+        )
     for link in linked_issues.extract_links(parent["text"]):
         if link["id"].lower() == ident_lower or (
             link["route"] == "issues"
