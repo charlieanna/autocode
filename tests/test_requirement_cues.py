@@ -111,6 +111,46 @@ class RequirementBlockTests(unittest.TestCase):
         self.assertEqual(["- " + text for text in boundaries], missing)
         check_requirement_handoff({"task": task}, report(inherited, *boundaries))
 
+    def test_blockquoted_issue_fences_headings_blank_lines_and_bullets_split_like_plain_markdown(self):
+        task = "\n".join(
+            [
+                "Issue #163: Grounded follow-up",
+                "Issue description:",
+                "",
+                "> Child of #157 (Pillar 4: grounded diagnosis fallback).",
+                ">",
+                "> ```sh",
+                "> python -m pytest -q  # must never leak as a cue sentence",
+                "> ```",
+                ">",
+                "> ### Scope",
+                ">",
+                "> Steps 1 to 6 must run without a provider.",
+                "> - First bullet must preserve replay",
+                "> - Second bullet must reject drift",
+                "> > Nested quote wrapped",
+                "> > across two lines must stay intact.",
+            ]
+        )
+        self.assertEqual(
+            [
+                "Steps 1 to 6 must run without a provider.",
+                "- First bullet must preserve replay",
+                "- Second bullet must reject drift",
+                "Nested quote wrapped\nacross two lines must stay intact.",
+            ],
+            cue_sentences(task),
+        )
+        check_requirement_handoff(
+            {"task": task},
+            report(
+                "Steps 1 to 6 must run without a provider.",
+                "First bullet must preserve replay",
+                "Second bullet must reject drift",
+                "Nested quote wrapped across two lines must stay intact.",
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

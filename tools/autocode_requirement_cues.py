@@ -29,11 +29,13 @@ try:
     from . import autocode_requirements_review as requirements_review
     from . import autocode_source_log as source_log
     from .autocode_conversation import task_user_texts
+    from .autocode_requirement_coverage import unquote_markdown as unquote_markdown
 except ImportError:
     import autocode_linked_designs as linked_designs
     import autocode_requirements_review as requirements_review
     import autocode_source_log as source_log
     from autocode_conversation import task_user_texts
+    from autocode_requirement_coverage import unquote_markdown as unquote_markdown
 
 CUE = re.compile(r"\b(must not|must|never|do not|don't|required|exactly|only)\b", re.I)
 _CUE_WORDS = {"must", "not", "never", "do", "don't", "dont", "required", "requires", "requiring", "exactly", "only"}
@@ -103,6 +105,29 @@ def _without_label_headings(text, *, checklist=False):
     return "\n".join(out)
 
 
+_QUOTE_DEPTH = re.compile(r"^[ \t]*((?:>[ \t]?)*)")
+
+
+def _unquote_blocks(text: str) -> str:
+    """Strip leading Markdown ``>`` prefixes while separating adjacent lines whose quote nesting depth changes."""
+    out: list[str] = []
+    prev_depth: int | None = None
+    for line in str(text or "").splitlines():
+        match = _QUOTE_DEPTH.match(line)
+        prefix = match.group(1) if match else ""
+        depth = prefix.count(">")
+        rest = line[len(prefix) :]
+        if not rest.strip():
+            out.append("")
+            prev_depth = None
+            continue
+        if prev_depth is not None and depth != prev_depth:
+            out.append("")
+        out.append(rest)
+        prev_depth = depth
+    return "\n".join(out)
+
+
 def _outside_fences(text):
     """The text between fenced blocks, piece by piece."""
     pieces, start = [], 0
@@ -123,7 +148,7 @@ def sentences(text, *, checklist=False):
     # in the brief, so no verbatim quote could cover it.
     parts = [
         part
-        for piece in _outside_fences(str(text or ""))
+        for piece in _outside_fences(_unquote_blocks(text))
         for block in _BLOCK_BOUNDARY.split(piece)
         for part in re.split(r"(?<=[.!?])\s+", _without_label_headings(block, checklist=checklist).strip())
     ]

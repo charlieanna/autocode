@@ -56,7 +56,7 @@ try:
     from . import autocode_source_log as source_log
     from . import autocode_source_metadata as source_metadata
     from . import autocode_util as util
-    from .autocode_requirement_coverage import requirement_coverage_text
+    from .autocode_requirement_coverage import requirement_coverage_text, unquote_markdown
 except ImportError:
     import autocode_brief_acceptance as acceptance
     import autocode_brief_literals as brief_literals
@@ -67,7 +67,7 @@ except ImportError:
     import autocode_source_log as source_log
     import autocode_source_metadata as source_metadata
     import autocode_util as util
-    from autocode_requirement_coverage import requirement_coverage_text
+    from autocode_requirement_coverage import requirement_coverage_text, unquote_markdown
 
 FRAMING_HEADERS = (source_log.PERSON_HEADER, source_log.CONVERSATION_HEADER)
 
@@ -149,14 +149,14 @@ def quoted(quote, text) -> bool:
     """Whether ``quote`` appears in ``text`` word for word; runs of whitespace and ``> `` line prefixes match (#1777).
 
     A hard-wrapped brief puts line breaks inside its sentences, and a formatted linked issue prefixes lines with ``> ``;
-    a model quoting a sentence across lines omits those prefixes."""
+    a model quoting a sentence across lines omits those prefixes (including nested blockquotes)."""
     needle = " ".join(str(quote).split())
     if not needle:
         return False
     raw = str(text)
     if needle in " ".join(raw.split()):
         return True
-    return needle in " ".join(re.sub(r"(?m)^[ \t]*>[ \t]?", " ", raw).split())
+    return needle in " ".join(unquote_markdown(raw).split())
 
 
 def is_framing_quote(quote: str) -> bool:

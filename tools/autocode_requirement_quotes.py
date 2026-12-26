@@ -26,9 +26,9 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
-    from .autocode_requirement_cues import coverage_checklist, sentences
+    from .autocode_requirement_cues import coverage_checklist, sentences, unquote_markdown
 except ImportError:
-    from autocode_requirement_cues import coverage_checklist, sentences
+    from autocode_requirement_cues import coverage_checklist, sentences, unquote_markdown
 
 
 def _span(quote: str, text: str) -> str | None:
@@ -41,11 +41,11 @@ def _span(quote: str, text: str) -> str | None:
 
 
 def _blockquote_span(quote: str, text: str) -> str | None:
-    """``quote`` inside Markdown ``> ``-prefixed lines, returning the exact verbatim slice of ``text``."""
+    """``quote`` inside Markdown ``> ``-prefixed lines (including nested blockquotes), returning the exact verbatim slice of ``text``."""
     words = quote.split()
     if not words or ">" not in text:
         return None
-    sep = r"(?:\s*\n[ \t]*>[ \t]?|\s)+"
+    sep = r"(?:\s*\n[ \t]*(?:>[ \t]?)+|\s)+"
     match = re.search(sep.join(map(re.escape, words)), text)
     return match.group(0) if match else None
 
@@ -134,8 +134,7 @@ _MARKUP_CHARS = "`'\"\u201c\u201d\u2018\u2019"
 
 def _strip_markup(text: str) -> str:
     """Remove backticks, quote marks and Markdown ``> `` prefixes; collapse whitespace."""
-    without_quotes = re.sub(r"(?m)^[ \t]*>[ \t]?", " ", text)
-    cleaned = "".join(c for c in without_quotes if c not in _MARKUP_CHARS)
+    cleaned = "".join(c for c in unquote_markdown(text) if c not in _MARKUP_CHARS)
     return " ".join(cleaned.split())
 
 
