@@ -463,7 +463,7 @@ def fetch_linked_records(
         kind = "pull" if link["route"] == "pull" else "issue"
         try:
             if kind == "pull":
-                data = client.pull_request_with_comments(ref)
+                data = client.pull_request_with_comments(ref, include_reviews=True)
             else:
                 try:
                     data = client.issue(ref)
@@ -471,7 +471,7 @@ def fetch_linked_records(
                     if "is a pull request" not in str(error):
                         raise
                     kind = "pull"
-                    data = client.pull_request_with_comments(ref)
+                    data = client.pull_request_with_comments(ref, include_reviews=True)
         except (github.GitHubError, OSError, ValueError, subprocess.SubprocessError):
             continue
         rendered = brief(ref, data, kind=kind)

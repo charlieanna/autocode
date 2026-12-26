@@ -258,17 +258,26 @@ class Client:
             raise GitHubError("GitHub returned an invalid pull request")
         return result
 
-    def pull_request_with_comments(self, ref: IssueRef, max_comments: int = 30) -> dict:
-        """Read a pull request with up to max_comments of its recent conversation, review and inline comments."""
+    def pull_request_with_comments(
+        self,
+        ref: IssueRef,
+        max_comments: int = 30,
+        *,
+        include_reviews: bool = False,
+    ) -> dict:
+        """Read a pull request with up to max_comments of its recent conversation (and optional review) comments."""
         pull = self.pull_request(ref)
         comments_list = self._newest_comments(ref, pull.get("comments"), max_comments)
+        if not include_reviews:
+            return {**pull, "comments_list": comments_list}
         per_page = min(max(max_comments, 1), 100) if max_comments else 0
         reviews_list: list[dict] = []
         review_comments_list: list[dict] = []
         if per_page:
             try:
                 rows = self._call(
-                    "GET", f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/reviews?per_page={per_page}"
+                    "GET",
+                    f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/reviews?per_page={per_page}&page=1",
                 )
                 if isinstance(rows, list):
                     reviews_list = [row for row in rows if isinstance(row, dict)][-max_comments:]
@@ -278,7 +287,8 @@ class Client:
             if isinstance(rc_total, int) and rc_total > 0:
                 try:
                     rows = self._call(
-                        "GET", f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/comments?per_page={per_page}"
+                        "GET",
+                        f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/comments?per_page={per_page}&page=1",
                     )
                     if isinstance(rows, list):
                         review_comments_list = [row for row in rows if isinstance(row, dict)][-max_comments:]

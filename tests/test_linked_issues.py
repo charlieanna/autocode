@@ -412,7 +412,7 @@ class LinkedIssueIntakeTests(unittest.TestCase):
                         }
                     ],
                 ),
-                "/repos/acme/widget/pulls/77/reviews?per_page=30": (
+                "/repos/acme/widget/pulls/77/reviews?per_page=30&page=1": (
                     200,
                     [
                         {
@@ -423,7 +423,7 @@ class LinkedIssueIntakeTests(unittest.TestCase):
                         }
                     ],
                 ),
-                "/repos/acme/widget/pulls/77/comments?per_page=30": (
+                "/repos/acme/widget/pulls/77/comments?per_page=30&page=1": (
                     200,
                     [
                         {
