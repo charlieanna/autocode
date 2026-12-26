@@ -37,6 +37,7 @@ try:
     from . import autocode_change_report as report_text
     from . import autocode_change_review as change_review
     from . import autocode_git_staging as git_staging
+    from . import autocode_living_context as living_context
     from . import autocode_prompts as prompts
     from . import autocode_scratch_location as scratch_location
     from . import autocode_stage_guard as stage_guard
@@ -48,6 +49,7 @@ except ImportError:
     import autocode_change_report as report_text
     import autocode_change_review as change_review
     import autocode_git_staging as git_staging
+    import autocode_living_context as living_context
     import autocode_prompts as prompts
     import autocode_scratch_location as scratch_location
     import autocode_stage_guard as stage_guard
@@ -153,11 +155,15 @@ def _attempt(workspace, base_commit, evidence, changes, scope, args, choose_revi
     if reviewer.get("unavailable"):
         return discarded("model_failed", detail=reviewer["unavailable"])
     diff, cut = change_review.diff_text(workspace, base_commit)
+    living_rules = living_context.prompt_block(workspace, mode="simplify")
+    simplicity_rules = prompts.get("fragments/support/simplicity.md") + (
+        "\n\n" + living_rules.strip() if living_rules else ""
+    )
     model_prompt = PROMPT.format(
         test_command=command,
         scope=", ".join(scope),
         goal=f"Goal: {args.goal}\n" if args.goal else "",
-        rules=prompts.get("fragments/support/simplicity.md"),
+        rules=simplicity_rules,
         base=base_commit,
         diff=diff + ("\nThe diff is cut to fit; read the remaining changed files in the repository.\n" if cut else ""),
     )

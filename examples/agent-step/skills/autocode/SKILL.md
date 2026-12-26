@@ -505,6 +505,18 @@ an `error` (exit 2). Follow `next.action`: after `--apply` (`next.action` is `re
 re-read every file in `modified_files` before editing any of them again, because your copies are stale
 (`none` when nothing was written). `undo.command` restores them.
 
+## Living context (`CONTEXT.md` and `SYSTEM.md`)
+
+When a repository keeps `CONTEXT.md` (or `.autocode/CONTEXT.md` / `docs/CONTEXT.md`) or a shared
+cross-repository `SYSTEM.md` (in-repo or staged at `.autocode/cache/system-context.md` via
+`system-context` in `.autocode/config.toml`), AutoCode runs, `verify` and `simplify` read them
+automatically to check behavioral invariants, architecture boundaries, cross-repo contracts and
+recorded decisions. When you edit code directly outside an AutoCode run and a user-confirmed change
+alters user-visible behavior, module boundaries, cross-repo contracts or architectural decisions,
+update `CONTEXT.md` (and `SYSTEM.md` when in scope) in place in the same diff—replacing superseded
+rules rather than appending a task log, and recording only human-confirmed decisions—and pass
+`CONTEXT.md` / `SYSTEM.md` in `--files` when running `autocode agent-step verify`.
+
 ## Never
 
 - approve, revise, answer, continue, pause, resume, follow up or open a pull request

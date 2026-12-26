@@ -166,11 +166,15 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             ),
         }
     try:
+        from . import autocode_living_context as living_context
         from . import autocode_project_notes_lifecycle as project_notes
     except ImportError:
+        import autocode_living_context as living_context
         import autocode_project_notes_lifecycle as project_notes
     if notes := project_notes.for_stage(state, stage):
         base["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
+    if living := living_context.for_stage(state):
+        base["living_context"] = living
     if outer_context := agent_context.for_stage(state, stage):
         base["outer_agent_context"] = outer_context
     current = source_scope.snapshot(Path(state["workspace"]), state, base_snapshot=support.snapshot)
@@ -487,6 +491,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             instruction += support.REVIEW_DECISIONS
     if base.get("project_notes"):
         instruction += project_notes.RULE
+    if base.get("living_context"):
+        instruction += living_context.STAGE_RULE
     # No previous transcripts or history array is forwarded; exact goals are never truncated.
     contract_milestones = ((state.get("goal_contract") or {}).get("body") or {}).get("milestones")
     single_trivial_milestone = (

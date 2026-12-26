@@ -47,6 +47,19 @@ _NON_ISSUE_HASH = re.compile(
     r"\b(?:section|step|item|part|line|rule|phase|milestone|task|attempt|round|turn)s?\s+$",
     re.I,
 )
+_IMPLICIT_PR_REF = re.compile(
+    r"```.*?(?:```|$)"
+    r"|`[^`\n]+`"
+    r"|(?P<phrase>\b(?:(?:this|the|my|our|current|open)\s+(?:pull\s+request|pr)|review\s+(?:pull\s+request|pr))\b)",
+    re.I | re.S,
+)
+_PR_DESC_MARKER = "\nPull request description:\n\n"
+_PR_NEXT_SECTIONS = (
+    "\n\nComments (",
+    "\n\nReviews (",
+    "\n\nInline review comments (",
+    "\n\nNote from the maintainer running this task:",
+)
 
 
 def _quote(text: str, limit: int) -> str:
@@ -109,6 +122,37 @@ def brief(ref, issue: dict, note: str | None = None, *, kind: str = "issue") -> 
                 f"@{author} ({(comment.get('created_at') or '')[:10]}):",
                 _quote(comment.get("body") or "", MAX_COMMENT),
             ]
+    if kind == "pull":
+        reviews = [
+            row
+            for row in (issue.get("reviews_list") or ())
+            if isinstance(row, dict)
+            and ((row.get("body") or "").strip() or row.get("state") in ("APPROVED", "CHANGES_REQUESTED"))
+        ]
+        if reviews:
+            lines += ["", f"Reviews ({len(reviews)}):"]
+            for row in reviews:
+                author = (row.get("user") or {}).get("login", "unknown")
+                state_label = (row.get("state") or "COMMENTED").strip()
+                when = (row.get("submitted_at") or row.get("created_at") or "")[:10]
+                stamp = f" ({when})" if when else ""
+                body_text = (row.get("body") or "").strip() or f"({state_label})"
+                lines += ["", f"@{author} [{state_label}]{stamp}:", _quote(body_text, MAX_COMMENT)]
+        inline_comments = [
+            row
+            for row in (issue.get("review_comments_list") or ())
+            if isinstance(row, dict) and (row.get("body") or "").strip()
+        ]
+        if inline_comments:
+            lines += ["", f"Inline review comments ({len(inline_comments)}):"]
+            for row in inline_comments:
+                author = (row.get("user") or {}).get("login", "unknown")
+                path = (row.get("path") or "").strip()
+                line_no = row.get("line") or row.get("original_line")
+                where = f" on {path}:{line_no}" if path and line_no else (f" on {path}" if path else "")
+                when = (row.get("created_at") or "")[:10]
+                stamp = f" ({when})" if when else ""
+                lines += ["", f"@{author}{where}{stamp}:", _quote(row.get("body") or "", MAX_COMMENT)]
     if note:
         lines += ["", "Note from the maintainer running this task:", note.strip()]
     return "\n".join(lines) + "\n"
@@ -165,20 +209,16 @@ def extract_links(text: str) -> list[dict]:
     return links
 
 
-def resolve_review_refs(workspace: str | Path | None, text: str, *, api: str | None = None) -> str:
-    """Attach canonical ``origin`` GitHub URLs to short issue/PR references in a review brief."""
-    if not isinstance(text, str) or not workspace:
-        return text
-    if text.lstrip().startswith(
-        ("Resolve GitHub issue ", "Resolve GitHub pull request ", "Make this change to GitHub ")
-    ):
-        return text
+def _resolve_refs_in_text(
+    text: str,
+    host: str,
+    port: int,
+    origin_owner: str,
+    origin_repo_name: str,
+) -> str:
+    """Attach canonical ``origin`` GitHub URLs to short issue/PR references in ``text``."""
     if not any(m.group("repo_num") or m.group("kind_num") or m.group("hash_num") for m in _REVIEW_REF.finditer(text)):
         return text
-    origin = origin_repo(workspace, api=api)
-    if origin is None:
-        return text
-    host, port, origin_owner, origin_repo_name = origin
     authority = host if port == 443 else f"{host}:{port}"
     seen = {
         link["number"]
@@ -210,6 +250,114 @@ def resolve_review_refs(workspace: str | Path | None, text: str, *, api: str | N
         return f"{match.group(0)} (https://{authority}/{origin_owner}/{origin_repo_name}/{route}/{number})"
 
     return _REVIEW_REF.sub(replace, text)
+
+
+def current_branch(workspace: str | Path | None) -> str | None:
+    """Checked-out branch name of ``workspace``, or None when detached or unavailable."""
+    if not workspace:
+        return None
+    root = Path(workspace)
+    if not root.is_dir():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    branch = result.stdout.strip() if result.returncode == 0 else ""
+    return branch or None
+
+
+def resolve_review_refs(
+    workspace: str | Path | None,
+    text: str,
+    *,
+    api: str | None = None,
+    transport=None,
+) -> str:
+    """Attach canonical ``origin`` GitHub URLs to short or current-branch PR references in a review brief."""
+    if not isinstance(text, str) or not workspace:
+        return text
+    if text.lstrip().startswith(
+        ("Resolve GitHub issue ", "Resolve GitHub pull request ", "Make this change to GitHub ")
+    ):
+        return text
+    has_short_ref = any(
+        m.group("repo_num") or m.group("kind_num") or m.group("hash_num") for m in _REVIEW_REF.finditer(text)
+    )
+    implicit_match = (
+        None
+        if has_short_ref or extract_links(text)
+        else next((m for m in _IMPLICIT_PR_REF.finditer(text) if m.group("phrase")), None)
+    )
+    if not has_short_ref and implicit_match is None:
+        return text
+    origin = origin_repo(workspace, api=api)
+    if origin is None:
+        return text
+    host, port, origin_owner, origin_repo_name = origin
+    if has_short_ref:
+        return _resolve_refs_in_text(text, host, port, origin_owner, origin_repo_name)
+    if os.environ.get("AUTOCODE_DISABLE_LINKED_ISSUES") == "1" or implicit_match is None:
+        return text
+    branch = current_branch(workspace)
+    if not branch:
+        return text
+    try:
+        pulls = _client(api=api, transport=transport).open_pulls_for_head(origin_owner, origin_repo_name, head=branch)
+    except (github.GitHubError, OSError, ValueError, subprocess.SubprocessError):
+        return text
+    if len(pulls) != 1 or not isinstance(pulls[0].get("number"), int) or pulls[0]["number"] <= 0:
+        return text
+    authority = host if port == 443 else f"{host}:{port}"
+    url = f"https://{authority}/{origin_owner}/{origin_repo_name}/pull/{pulls[0]['number']}"
+    start, end = implicit_match.span("phrase")
+    return f"{text[:end]} ({url}){text[end:]}"
+
+
+def _unquote_pr_description(pr_text: str) -> str:
+    """Extract the unquoted PR description body from a rendered PR brief or raw body string."""
+    if not isinstance(pr_text, str) or not pr_text:
+        return ""
+    if pr_text.lstrip().startswith("Resolve GitHub pull request ") and _PR_DESC_MARKER in pr_text:
+        after = pr_text.split(_PR_DESC_MARKER, 1)[1]
+        cut = min((after.index(marker) for marker in _PR_NEXT_SECTIONS if marker in after), default=len(after))
+        quoted = after[:cut].strip()
+        lines = [line[2:] if line.startswith("> ") else ("" if line == ">" else line) for line in quoted.splitlines()]
+        body = "\n".join(lines).strip()
+        return "" if body == "(empty)" else body
+    return pr_text
+
+
+def extract_pr_issue_links(
+    pr_text: str,
+    owner: str,
+    repo: str,
+    *,
+    host: str = "github.com",
+    port: int = 443,
+    exclude_numbers: set[int] | frozenset[int] = frozenset(),
+) -> list[dict]:
+    """Origin issue links referenced in a PR's description (1-hop ground-truth requirements for PR reviews)."""
+    body = _unquote_pr_description(pr_text)
+    if not body:
+        return []
+    expanded = _resolve_refs_in_text(body, host.lower(), port, owner, repo)
+    return [
+        link
+        for link in extract_links(expanded)
+        if link["route"] == "issues"
+        and link["host"] == host.lower()
+        and link["port"] == port
+        and link["owner"].lower() == owner.lower()
+        and link["repo"].lower() == repo.lower()
+        and link["number"] not in exclude_numbers
+    ]
 
 
 def _remote_authority_and_repo(remote_url: str) -> tuple[str, int, str, str] | None:
@@ -342,4 +490,33 @@ def fetch_linked_records(
                 "sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
             }
         )
+        if kind == "pull":
+            for issue_link in extract_pr_issue_links(
+                rendered,
+                origin_owner,
+                origin_repo_name,
+                host=expected_host,
+                port=expected_port,
+                exclude_numbers={link["number"]},
+            ):
+                if issue_link["id"] in seen:
+                    continue
+                issue_ref = github.IssueRef(origin_owner, origin_repo_name, issue_link["number"])
+                try:
+                    issue_data = client.issue(issue_ref)
+                except (github.GitHubError, OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                issue_rendered = brief(issue_ref, issue_data, kind="issue")
+                seen.add(issue_link["id"])
+                records.append(
+                    {
+                        "id": issue_link["id"],
+                        "kind": LINKED_ISSUE_KIND,
+                        "parent_id": record_id,
+                        "url": issue_data.get("html_url") or issue_link["url"],
+                        "fetched_at": util.now(),
+                        "text": issue_rendered,
+                        "sha256": hashlib.sha256(issue_rendered.encode("utf-8")).hexdigest(),
+                    }
+                )
     return records

@@ -384,6 +384,118 @@ class LinkedIssueIntakeTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_pr_review_auto_detects_branch_pr_follows_one_hop_issues_and_renders_reviews(self):
+        server, handler = _serve_github(
+            {
+                "/repos/acme/widget/pulls?state=open&head=acme%3Afeat%2Fstrict-parse&per_page=10": (
+                    200,
+                    [{"number": 77, "title": "Add strict parser flag"}],
+                ),
+                "/repos/acme/widget/pulls/77": (
+                    200,
+                    {
+                        "number": 77,
+                        "title": "Add strict parser flag",
+                        "html_url": "https://github.com/acme/widget/pull/77",
+                        "body": "Fixes #42 and closes acme/widget#43.\n\nSee also `issue #99` and PR #78.",
+                        "comments": 1,
+                        "review_comments": 1,
+                    },
+                ),
+                "/repos/acme/widget/issues/77/comments?per_page=30&page=1": (
+                    200,
+                    [
+                        {
+                            "user": {"login": "commenter"},
+                            "created_at": "2026-12-20T10:00:00Z",
+                            "body": "Bystander comment mentioning #999 must not trigger 1-hop fetch.",
+                        }
+                    ],
+                ),
+                "/repos/acme/widget/pulls/77/reviews?per_page=30": (
+                    200,
+                    [
+                        {
+                            "user": {"login": "reviewer1"},
+                            "state": "CHANGES_REQUESTED",
+                            "submitted_at": "2026-12-21T08:00:00Z",
+                            "body": "Check empty buffer handling.",
+                        }
+                    ],
+                ),
+                "/repos/acme/widget/pulls/77/comments?per_page=30": (
+                    200,
+                    [
+                        {
+                            "user": {"login": "reviewer1"},
+                            "path": "src/parser.py",
+                            "line": 18,
+                            "created_at": "2026-12-21T08:01:00Z",
+                            "body": "Off-by-one when buffer is empty.",
+                        }
+                    ],
+                ),
+                "/repos/acme/widget/issues/42": (
+                    200,
+                    {
+                        "number": 42,
+                        "title": "Parser drops trailing zeros",
+                        "html_url": "https://github.com/acme/widget/issues/42",
+                        "body": "Keep trailing zero bytes; related to #500 (must not 2-hop fetch #500).",
+                        "comments": 0,
+                    },
+                ),
+                "/repos/acme/widget/issues/43": (
+                    200,
+                    {
+                        "number": 43,
+                        "title": "Document strict parser flag",
+                        "html_url": "https://github.com/acme/widget/issues/43",
+                        "body": "Add docstring and CLI note for --strict.",
+                        "comments": 0,
+                    },
+                ),
+            }
+        )
+        try:
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, {"AUTOCODE_GITHUB_API": f"http://127.0.0.1:{server.server_port}"}),
+            ):
+                root = Path(directory)
+                _init_origin_repo(root, "https://github.com/acme/widget.git")
+                subprocess.run(["git", "-C", str(root), "checkout", "-q", "-b", "feat/strict-parse"], check=True)
+
+                resolved = linked_issues.resolve_review_refs(root, "Please review this PR before merge.")
+                self.assertIn("https://github.com/acme/widget/pull/77", resolved)
+
+                state = {
+                    "workspace": str(root),
+                    "task": resolved,
+                    "user_events": [],
+                    "brief_feedback": [],
+                    "answers": {},
+                }
+                source_log.seed(state)
+                live_ids = [row["id"] for row in source_log.sources(state)]
+                self.assertEqual(
+                    ["task:0", "pr:acme:widget:77", "issue:acme:widget:42", "issue:acme:widget:43"],
+                    live_ids,
+                )
+                linked = {row["id"]: row["text"] for row in source_log.linked_issue_records(state)}
+                self.assertIn("Reviews (1):", linked["pr:acme:widget:77"])
+                self.assertIn("@reviewer1 [CHANGES_REQUESTED]", linked["pr:acme:widget:77"])
+                self.assertIn("Inline review comments (1):", linked["pr:acme:widget:77"])
+                self.assertIn("on src/parser.py:18", linked["pr:acme:widget:77"])
+                self.assertIn("Keep trailing zero bytes", linked["issue:acme:widget:42"])
+                self.assertIn("Add docstring and CLI note", linked["issue:acme:widget:43"])
+                # Code-fenced #99, bystander-comment #999, PR #78, and 2-hop #500 were never fetched as issues.
+                for skipped in ("/issues/99", "/issues/999", "/issues/500", "/issues/78"):
+                    self.assertFalse(any(skipped in path for path in handler.requests), skipped)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

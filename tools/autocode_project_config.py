@@ -34,6 +34,7 @@ from pathlib import Path
 
 try:
     from . import autocode_dev_server_config as dev_server_config
+    from . import autocode_living_context as living_context
     from . import autocode_names as names
     from . import autocode_project_memory as project_memory
     from . import autocode_project_memory_interface as memory_interface
@@ -41,6 +42,7 @@ try:
     from . import autocode_sensitive_paths as sensitive_paths
 except ImportError:
     import autocode_dev_server_config as dev_server_config
+    import autocode_living_context as living_context
     import autocode_names as names
     import autocode_project_memory as project_memory
     import autocode_project_memory_interface as memory_interface
@@ -96,7 +98,13 @@ EFFORTS = tuple(spelling.removeprefix("--") for key in EFFORTS for spelling in n
 KEYS = (*ENGINE, *MODELS, *EFFORTS, *COMMANDS, *BUDGETS)
 # Settings only a project file gives, with no flag: a team's rule a new run saves (autocode_required_approver),
 # and the command that serves its app (autocode_dev_server_config).
-FILE_ONLY = (required_approver.KEY, dev_server_config.KEY, sensitive_paths.KEY, "early-baseline")
+FILE_ONLY = (
+    required_approver.KEY,
+    dev_server_config.KEY,
+    sensitive_paths.KEY,
+    "early-baseline",
+    living_context.KEY,
+)
 
 _PROVIDER = (
     "the provider runs a command you installed, so a project cannot choose it: use --provider, "
@@ -245,6 +253,10 @@ def apply(actions, args, explicit, workspace, *, memory_input=None) -> dict[str,
             if not isinstance(value, bool):
                 raise ValueError(f"{source}: {key} must be true or false")
             args.early_baseline = value
+            applied[key] = source
+            continue
+        if key == living_context.KEY:
+            setattr(args, living_context.SETTING, living_context.checked(value, source))
             applied[key] = source
             continue
         action = actions["--" + key]

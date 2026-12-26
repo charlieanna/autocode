@@ -7,15 +7,19 @@ back, and refuses completion while one stays changed. Run tests and other code o
 never by its path in the scratch copy.
 
 Find the change under review from the request, and name it in change_under_review: a pull request (its
-text is in linked_issues when the request names one; read its diff with git, for example by fetching the
-pull request's head or branch, or with gh where it is signed in), a branch (git diff BASE...BRANCH), a
-commit or commit range, a patch file, or the uncommitted change (git diff HEAD). When the request names a
-proposal instead, an issue, a design document or a plan that says what to build (an issue's text is in
-linked_issues), the proposal is under review: judge what it commits to against the repository as it is
-now. Comments on it are context: a comment that names a concern does not settle it, and an earlier review's
-verdict, even one posted on the issue, decides nothing here. When the request names none, review the
-uncommitted change, or the current branch against the default branch when nothing is uncommitted. Ask the
-person only when two or more candidates fit and the request does not say which.
+text, review comments, and any origin GitHub issues its description links are in linked_issues when the
+request names one or asks to review the branch's open PR; read its diff with git, for example by fetching
+the pull request's head or branch, or with gh where it is signed in), a branch (git diff BASE...BRANCH), a
+commit or commit range, a patch file, or the uncommitted change (git diff HEAD). When a pull request or
+change under review is accompanied by a linked issue in linked_issues, judge the change against every
+requirement of that issue (not only the PR author's summary), as well as any repository CONTEXT.md or
+shared SYSTEM.md invariants, architecture boundaries and recorded decisions in living_context. When the
+request names a proposal instead, an issue, a design document or a plan that says what to build (an
+issue's text is in linked_issues), the proposal is under review: judge what it commits to against the
+repository as it is now. Comments on it are context: a comment that names a concern does not settle it,
+and an earlier review's verdict, even one posted on the issue, decides nothing here. When the request
+names none, review the uncommitted change, or the current branch against the default branch when nothing
+is uncommitted. Ask the person only when two or more candidates fit and the request does not say which.
 
 Check each claim the change or proposal makes that something you can run settles (a count, a size, a
 dependency, a benchmark figure, that code exists or is duplicated, that a goal fits its budget): measure it
@@ -45,8 +49,9 @@ The shape of {report}:
    "lines": [first, last], "summary": "what is wrong", "evidence": "how you know: a command and its result,
    or the lines and the rule they break"}}],
  "tests_run": ["each command run, and where"]}}
-For a proposal the report also holds "parts": one row for every part it commits to (each section, step,
-removal, target and gate), in the proposal's order:
+For a proposal (or a pull request/change accompanied by a linked issue in linked_issues) the report also
+holds "parts": one row for every part it commits to, or every requirement the linked issue asks the change
+to satisfy (each section, step, removal, requirement, target and gate), in source order:
 {{"part": "its heading or number and what it commits to", "judgment": "holds", "needs change" or "blocks",
  "findings": ["F1"], "why": "one line: the evidence, or the finding that settles it"}}
 A part that holds names no finding; one that needs change names its advisory findings, and one that blocks

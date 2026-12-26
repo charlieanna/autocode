@@ -162,6 +162,14 @@ class Client:
             raise GitHubError("Cannot reconcile pull-request identity for this branch")
         return result
 
+    def open_pulls_for_head(self, owner: str, repo: str, *, head: str) -> list[dict]:
+        """Open pull requests from ``owner:head`` (at most 10), used to identify ``review this PR``."""
+        query = urlencode({"state": "open", "head": f"{owner}:{head}", "per_page": 10})
+        result = self._call("GET", f"/repos/{owner}/{repo}/pulls?{query}")
+        if not isinstance(result, list) or any(not isinstance(row, dict) for row in result):
+            raise GitHubError("Cannot inspect open pull requests for this branch")
+        return result
+
     def repository(self, owner: str, repo: str) -> dict:
         result = self._call("GET", f"/repos/{owner}/{repo}")
         if not isinstance(result, dict):
@@ -251,9 +259,37 @@ class Client:
         return result
 
     def pull_request_with_comments(self, ref: IssueRef, max_comments: int = 30) -> dict:
-        """Read a pull request with up to max_comments of its most recent issue comments under "comments_list"."""
+        """Read a pull request with up to max_comments of its recent conversation, review and inline comments."""
         pull = self.pull_request(ref)
-        return {**pull, "comments_list": self._newest_comments(ref, pull.get("comments"), max_comments)}
+        comments_list = self._newest_comments(ref, pull.get("comments"), max_comments)
+        per_page = min(max(max_comments, 1), 100) if max_comments else 0
+        reviews_list: list[dict] = []
+        review_comments_list: list[dict] = []
+        if per_page:
+            try:
+                rows = self._call(
+                    "GET", f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/reviews?per_page={per_page}"
+                )
+                if isinstance(rows, list):
+                    reviews_list = [row for row in rows if isinstance(row, dict)][-max_comments:]
+            except GitHubError:
+                reviews_list = []
+            rc_total = pull.get("review_comments")
+            if isinstance(rc_total, int) and rc_total > 0:
+                try:
+                    rows = self._call(
+                        "GET", f"/repos/{ref.owner}/{ref.repo}/pulls/{ref.number}/comments?per_page={per_page}"
+                    )
+                    if isinstance(rows, list):
+                        review_comments_list = [row for row in rows if isinstance(row, dict)][-max_comments:]
+                except GitHubError:
+                    review_comments_list = []
+        return {
+            **pull,
+            "comments_list": comments_list,
+            "reviews_list": reviews_list,
+            "review_comments_list": review_comments_list,
+        }
 
     def pull_request_files(self, ref: IssueRef) -> list[dict]:
         """Every changed file, including GitHub's new-side patch anchors."""

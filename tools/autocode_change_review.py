@@ -40,6 +40,7 @@ from pathlib import Path
 
 try:
     from . import autocode_git_staging as git_staging
+    from . import autocode_living_context as living_context
     from . import autocode_model_identity as model_identity
     from . import autocode_project_config as project_config
     from . import autocode_prompts as prompts
@@ -51,6 +52,7 @@ try:
     from . import provider_conformance_transport as transport
 except ImportError:
     import autocode_git_staging as git_staging
+    import autocode_living_context as living_context
     import autocode_model_identity as model_identity
     import autocode_project_config as project_config
     import autocode_prompts as prompts
@@ -397,6 +399,7 @@ def prompt(
     files: list[str] | None = None,
     goal: str | None = None,
     plan_context: str | None = None,
+    living_block: str = "",
 ) -> str:
     shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "lost_tests")}
     shown |= {key: tests.get(key) for key in ("other_failures", "proven_by")}
@@ -405,7 +408,7 @@ def prompt(
         shown["preserved_by"] = tests["preserved_by"]
     if tests.get("doc_only"):
         shown["doc_only"] = True
-    goal_block = (f"## The requirement\n\n{goal}\n\n" if goal else "") + (plan_context or "")
+    goal_block = (f"## The requirement\n\n{goal}\n\n" if goal else "") + (plan_context or "") + living_block
     return prompts.get("verify-review.md").format(
         tests=json.dumps(shown, indent=2),
         base=base,
@@ -486,7 +489,17 @@ def review(
     )
     directory = evidence / "review"
     adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
-    review_prompt = prompt(tests, base, diff, cut, files=files, goal=goal, plan_context=plan_context)
+    living_block = living_context.prompt_block(workspace, mode="verify")
+    review_prompt = prompt(
+        tests,
+        base,
+        diff,
+        cut,
+        files=files,
+        goal=goal,
+        plan_context=plan_context,
+        living_block=living_block,
+    )
     if _needs_inline_schema(adapter):
         review_prompt += (
             "\n\nReturn only one JSON object (no markdown fences, no commentary) matching this JSON Schema:\n"
