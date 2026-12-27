@@ -2106,7 +2106,7 @@
 
 
 <h1 id="autocode-inside-your-coding-agent">AutoCode inside your coding agent<a class="headerlink" href="#autocode-inside-your-coding-agent" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/6a2ffb94a55b343bf316f027d8e5489d00aed684/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/5fe0b5f6ff4f2d8d3031fe6aa7eaca22f78840b2/README.md">← Back to README</a></p>
 <p>Keep working in Claude Code, Codex, Cursor or another coding agent. Once you have
 a change, ask <strong>"Use AutoCode to verify this change."</strong> In Claude Code you can
 also type <code>/autocode verify my changes</code>. The agent can reuse the goal, files and
@@ -2318,7 +2318,12 @@ document), the skill and the MCP instructions have the agent pass <code>--workfl
 resolves short <code>origin</code> issue/PR references too, keeping the request framed as a review so
 <code>linked_issues</code> carries the issue text): without <code>--workflow review</code> Requirements may still
 name a review, but the run is planned as a build and no stage reads the review's rule (seen
-reviewing issue #4549, 2026-12-04).</p>
+reviewing issue #4549, 2026-12-04). A finished review exposes <code>review_result</code> through the step
+and MCP. Its outcome is <code>approve</code>, <code>request_changes</code> or <code>requirements_unverified</code>. The last
+means the review completed but a material requirement remains unknown, so approval is withheld.
+Its summary includes the checked evidence and remaining work. A confirmed blocker takes precedence.
+For a PR, <code>freshness</code> also checks its current base and head. An unavailable or changed PR cannot
+be reported as current.</p>
 <p>A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's <code>start -- FLAGS</code>, the MCP server's own command line); later
 calls use the run's saved settings. Each call is recorded in the run's
@@ -2419,7 +2424,7 @@ claude plugin install autocode@autocode
 latest GitHub release). Both find it through the repository's <code>skills.sh.json</code> and its
 <code>examples/agent-step/skills/autocode</code> directory.</p>
 <p>The plugin adds the AutoCode skill
-(<a href="https://github.com/charlieanna/autocode/blob/6a2ffb94a55b343bf316f027d8e5489d00aed684/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
+(<a href="https://github.com/charlieanna/autocode/blob/5fe0b5f6ff4f2d8d3031fe6aa7eaca22f78840b2/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
 Ask for verification as above. To delegate a new feature, ask "Use AutoCode to
 add a --json flag to the report command." Claude starts the run, shows you its
 questions and plan, and passes on only your answers and approval. Without the plugin,
@@ -2546,7 +2551,8 @@ skipped as <code>lost_tests</code>, whatever else the tests fail the change for 
 <code>findings</code>, and what it could not establish as <code>unverified</code>) and <code>defects</code>, its count of the tests it breaks,
 failing changed tests, lost tests, other failures and blocking findings, and <code>outcome</code>: <code>defects</code>, <code>no_defects</code>
 when a model reviewed the change, <code>no_defects_tests_only</code> (<code>review_ran: false</code>) when tests show the change
-without a model review, or <code>not_checked</code>, with <code>defects</code> then null rather than 0. <code>not_checked</code> has two
+without a model review, <code>requirements_unverified</code> when a material requirement remains unknown, or
+<code>not_checked</code>, with <code>defects</code> then null rather than 0. <code>not_checked</code> has two
 reasons: no test or review established the change (no test shows it and no model reviewed it), or the
 checkout changed, or could not be snapshotted again, while it was checked. A check ends <code>failed</code> with <code>error</code>
 when it could not check (not a Git checkout, an unknown base, a bad <code>--files</code> or <code>--goal</code>, a snapshot Git refused).</p>
@@ -2559,13 +2565,12 @@ when it could not check (not a Git checkout, an unknown base, a bad <code>--file
 <li><code>test_outcome</code>: <code>defects</code> (a test regressed, a changed test fails, a test was lost or the suite failed),
   <code>shown</code> (a test shows the change), <code>not_shown</code> (tests ran and none shows it) or <code>not_run</code> (no test
   command);</li>
-<li><code>review_outcome</code>: <code>blocking</code>, <code>approved</code>, <code>skipped</code> (<code>--no-review</code>), <code>unavailable</code> (no reviewer could be
+<li><code>review_outcome</code>: <code>blocking</code>, <code>approved</code>, <code>requirements_unverified</code>, <code>skipped</code> (<code>--no-review</code>), <code>unavailable</code> (no reviewer could be
   chosen) or <code>failed</code> (a reviewer ran but gave no usable answer). A favorable review never hides a failing
   test, and green tests never hide a blocking finding;</li>
 <li><code>gaps</code>: what the check could not show even when it found no defect (no test shows the change, no or a
   same-vendor review, a reviewer of unknown independence, each unverified item). With no defect and gaps,
-  the text says "No defects found, but this does not show the change is right: ...", and the agent reports
-  the gaps to you;</li>
+  the text describes what remains unverified, and the agent reports the gaps to you;</li>
 <li><code>check_id</code>: the name of the saved report under <code>.autocode/verify/</code>; <code>autocode verify --show CHECK_ID</code>
   prints it again without running anything, with its original snapshot;</li>
 <li><code>next</code>: structured continuation directive (<code>action</code> is <code>fix_and_reverify</code> with <code>files</code>, <code>ranges</code> and
