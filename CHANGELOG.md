@@ -14,6 +14,13 @@ PR template asks for an entry here; a change without one is incomplete.
 - **The suite gate refuses a negative or non-finite `--module-timeout`** instead of silently
   dropping the per-module bound (`nan`, negative) or setting one no module could reach (`inf`);
   `0` remains the documented no-limit spelling.
+- **Export redaction now masks env-style secret assignments and more credential shapes.** Text leaving
+  a run directory (pull request bodies, bundles, exported reports) previously kept values such as
+  `OPENAI_API_KEY=sk-proj-…`, `aws_secret_access_key = …`, a Basic-auth header, a password embedded
+  in a URL, a JWT, and a PEM private key, because the shared redactor only knew a bare keyword
+  assignment and a shorter list of token shapes than the provider-output redactor. The shared
+  patterns now cover those shapes; ordinary prose and counts such as `input_tokens=12345678` stay
+  readable.
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
 - **`autocode components` refuses a non-positive `--timeout` or `--max-advances`** before any component
