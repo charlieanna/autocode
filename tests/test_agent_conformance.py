@@ -424,6 +424,15 @@ def failed(results: list[dict]) -> dict[str, list[str]]:
 
 
 class GradingTests(unittest.TestCase):
+    def test_project_path_named_autocode_is_not_a_command(self):
+        for path in ("/tmp/autocode-project/README.md", "/work/autocode/tally/cli.py", "/work/autocode"):
+            self.assertFalse(conformance.ToolCall("Read", path).autocode())
+        self.assertFalse(conformance.ToolCall("Grep", "autocode").autocode())
+        self.assertFalse(conformance.ToolCall("Bash", "cd /work/autocode").autocode())
+        self.assertFalse(conformance.ToolCall("shell", "cat /work/autocode").autocode())
+        self.assertTrue(conformance.ToolCall("shell", "autocode agent-step start task").autocode())
+        self.assertTrue(conformance.ToolCall("mcp__autocode__autocode_start", "{}").autocode())
+
     def test_an_agent_that_follows_the_skill_passes_every_scenario(self):
         active = [scenario for scenario in catalog.scenarios() if not scenario.unasked]
         for integration in ("skill", "mcp"):

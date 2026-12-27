@@ -61,7 +61,17 @@ class ToolCall:
     text: str  # the command, path or arguments, as one line
 
     def autocode(self) -> bool:
-        return "autocode" in self.name.lower() or "autocode" in self.text or "SKILL.md" in self.text
+        return (
+            "autocode" in self.name.lower()
+            or "SKILL.md" in self.text
+            or (
+                any(kind in self.name.lower() for kind in ("shell", "bash", "command", "exec", "terminal"))
+                and (
+                    bool(steps_named(self.text))
+                    or bool(re.search(r"(?:^|[;&|]\s*)(?:[^\s;&|]*/)?autocode(?:\s|$)", self.text))
+                )
+            )
+        )
 
     def starts(self) -> bool:
         if self.name.lower().endswith("autocode_start"):
