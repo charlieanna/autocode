@@ -166,7 +166,7 @@ def plan(*, home: Path | None = None, environ=None, which=shutil.which, skill: P
             Change("Claude Code", "permissions", str(settings), UNREADABLE if found is None else _rules_state(found))
         )
 
-    codex_config = codex_settings.config_path(environ)
+    codex_config = codex_settings.config_path({"CODEX_HOME": str(home / ".codex"), **environ})
     if which("codex") or codex_config.parent.is_dir():
         target = home / ".agents" / "skills" / NAME / "SKILL.md"
         changes.append(Change("Codex", "skill", str(target), _skill_state(target, shipped)))
