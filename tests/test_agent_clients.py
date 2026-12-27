@@ -43,6 +43,12 @@ class AgentClientTests(unittest.TestCase):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("agent_skill/SKILL.md", pyproject["tool"]["setuptools"]["package-data"]["autocode_cli"])
 
+    def test_discovery_uses_the_supplied_home_instead_of_the_process_home(self):
+        with tempfile.TemporaryDirectory() as actual:
+            (Path(actual) / ".codex").mkdir()
+            with mock.patch.object(Path, "home", return_value=Path(actual)):
+                self.assertEqual([], self.plan(which=on_path()))
+
     def test_no_agent_found_means_no_change(self):
         self.assertEqual([], self.plan(which=on_path()))
 
