@@ -358,7 +358,7 @@ def summary(path: Path) -> dict | None:
         }
 
     blocking = [row for row in rows if row.get("severity") == "blocking"]
-    details = []
+    details: list[str] = []
     for key, label in (("unverified", "Unverified"), ("remaining_work", "Remaining work"), ("checked", "Checked")):
         items = report.get(key)
         if isinstance(items, list):

@@ -511,7 +511,7 @@ def for_stage(state: RunState, linked=()) -> dict[str, Any] | None:
 def prompt_block(workspace: str | Path | None, *, mode: str = "verify", base: str | None = None) -> str:
     """Direct checks see the same base and working rules, without proposing documentation edits."""
     data = for_stage(
-        {"workspace": str(workspace) if workspace else "", "base_commit": base, "settings": {"review_only": True}}
+        {"workspace": str(workspace) if workspace else "", "base_commit": base or "", "settings": {"review_only": True}}
     )
     if not data:
         return ""

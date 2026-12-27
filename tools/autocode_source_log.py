@@ -225,7 +225,7 @@ def _live_records(state: RunState):
     user_events = state.get("user_events") or []
     answers = state.get("answers") or {}
     live: dict[str, dict] = {}
-    order = []
+    order: list[str] = []
     for record in log:
         if not isinstance(record, dict) or not record.get("id") or not record.get("text"):
             continue
