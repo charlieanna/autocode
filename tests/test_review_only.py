@@ -13,6 +13,7 @@ from pathlib import Path
 import autocode_chat_history as chat_history
 import autocode_review_only as review_only
 import autocode_run_modes as run_modes
+import autocode_run_view as run_view
 import autocode_taskrun as taskrun
 import autocode_util as util
 import autocode_worktree_choice as worktree_choice
@@ -708,10 +709,105 @@ class RuleTests(unittest.TestCase):
         # the stages it removes, the clients it archives): every part a proposal commits to gets a judgment.
         self.assertIn("one row for every part it commits to", rule)
         self.assertIn('"judgment": "holds", "needs change" or "blocks"', rule)
+        self.assertIn("Unsettled parts go in unverified", rule)
+        self.assertIn("deferred parts go in remaining_work", rule)
         self.assertEqual("", review_only.instruction({"settings": {}}))
 
 
 class ResultTests(unittest.TestCase):
+    def test_inconsistent_report_is_returned_to_builder_before_independent_checks(self):
+        import autocode_builder_writes as builder_writes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            report = {"verdict": "approve", "findings": [], "unverified": ["The required retry limit is unknown."]}
+            path.write_text(json.dumps(report))
+            state = {"workspace": str(root), "settings": {"review_only": True}}
+            self.assertTrue(builder_writes.sent_back(state, {"changed_files": [review_only.REPORT]}, root))
+            self.assertEqual("builder", state["next_stage"])
+            self.assertIn("unverified", review_only.builder_note(state).lower())
+            self.assertIsNone(state["review_only"]["findings"])
+            report["verdict"] = "requirements_unverified"
+            path.write_text(json.dumps(report))
+            self.assertFalse(builder_writes.sent_back(state, {"changed_files": [review_only.REPORT]}, root))
+            self.assertEqual("requirements_unverified", state["review_only"]["findings"]["verdict"])
+
+    def test_malformed_findings_do_not_crash_or_pass_as_an_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            state = {"workspace": str(root), "settings": {"review_only": True}}
+            path.write_text(json.dumps({"verdict": [], "findings": 5}))
+            self.assertIsNone(review_only.summary(path))
+            path.write_text(json.dumps({"verdict": "approve", "findings": 5, "unverified": "unknown"}))
+            self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+            self.assertIn("findings", review_only.builder_note(state))
+
+    def test_unresolved_pr_target_cannot_be_replaced_by_a_local_approval(self):
+        import autocode_source_log as source_log
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            state = {"workspace": str(root), "task": "Review this PR", "settings": {"review_only": True}}
+            packet = {}
+            source_log.add_linked_context(state, packet, "builder")
+            self.assertIn("could not be uniquely identified", packet["review_target_unavailable"])
+            report = {"verdict": "approve", "findings": []}
+            path.write_text(json.dumps(report))
+            self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+            report.update(verdict="requirements_unverified", unverified=["The requested PR could not be identified."])
+            path.write_text(json.dumps(report))
+            self.assertFalse(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+
+    def test_unverified_verdict_requires_details_and_retries_are_bounded(self):
+        import autocode_stray_writes as stray_writes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            path.write_text(json.dumps({"verdict": "requirements_unverified", "findings": []}))
+            state = {"workspace": str(root), "settings": {"review_only": True}}
+            for _ in range(review_only.DIRECT_RETRIES):
+                self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+                self.assertIn("missing evidence", review_only.builder_note(state))
+            with self.assertRaises(stray_writes.StrayWrites):
+                review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root)
+
+    def test_material_gap_survives_a_completed_review_and_not_the_next_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / review_only.REPORT
+            path.parent.mkdir()
+            state = {"settings": {"review_only": True}, "workflow": {"kind": "review"}, "status": "TASK_COMPLETE"}
+            report = {
+                "verdict": "requirements_unverified",
+                "change_under_review": "PR #77",
+                "unverified": ["Issue #42 cannot be read. Retry count is undefined."],
+                "remaining_work": ["Worker display in #43"],
+                "findings": [],
+            }
+            path.write_text(json.dumps(report))
+            review_only.record_findings(state, root)
+            result = run_view.workflow_result(state)
+            self.assertEqual("requirements_unverified", result["outcome"])
+            self.assertEqual(util.file_hash(path), result["artifact_sha256"])
+            for text in (result["summary"], review_only.response(state)):
+                self.assertIn("Issue #42", text)
+                self.assertIn("Worker display", text)
+            self.assertIsNone(run_view.workflow_result({**state, "turns": [{"stage_index": 1}]}))
+            report["findings"] = [{"severity": "blocking", "summary": "Duplicate charge"}]
+            path.write_text(json.dumps(report))
+            self.assertEqual("request_changes", review_only.summary(path)["verdict"])
+            report.update(verdict="approve", findings=[], unverified=[])
+            path.write_text(json.dumps(report))
+            self.assertEqual("approve", review_only.summary(path)["verdict"])
+
     def test_the_chat_shows_the_verdict_and_each_blocking_finding(self):
         reference = catalog.load("review-planted-defects").dir / "reference"
         found = review_only.summary(reference / review_only.REPORT)

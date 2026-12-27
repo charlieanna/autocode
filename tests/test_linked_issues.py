@@ -397,7 +397,9 @@ class LinkedIssueIntakeTests(unittest.TestCase):
                         "number": 77,
                         "title": "Add strict parser flag",
                         "html_url": "https://github.com/acme/widget/pull/77",
-                        "body": "Fixes #42 and closes acme/widget#43.\n\nSee also `issue #99` and PR #78.",
+                        "body": "Fixes #42 and closes acme/widget#43. Resolves #44. Related #45.\n\nSee also `issue #99` and PR #78.",
+                        "base": {"sha": "a" * 40},
+                        "head": {"sha": "b" * 40},
                         "comments": 1,
                         "review_comments": 1,
                     },
@@ -489,6 +491,57 @@ class LinkedIssueIntakeTests(unittest.TestCase):
                 self.assertIn("on src/parser.py:18", linked["pr:acme:widget:77"])
                 self.assertIn("Keep trailing zero bytes", linked["issue:acme:widget:42"])
                 self.assertIn("Add docstring and CLI note", linked["issue:acme:widget:43"])
+                pr = source_log.linked_issue_records(state)[0]
+                self.assertEqual(("a" * 40, "b" * 40), (pr["base_commit"], pr["head_commit"]))
+                self.assertEqual(["issue:acme:widget:44"], pr["unavailable_requirements"])
+                self.assertIn("issue:acme:widget:45", pr["unavailable_references"])
+                # A later review must fetch the PR again, even when its URL is unchanged.
+                state["settings"] = {"review_only": True}
+                pr_route = "/repos/acme/widget/pulls/77"
+                changed_pr = {**handler.routes[pr_route][1], "head": {"sha": "c" * 40}}
+                handler.routes[pr_route] = (200, changed_pr)
+                event = {"kind": "brief_feedback", "id": "again", "actor": "user_cli", "text": resolved}
+                source_log.save_feedback(state, event, retain=False)
+                pr = source_log.linked_issue_records(state)[0]
+                self.assertEqual("c" * 40, pr["head_commit"])
+
+                # An unavailable refresh cannot quietly reuse the old PR or its issues.
+                handler.routes[pr_route] = (404, {"message": "not found"})
+                event = {**event, "id": "unavailable"}
+                source_log.save_feedback(state, event, retain=False)
+                rows = source_log.linked_issue_records(state)
+                self.assertTrue(rows[0]["unavailable"])
+                self.assertNotIn("head_commit", rows[0])
+                self.assertFalse(any(row["id"].startswith("issue:") for row in rows))
+                import autocode_review_only as review_only
+
+                report = root / review_only.REPORT
+                report.parent.mkdir()
+                report.write_text(json.dumps({"verdict": "approve", "findings": []}))
+                self.assertTrue(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
+                self.assertIn("pull request", review_only.builder_note(state).lower())
+
+                # A different PR in a later turn must not inherit the first PR's sources.
+                second_route = "/repos/acme/widget/pulls/88"
+                handler.routes[second_route] = (
+                    200,
+                    {
+                        **changed_pr,
+                        "number": 88,
+                        "html_url": "https://github.com/acme/widget/pull/88",
+                        "body": "No linked issues.",
+                    },
+                )
+                handler.routes["/repos/acme/widget/issues/88/comments?per_page=30&page=1"] = (200, [])
+                handler.routes["/repos/acme/widget/pulls/88/reviews?per_page=30&page=1"] = (200, [])
+                handler.routes["/repos/acme/widget/pulls/88/comments?per_page=30&page=1"] = (200, [])
+                say = "Review https://github.com/acme/widget/pull/88."
+                event = {**event, "id": "other", "text": say}
+                source_log.save_feedback(state, event, retain=False)
+                state["turns"] = [{"say": say, "event_id": "other"}]
+                rows, missing = source_log.review_issues(state)
+                self.assertFalse(missing)
+                self.assertEqual(["pr:acme:widget:88"], [row["id"] for row in rows])
                 # Code-fenced #99, bystander-comment #999, PR #78, and 2-hop #500 were never fetched as issues.
                 for skipped in ("/issues/99", "/issues/999", "/issues/500", "/issues/78"):
                     self.assertFalse(any(skipped in path for path in handler.requests), skipped)

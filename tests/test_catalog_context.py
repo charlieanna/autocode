@@ -210,6 +210,8 @@ class CatalogContextTests(unittest.TestCase):
         receipt = json.loads((Path(self.state["run_dir"]) / "planning/source-catalog.json").read_text())
         self.assertEqual(found["unreadable"], receipt["unreadable"])
         self.assertEqual(found, context.context(self.state))
+        review = context.context({**self.state, "settings": {"review_only": True}})
+        self.assertIn(context.UNREADABLE_INSTRUCTION, review["instruction"])
 
     def test_a_folder_past_the_depth_bound_is_recorded_and_intake_continues(self):
         deep = self.repo.parent.joinpath("snapshot", *(f"level-{n}" for n in range(2, catalog.MAX_DEPTH + 1)))
@@ -264,6 +266,126 @@ class CatalogContextTests(unittest.TestCase):
             )
         data = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
         self.assertEqual(str(self.repo), data["source_catalog"]["repositories"][0]["path"])
+
+    def test_review_carries_only_cited_consumers_and_detects_stale_evidence(self):
+        import autocode_stage_context as stage_context
+
+        from tests.saved_diagnosis import state_for
+
+        catalog.add_root(self.repo.parent)
+        state = {**state_for(self.state["workspace"]), "run_dir": self.state["run_dir"]}
+        state["settings"]["review_only"] = True
+        row = context.context(state)["repositories"][0]
+        citation = f"catalog/{row['id']}/go.mod:1"
+        state["requirements_handoff"] = {"report": {"source_refs": [citation]}}
+
+        def packet(stage):
+            with patch.object(stage_context.support, "snapshot", return_value={"revision": "r1", "head": "h1"}):
+                prompt, _ = stage_context.context_packet(state, stage, Path(state["run_dir"]) / "state.json")
+            return json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+
+        intake = packet("requirements_gather")["source_catalog"]
+        self.assertIn("read-only", intake["instruction"])
+        self.assertNotIn("workspace_scope.external_parts", intake["instruction"])
+        evidence = packet("builder")["catalog_evidence"]
+        self.assertEqual([citation], [item["reference"] for item in evidence])
+        self.assertEqual(row["head"], evidence[0]["revision"])
+        self.assertIn("module example.test/api", evidence[0]["text"])
+        from units import autoplanner
+
+        prompt, _ = autoplanner.context(state, "draft_plan", Path(state["run_dir"]) / "state.json")
+        planner = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+        self.assertEqual(evidence, planner["catalog_evidence"])
+
+        (self.repo / "go.mod").write_text("module example.test/changed\n")
+        stale = packet("tester")["catalog_evidence"][0]
+        self.assertEqual(citation, stale["reference"])
+        self.assertIn("unavailable", stale)
+        self.assertNotIn("text", stale)
+
+    def test_review_keeps_cited_consumers_distinct_from_unrelated_repositories(self):
+        worker = self.repo.parent / "worker"
+        billing = self.repo.parent / "billing"
+        unrelated = self.repo.parent / "unrelated"
+        for folder in (worker, billing, unrelated):
+            folder.mkdir()
+            (folder / "client.py").write_text("accepts_optional_retry_count = True\n")
+            subprocess.run(["git", "-C", str(folder), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(folder), "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(folder),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.test",
+                    "commit",
+                    "-qm",
+                    "base",
+                ],
+                check=True,
+            )
+        catalog.add_root(self.repo.parent)
+        state = {**self.state, "settings": {"review_only": True}}
+        rows = {row["name"]: row for row in context.context(state)["repositories"]}
+        refs = [f"catalog/{rows[name]['id']}/client.py:1" for name in ("worker", "billing")]
+        state["requirements_handoff"] = {"report": {"source_refs": refs}}
+        evidence = context.review_evidence(state)
+        self.assertEqual(refs, [row["reference"] for row in evidence])
+        self.assertTrue(all("accepts_optional_retry_count" in row["text"] for row in evidence))
+
+        for folder in (unrelated, billing):
+            (folder / "client.py").write_text("accepts_optional_retry_count = False\n")
+            subprocess.run(["git", "-C", str(folder), "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(folder),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.test",
+                    "commit",
+                    "-qm",
+                    "new head",
+                ],
+                check=True,
+            )
+            updated = context.review_evidence(state)
+            self.assertNotIn("unavailable", updated[0])
+            if folder == unrelated:
+                self.assertNotIn("unavailable", updated[1])
+            else:
+                self.assertIn("unavailable", updated[1])
+
+    def test_long_cited_source_is_marked_when_the_excerpt_is_truncated(self):
+        (self.repo / "go.mod").write_text("module " + "x" * 9000 + "\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "go.mod"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo),
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-qm",
+                "long source",
+            ],
+            check=True,
+        )
+        catalog.add_root(self.repo.parent)
+        state = {**self.state, "settings": {"review_only": True}}
+        row = context.context(state)["repositories"][0]
+        state["requirements_handoff"] = {"report": {"source_refs": [f"catalog/{row['id']}/go.mod:1"]}}
+        result = context.review_evidence(state)[0]
+        self.assertTrue(result["truncated"])
+        self.assertEqual(8192, len(result["text"]))
 
     def test_spec_first_public_planner_context_receives_the_pinned_catalog(self):
         from units import autoplanner

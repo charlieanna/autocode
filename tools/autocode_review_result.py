@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
+
+try:
+    from . import autocode_github as github
+    from . import autocode_linked_issues as linked_issues
+except ImportError:
+    import autocode_github as github
+    import autocode_linked_issues as linked_issues
 
 
 def inspect(result, workspace, current_revision):
@@ -32,4 +40,22 @@ def inspect(result, workspace, current_revision):
     elif matches:
         freshness = "current"
         reasons.append("The report and source match this recorded review.")
+    if pull := result.get("pull_request"):
+        if not pull.get("base_commit") or not pull.get("head_commit"):
+            freshness = "stale_or_unverified"
+            reasons.append("The pull request revisions were unavailable to this review.")
+        else:
+            try:
+                api = os.environ.get("AUTOCODE_GITHUB_API") or github.API
+                ref = github.parse_pull_request_url(pull["url"], api=api)
+                current = linked_issues._client().pull_request(ref)
+                if (current.get("base") or {}).get("sha") != pull["base_commit"] or (current.get("head") or {}).get(
+                    "sha"
+                ) != pull["head_commit"]:
+                    freshness = "stale_or_unverified"
+                    reasons.append("The pull request base or head changed after this review.")
+            except (github.GitHubError, OSError, ValueError, KeyError, AttributeError, TypeError):
+                if freshness == "current":
+                    freshness = "unknown"
+                reasons.append("The current pull request revisions could not be checked.")
     return {**result, "freshness": freshness, "reasons": reasons}

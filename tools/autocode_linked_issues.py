@@ -105,6 +105,11 @@ def brief(ref, issue: dict, note: str | None = None, *, kind: str = "issue") -> 
     ]
     if labels:
         lines.append("Labels: " + ", ".join(labels))
+    if kind == "pull":
+        for side in ("base", "head"):
+            commit = (issue.get(side) or {}).get("sha")
+            if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+                lines.append(f"{side}_commit: {commit}")
     lines += ["", heading, "", _quote(issue.get("body") or "", MAX_BODY)]
     comments = issue.get("comments_list") or []
     if comments:
@@ -348,7 +353,7 @@ def extract_pr_issue_links(
     if not body:
         return []
     expanded = _resolve_refs_in_text(body, host.lower(), port, owner, repo)
-    return [
+    links = [
         link
         for link in extract_links(expanded)
         if link["route"] == "issues"
@@ -358,6 +363,18 @@ def extract_pr_issue_links(
         and link["repo"].lower() == repo.lower()
         and link["number"] not in exclude_numbers
     ]
+    # Retain the difference between an explicit commitment and a citation.
+    # The review uses the full description to judge scope, including partial work.
+    for link in links:
+        ref = re.escape(link["url"])
+        link["closing"] = bool(
+            re.search(
+                rf"\b(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolv(?:e|es|ed))\s*:?\s*(?:[^\s()]+\s*\()?{ref}(?!\d)",
+                expanded,
+                re.I,
+            )
+        )
+    return links
 
 
 def _remote_authority_and_repo(remote_url: str) -> tuple[str, int, str, str] | None:
@@ -473,6 +490,20 @@ def fetch_linked_records(
                     kind = "pull"
                     data = client.pull_request_with_comments(ref, include_reviews=True)
         except (github.GitHubError, OSError, ValueError, subprocess.SubprocessError):
+            if kind == "pull":
+                rendered = "The pull request could not be read. Its target and requirements remain unverified."
+                records.append(
+                    {
+                        "id": link["id"],
+                        "kind": LINKED_ISSUE_KIND,
+                        "parent_id": parent_id,
+                        "url": link["url"],
+                        "fetched_at": util.now(),
+                        "text": rendered,
+                        "sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
+                        "unavailable": True,
+                    }
+                )
             continue
         rendered = brief(ref, data, kind=kind)
         record_id = source_id(origin_owner, origin_repo_name, "pull" if kind == "pull" else "issues", link["number"])

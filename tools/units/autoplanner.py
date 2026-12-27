@@ -1400,13 +1400,12 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         packet["coordinated_member"] = coordinated
     elif peers := stage_context.changeset_context.context(state):
         packet["changeset_member"] = peers
-    if not coordinated and stage in ("requirements_gather", "requirements"):
-        try:
-            from .. import autocode_catalog_context as source_catalog
-        except ImportError:
-            import autocode_catalog_context as source_catalog
-        if catalog := source_catalog.context(state):
-            packet["source_catalog"] = catalog
+    if (
+        not coordinated
+        and stage in ("requirements_gather", "requirements")
+        and (catalog := source_catalog.context(state))
+    ):
+        packet["source_catalog"] = catalog
     interpretations = goals.feedback_interpretation_context(state)
     if interpretations:
         packet["feedback_interpretations"] = interpretations
@@ -1419,12 +1418,17 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     try:
         from .. import autocode_living_context as living_context
         from .. import autocode_project_notes_lifecycle as project_notes
+        from .. import autocode_source_log as source_log
     except ImportError:
         import autocode_living_context as living_context
         import autocode_project_notes_lifecycle as project_notes
+        import autocode_source_log as source_log
     if notes := project_notes.for_stage(state, stage):
         packet["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
-    if living := living_context.for_stage(state):
+    source_log.add_linked_context(state, packet, stage)
+    if stage != "requirements_gather" and (catalog_evidence := source_catalog.review_evidence(state)):
+        packet["catalog_evidence"] = catalog_evidence
+    if living := living_context.for_stage(state, packet.get("linked_issues", ())):
         packet["living_context"] = living
     if outer_context := agent_context.for_stage(state, stage):
         packet["outer_agent_context"] = outer_context
@@ -1534,20 +1538,11 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         packet["requirement_coverage_checklist"] = requirement_cues.coverage_checklist(state)
         try:
             from .. import autocode_first_reply_budget as first_reply_budget
-            from .. import autocode_source_log as source_log
         except ImportError:
             import autocode_first_reply_budget as first_reply_budget
-            import autocode_source_log as source_log
         packet["reply_budget"] = first_reply_budget.handoff_spec(
             state, read_only_discussion=discussion_scope.is_read_only_discussion(state)
         )
-        if linked := source_log.linked_issue_records(state):
-            packet["linked_issues"] = linked
-            packet["linked_issues_note"] = (
-                "Origin-repository GitHub issues/PRs named in the user's messages were already fetched "
-                "and are included in linked_issues and source_texts. Do not re-fetch them via shell/network; "
-                "quote their text verbatim in source_quote and cite their id in source_refs if needed."
-            )
     if stage == "draft_plan" and (budget_meta := (state.get("requirements_handoff") or {}).get("first_reply_budget")):
         packet["requirements_reply_budget"] = {
             **budget_meta,

@@ -39,6 +39,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 try:
+    from . import autocode_change_report as report_text
     from . import autocode_git_staging as git_staging
     from . import autocode_living_context as living_context
     from . import autocode_model_identity as model_identity
@@ -51,6 +52,7 @@ try:
     from . import autocode_util as util
     from . import provider_conformance_transport as transport
 except ImportError:
+    import autocode_change_report as report_text
     import autocode_git_staging as git_staging
     import autocode_living_context as living_context
     import autocode_model_identity as model_identity
@@ -80,8 +82,9 @@ SCHEMA = util.model_output_schema(
     {
         "type": "object",
         "properties": {
-            "verdict": {"type": "string", "enum": ["approve", "request_changes"]},
+            "verdict": {"type": "string", "enum": ["approve", "request_changes", report_text.UNVERIFIED]},
             "summary": {"type": "string"},
+            "unverified": {"type": "array", "items": {"type": "string"}},
             "findings": {
                 "type": "array",
                 "items": {
@@ -426,6 +429,8 @@ def prompt(
 
 def judge(answer) -> tuple[dict | None, str | None]:
     """The answer when it fits SCHEMA, else None and why."""
+    if isinstance(answer, dict) and "unverified" not in answer:
+        answer = {**answer, "unverified": []}  # saved provider responses from before the field existed
     try:
         util.validate_schema(answer, SCHEMA)
     except ValueError as error:
@@ -489,7 +494,7 @@ def review(
     )
     directory = evidence / "review"
     adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
-    living_block = living_context.prompt_block(workspace, mode="verify")
+    living_block = living_context.prompt_block(workspace, mode="verify", base=base)
     review_prompt = prompt(
         tests,
         base,
@@ -536,12 +541,17 @@ def review(
         answer, problem = judge(result["report"])
         if answer is not None:
             findings = answer["findings"]
+            blocking = sum(1 for row in findings if row["severity"] == "blocking")
+            unverified = [item for item in answer["unverified"] if item.strip()]
+            if answer["verdict"] == report_text.UNVERIFIED and not unverified:
+                unverified = [answer["summary"]]
+            verdict = "request_changes" if blocking else report_text.UNVERIFIED if unverified else answer["verdict"]
             return record | {
-                "verdict": answer["verdict"],
+                "verdict": verdict,
                 "summary": answer["summary"],
                 "findings": findings,
-                "blocking": sum(1 for row in findings if row["severity"] == "blocking"),
-                "unverified": [],
+                "blocking": blocking,
+                "unverified": unverified,
                 "evidence": str(directory),
             }
     return record | {"findings": [], "blocking": 0, "unverified": [problem], "evidence": str(directory)}

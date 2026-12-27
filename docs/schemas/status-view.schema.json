@@ -520,7 +520,7 @@
           }
         },
         "verification": {"type": ["object", "null"]},
-        "review_result": {"type": ["object", "null"], "description": "Read-time review inspection, separate from authenticated evidence.workflow_result; null until inspected. Includes recorded outcome/artifact/source binding, freshness and reasons."},
+        "review_result": {"type": ["object", "null"], "description": "Read-time review inspection, separate from authenticated evidence.workflow_result; null until inspected. Includes recorded outcome/artifact/source binding, freshness and reasons. A PR result records its base and head, which are checked against the current PR before freshness is current."},
         "verification_obligation": {
             "type": ["object", "null"],
             "properties": {

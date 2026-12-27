@@ -945,6 +945,16 @@
         },
         "source_revision": {
           "type": "string"
+        },
+        "pull_request": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "base_commit", "head_commit"],
+          "properties": {
+            "url": {"type": "string"},
+            "base_commit": {"type": ["string", "null"]},
+            "head_commit": {"type": ["string", "null"]}
+          }
         }
       }
     },

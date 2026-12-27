@@ -1060,6 +1060,29 @@ class DiscountCheckTests(discount.DiscountProject):
         self.assertEqual(review, report["review_outcome"])
         self.assertEqual(overall, report["outcome"])
 
+    def test_missing_requirement_survives_green_tests_and_a_confirmed_blocker_wins(self):
+        self.cap()
+        self.cap_test()
+        gap = "Issue #42 is unavailable. The maximum discount is unknown."
+        answer = dict(discount.APPROVE, verdict="requirements_unverified", summary=gap)
+        report = self.check(reviewer=discount.scripted_review(answer=answer))
+        self.assert_outcomes(report, "shown", "requirements_unverified", "requirements_unverified")
+        self.assertIn(gap, report["gaps"])
+        self.assertIn("Requirements unverified", change_check.render(report))
+        self.assertEqual("none", report["next"]["action"])
+        answer["findings"] = [discount.BLOCKING]
+        blocked = self.check(reviewer=discount.scripted_review(answer=answer))
+        self.assert_outcomes(blocked, "shown", "blocking", "defects")
+        self.assertIn(gap, blocked["gaps"])
+        answer.update(verdict="request_changes", unverified=[gap], summary="The change introduces a defect.")
+        blocked = self.check(reviewer=discount.scripted_review(answer=answer))
+        self.assert_outcomes(blocked, "shown", "blocking", "defects")
+        self.assertIn(gap, blocked["gaps"])
+        answer.update(verdict="approve", findings=[])
+        uncertain = self.check(reviewer=discount.scripted_review(answer=answer))
+        self.assert_outcomes(uncertain, "shown", "requirements_unverified", "requirements_unverified")
+        self.assertIn(gap, uncertain["gaps"])
+
     def test_ac1_cap_fix_names_change_snapshot_untracked_test_and_reviewer(self):
         self.cap()
         self.cap_test()

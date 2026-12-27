@@ -145,18 +145,9 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
     if stage == "requirements_gather":
         try:
             from . import autocode_first_reply_budget as first_reply_budget
-            from . import autocode_source_log as source_log
         except ImportError:
             import autocode_first_reply_budget as first_reply_budget
-            import autocode_source_log as source_log
         base["reply_budget"] = first_reply_budget.handoff_spec(state)
-        if linked := source_log.linked_issue_records(state):
-            base["linked_issues"] = linked
-            base["linked_issues_note"] = (
-                "Origin-repository GitHub issues/PRs named in the user's messages were already fetched "
-                "and are included in linked_issues and source_texts. Do not re-fetch them via shell/network; "
-                "quote their text verbatim in source_quote and cite their id in source_refs if needed."
-            )
     if stage == "draft_plan" and (budget_meta := (state.get("requirements_handoff") or {}).get("first_reply_budget")):
         base["requirements_reply_budget"] = {
             **budget_meta,
@@ -165,15 +156,36 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
                 "inspect any remaining repository files needed to complete the implementation plan."
             ),
         }
+    if stage != "requirements_gather" and (handoff := (state.get("requirements_handoff") or {}).get("report")):
+        base["requirements_context"] = {
+            key: handoff[key]
+            for key in (
+                "summary",
+                "intended_outcome",
+                "required_behaviors",
+                "constraints",
+                "acceptance_tests",
+                "source_refs",
+                "requirements",
+            )
+            if key in handoff
+        }
     try:
+        from . import autocode_catalog_context as source_catalog
         from . import autocode_living_context as living_context
         from . import autocode_project_notes_lifecycle as project_notes
+        from . import autocode_source_log as source_log
     except ImportError:
+        import autocode_catalog_context as source_catalog
         import autocode_living_context as living_context
         import autocode_project_notes_lifecycle as project_notes
+        import autocode_source_log as source_log
     if notes := project_notes.for_stage(state, stage):
         base["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
-    if living := living_context.for_stage(state):
+    source_log.add_linked_context(state, base, stage)
+    if stage != "requirements_gather" and (catalog_evidence := source_catalog.review_evidence(state)):
+        base["catalog_evidence"] = catalog_evidence
+    if living := living_context.for_stage(state, base.get("linked_issues", ())):
         base["living_context"] = living
     if outer_context := agent_context.for_stage(state, stage):
         base["outer_agent_context"] = outer_context

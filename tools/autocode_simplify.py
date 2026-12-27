@@ -155,7 +155,7 @@ def _attempt(workspace, base_commit, evidence, changes, scope, args, choose_revi
     if reviewer.get("unavailable"):
         return discarded("model_failed", detail=reviewer["unavailable"])
     diff, cut = change_review.diff_text(workspace, base_commit)
-    living_rules = living_context.prompt_block(workspace, mode="simplify")
+    living_rules = living_context.prompt_block(workspace, mode="simplify", base=base_commit)
     simplicity_rules = prompts.get("fragments/support/simplicity.md") + (
         "\n\n" + living_rules.strip() if living_rules else ""
     )
