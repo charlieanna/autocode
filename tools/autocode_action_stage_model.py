@@ -173,9 +173,9 @@ def _move(runner, state: RunState, role: str, tool: str, model: str, workspace) 
     tool that cannot sign in here is refused now rather than at the stage's next launch.
     """
     settings = state["settings"]
-    if settings.get("engine") != "opencode":
+    if quota_route.engine(settings, role) != "opencode":
         raise ValueError(stage_models.CODEX_KEEPS)
-    if tool != (settings.get("provider") or "opencode"):
+    if settings.get("engine") == "codex" or tool != (settings.get("provider") or "opencode"):
         try:
             second_vendor.signed_in(route_tool.providers.resolve(tool), {role: model}, workspace)
         except (ValueError, RuntimeError, OSError) as error:

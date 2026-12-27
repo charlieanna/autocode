@@ -46,9 +46,11 @@ def bind(settings: dict, role: str, route: dict, tool: str, model: str, fallback
     The one check behind every move of a job to another tool: a quota answer (``prepare``), a pinned
     Investigator (``--investigator-model TOOL:MODEL``) and a started run's stage (``--stage-model``, #4445). Raises ValueError for a run off the facade engine,
     a tool that is not connected, or a model that tool does not list or cannot bill."""
-    if settings.get("engine") != "opencode":
+    if settings.get("engine") != "opencode" and route.get("engine") != "opencode":
         raise ValueError("Only a run on a connected tool can move a job to another one; Codex keeps its own")
-    own = settings.get("provider") or "opencode"
+    own = "codex" if settings.get("engine") == "codex" else settings.get("provider") or "opencode"
+    if own == "codex" and tool == own:
+        raise ValueError("An external stage cannot move back to the native Codex engine")
     try:
         facade = fallback if tool == own and fallback is not None else (resolve or providers.resolve)(tool)
     except (ValueError, RuntimeError, OSError) as error:

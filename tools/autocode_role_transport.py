@@ -65,7 +65,7 @@ def inherit(settings, role, source_role=None):
     routes = settings.get("roles", {})
     route = routes.get(role, {})
     provider = route.get("provider")
-    own = settings.get("provider") or "opencode"
+    own = "codex" if settings.get("engine") == "codex" else settings.get("provider") or "opencode"
     if provider in (None, "openai", own) or (provider == "opencode" and own == "opencode"):
         # The role runs on the run's own tool, so there is no external identity to copy:
         # a copied one would contradict its route, and `_entry` refuses that pairing.
@@ -160,13 +160,10 @@ def _entry(settings, role):
     if selected is None:
         selected = inherit(settings, role)
     if selected is None:
-        external_route = (route.get("engine") or settings.get("engine")) == "opencode" and route.get(
-            "provider"
-        ) not in (
-            None,
-            "opencode",
-            "openai",
-            settings.get("provider"),
+        provider = route.get("provider")
+        external_route = (route.get("engine") or settings.get("engine")) == "opencode" and (
+            provider not in (None, "opencode", "openai", settings.get("provider"))
+            or (provider == "opencode" and settings.get("engine") == "codex")
         )
         if key in identities or external_route:
             raise ValueError(f"Saved external role transport identity is missing for {role}; no fallback")
@@ -177,7 +174,11 @@ def _entry(settings, role):
         or not isinstance(selected["provider"], str)
         or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", selected["provider"])
         or selected["provider"] == "openai"
-        or (selected["provider"] == "opencode" and (settings.get("provider") or "opencode") == "opencode")
+        or (
+            selected["provider"] == "opencode"
+            and settings.get("engine") != "codex"
+            and (settings.get("provider") or "opencode") == "opencode"
+        )
         or not valid_identity(selected["identity"], selected["provider"])
         or route.get("provider") != selected["provider"]
         or route.get("engine", settings.get("engine")) != "opencode"
@@ -328,7 +329,7 @@ def rebind(settings, role, provider, identity):
     route = settings["roles"][role]
     key = PREFIX + str(role)
     identities = settings.setdefault("transport_identities", {})
-    if provider == (settings.get("provider") or "opencode"):
+    if provider == ("codex" if settings.get("engine") == "codex" else settings.get("provider") or "opencode"):
         if settings.get("provider"):
             route["provider"] = settings["provider"]
         else:

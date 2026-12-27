@@ -557,6 +557,7 @@ def run_view(
     backends=None,
     others=(),
     facade_engine=False,
+    facade_roles=None,
 ) -> dict:
     """The same stage list for one started run: ``routes`` (``{role: {"model", "effort"}}``) is what it runs.
 
@@ -579,7 +580,13 @@ def run_view(
     # A run without saved routes still reports whether its backend's catalogue is available.
     for tool in dict.fromkeys(backends.values() or (backend,)):
         try:
-            listings[tool] = offers(tool, workspace, resolve=resolve, discover=discover, facade=facade_engine)
+            listings[tool] = offers(
+                tool,
+                workspace,
+                resolve=resolve,
+                discover=discover,
+                facade=facade_engine and not (backend == "codex" and tool == "codex"),
+            )
         except captured.ProcessError:
             raise
         except (RuntimeError, ValueError, OSError) as error:
@@ -594,7 +601,11 @@ def run_view(
         if role not in routes:
             continue  # a run saved before this stage had its own route
         on = backends[role]
-        tools = [on, *(tool for tool in listings if tool != on)] if facade_engine else [on]
+        tools = (
+            [on, *(tool for tool in listings if tool != on)]
+            if facade_engine and (facade_roles is None or role in facade_roles)
+            else [on]
+        )
         rows = []
         for tool in tools:
             # A model on the tool the stage runs on now is named bare; any other tool's as TOOL:MODEL.

@@ -827,6 +827,41 @@ class MoveToAnotherToolTests(unittest.TestCase):
         roles = runner.saved_state["settings"]["roles"]
         self.assertEqual(("claude", "codex"), (roles["builder"]["provider"], roles["tester"]["provider"]))
 
+    def test_mixed_codex_run_offers_other_tools_for_its_external_stages(self):
+        run_state = state("PAUSED_STAGE_ABANDONED", user_events=[])
+        saved = run_state["settings"]
+        saved["provider"] = "opencode"
+        saved["roles"]["tester"].update(engine="opencode", provider="kilocode", model="z-ai/glm-5.3")
+        saved["transport_identities"] = {
+            "role:tester": {"provider": "kilocode", "identity": KILO.local_settings("/ws")}
+        }
+        installed = lambda executable: f"/usr/bin/{executable}" if executable in ("claude", "codex") else None  # noqa: E731
+        listed = stage_models.view(run_state, "/runs/r", "/ws", resolve=TOOLS.__getitem__, which=installed, environ={})
+        builder, tester = listed["stages"]
+        native = stage_models.view(state(), "/runs/r", "/ws", resolve=TOOLS.__getitem__, which=installed, environ={})
+        self.assertEqual(
+            [row["model"] for row in native["stages"][0]["options"]],
+            [row["model"] for row in builder["options"]],
+        )
+        self.assertIsNone(listed["tools_stop"])
+        self.assertIn("claude:claude-opus-5-5", {row["model"] for row in tester["options"]})
+        self.assertNotIn("claude:claude-opus-5-5", {row["model"] for row in builder["options"]})
+        self.assertFalse(any(row["tool"] == "codex" for row in tester["options"]))
+
+    def test_codex_runs_can_move_a_stage_already_bound_to_another_tool(self):
+        run_state = state("PAUSED_STAGE_ABANDONED", user_events=[])
+        saved = run_state["settings"]
+        saved["provider"] = "opencode"
+        saved["roles"]["tester"].update(engine="opencode", provider="claude", model="claude-opus-5-5")
+        saved["transport_identities"] = {
+            "role:tester": {"provider": "claude", "identity": TOOLS["claude"].local_settings("/ws")}
+        }
+        code, runner = self.apply(run_state, ["tester", "kilocode:z-ai/glm-5.3", "high"])
+        self.assertEqual((0, None), (code, runner.rejected))
+        route = runner.saved_state["settings"]["roles"]["tester"]
+        self.assertEqual(("opencode", "kilocode", "z-ai/glm-5.3"), (route["engine"], route["provider"], route["model"]))
+        self.assertEqual("codex", runner.saved_state["settings"]["engine"])
+
     def test_a_move_a_launch_would_refuse_saves_nothing(self):
         TOOLS["gemini"] = _Tool("gemini", ["gemini-3-pro"], signed_in=False)
         self.addCleanup(TOOLS.pop, "gemini")
