@@ -78,6 +78,8 @@ class RedactionTests(unittest.TestCase):
             "the token budget is 12345678 tokens",
             "passwordless login enabled for everyone",
             "secretary=abcdefgh",
+            '"contract_token": "r3:14ffa964e67fae68c3ccec8ce17251991e01625e28247ecf87a6ba174adce7d9"',
+            '"token_variable": "AUTOCODE_GOAL_APPROVAL_TOKEN"',
         ):
             self.assertEqual(text, util.redact(text))
 

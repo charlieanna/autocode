@@ -326,14 +326,17 @@ _SECRET_PATTERNS = (
     ),
     # An assignment whose name carries the keyword as one segment, env-style
     # (`OPENAI_API_KEY=`, `aws_secret_access_key =`) or JSON (`"api_key":`).
-    # Segmented, so `input_tokens=` and `secretary=` stay readable. The
-    # segment counts are bounded so a long hyphenated run cannot make the
+    # Segmented, so `input_tokens=` and `secretary=` stay readable, and
+    # AutoCode's own non-secret public identifiers (`contract_token`,
+    # `token_variable`, `r<n>:<sha256>`) are preserved for evidence exports.
+    # The segment counts are bounded so a long hyphenated run cannot make the
     # pattern backtrack through every partition of it.
     (
         re.compile(
-            r"(?i)((?<![A-Za-z0-9_-])(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
+            r"(?i)((?<![A-Za-z0-9_-])(?!(?:contract_token|token_variable)\b)"
+            r"(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
             r"(?:api[_-]?key|secret|token|password|passwd)(?:[_-][A-Za-z0-9]{1,32}){0,3}"
-            r"[\"']?\s*[=:]\s*[\"']?)[^\s'\"]{8,}"
+            r"[\"']?\s*[=:]\s*[\"']?)(?!r[1-9]\d*:[0-9a-f]{64}\b)[^\s'\"]{8,}"
         ),
         r"\1" + _REDACTED,
     ),
