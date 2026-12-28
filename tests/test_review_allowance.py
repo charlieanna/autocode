@@ -2,6 +2,8 @@
 
 import unittest
 
+import autocode_planning_review_usage as usage
+import autocode_run_view as run_view
 import autocode_support as s
 from units import autoplanner as planning
 
@@ -29,6 +31,56 @@ class ReviewAllowanceTests(unittest.TestCase):
         attempt(state, "review_plan", exit_code=0)
         attempt(state, "finalize_plan", exit_code=0)
         self.assertEqual(2, state["planning"]["plan_review_calls"])
+
+    def test_reconciled_controller_loss_keeps_room_for_final_review(self):
+        for stage in ("review_plan", "finalize_plan", "plan_review", "plan_finalize"):
+            with self.subTest(stage=stage):
+                state = new_state()
+                attempt(
+                    state,
+                    stage,
+                    interrupted=True,
+                    automatic_recovery=True,
+                    abandoned=True,
+                    rejected=True,
+                    cleanup_evidence={"kind": "supervisor"},
+                    exit_code=None,
+                )
+                attempt(state, stage, exit_code=0)
+                attempt(state, "finalize_plan", exit_code=0)
+                self.assertEqual(2, state["planning"]["plan_review_calls"])
+                self.assertTrue(state["stages"][0]["planning_review_refunded"])
+                with self.assertRaises(s.Paused):
+                    attempt(state, "finalize_plan", exit_code=0)
+
+    def test_saved_interruption_pause_reconciles_once_only_after_cleanup(self):
+        state = new_state()
+        first = attempt(
+            state,
+            "review_plan",
+            exit_code=None,
+            interrupted=True,
+            rejected=True,
+            abandoned=True,
+            automatic_recovery=True,
+        )
+        attempt(state, "review_plan", exit_code=0)
+        state.update(
+            status="PAUSED_PLANNING_BUDGET", next_stage="finalize_plan", workspace="/tmp/project", run_dir="/tmp/run"
+        )
+        self.assertFalse(usage.can_resume(state))
+        first["cleanup_evidence"] = {"kind": "supervisor"}
+        first["exit_code"] = 0
+        self.assertFalse(usage.can_resume(state))
+        first["exit_code"] = None
+        for stage in ("finalize_plan", "plan_finalize"):
+            state["next_stage"] = stage
+            self.assertEqual("continue", run_view.action(state)["needs"]["kind"])
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertTrue(usage.reconcile(state, at="now"))
+        self.assertFalse(usage.reconcile(state, at="later"))
+        self.assertEqual(1, state["planning"]["plan_review_calls"])
+        self.assertEqual(2, len(state["stages"]))
 
     def test_a_timed_out_review_is_given_back(self):
         state = new_state()

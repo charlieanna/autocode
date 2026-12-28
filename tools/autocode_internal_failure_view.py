@@ -18,6 +18,7 @@ try:
     from . import autocode_operational_block_view as blocked
     from . import autocode_operational_disposition as disposition
     from . import autocode_operational_hold as hold
+    from . import autocode_planning_review_usage as review_usage
     from . import autocode_recovery_exhaustion as recovery_exhaustion
     from . import autocode_recovery_progress as recovery_progress
     from . import autocode_runner_check as runner_check
@@ -32,6 +33,7 @@ except ImportError:
     import autocode_operational_block_view as blocked
     import autocode_operational_disposition as disposition
     import autocode_operational_hold as hold
+    import autocode_planning_review_usage as review_usage
     import autocode_recovery_exhaustion as recovery_exhaustion
     import autocode_recovery_progress as recovery_progress
     import autocode_runner_check as runner_check
@@ -73,6 +75,7 @@ def presentation(state: RunState, *, include_hold=False):
         }
     if (
         recovery_progress.pending(state)
+        or review_usage.can_resume(state)
         or validation.pending(state)
         or no_progress.pending_legacy(state)
         or classification.pending(state)

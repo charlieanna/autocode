@@ -8,7 +8,7 @@ metadata-only outcome or supplies a proof rechecked before any work dispatch.
 from __future__ import annotations
 
 import copy
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -21,6 +21,7 @@ try:
     from . import autocode_operational_admission as admission
     from . import autocode_operational_outcome as outcome
     from . import autocode_owned_operations as operations
+    from . import autocode_planning_review_usage as review_usage
     from . import autocode_recovery_exhaustion as exhaustion
     from . import autocode_recovery_progress as progress
     from . import autocode_resolver_human as human
@@ -36,6 +37,7 @@ except ImportError:
     import autocode_operational_admission as admission
     import autocode_operational_outcome as outcome
     import autocode_owned_operations as operations
+    import autocode_planning_review_usage as review_usage
     import autocode_recovery_exhaustion as exhaustion
     import autocode_recovery_progress as progress
     import autocode_resolver_human as human
@@ -93,6 +95,24 @@ def settle(runner, args, parser, state: RunState, state_path, run_dir, workspace
             return True, None
     # Both accounting corrections inspect the complete retained ledger. A runtime
     # upgrade invalidates old answer tokens, not these independently checked facts.
+    if review_usage.can_resume(state):
+        candidate = copy.deepcopy(state)
+        review_usage.reconcile(candidate, at=runner.now())
+        human.supersede_operational(candidate, "Review accounting was corrected under the saved limit")
+        candidate.update({"status": "RUNNING", "phase": "PLANNING"})
+        candidate.pop("stop_reason", None)
+        if decided.operational_incident:
+            decided.operational_selection = "retained_review_usage"
+            proof = {"note": candidate["reconciliation_notes"][-1], "source_revision": _revision(state, workspace)}
+            prepared = admission.prepare_checked(runner, candidate, run_dir, decided, "retained_review_usage", proof)
+            if not prepared:
+                return True, admission.refuse()
+            candidate, decided.operational_recovery_checked = prepared
+        runner.write_json(state_path, candidate)
+        cast(dict, state).clear()
+        state.update(candidate)
+        decided.evidence_reconciled = True
+        return True, None
     if progress.reconcile(
         state,
         issued=human.retained(state),
@@ -166,7 +186,30 @@ def validate_accounting(runner, args, state: RunState, run_dir, workspace, decid
     )
 
 
+def validate_review_usage(runner, args, state: RunState, run_dir, workspace, decided, row, observed, *, final):
+    proof = outcome.proof(state, observed)
+    evidence = row["receipt"]["evidence"]
+    if (
+        evidence.get("status") != "PAUSED_PLANNING_BUDGET"
+        or evidence.get("stage") != state.get("next_stage")
+        or not isinstance(proof, dict)
+        or proof.get("source_revision") != _revision(state, workspace)
+        or proof.get("note") not in state.get("reconciliation_notes", [])
+    ):
+        return None
+    return outcome.answer(
+        state,
+        proof,
+        {"review_calls": state["planning"]["plan_review_calls"]},
+        fields=("planning", "settings", "goal_contract", "next_stage"),
+        members=[("stages", attempt) for attempt in state["stages"] if attempt.get("planning_review_charge")],
+    )
+
+
 OPERATIONS = operations.register(
+    operations.Operation(
+        "retained_review_usage", operations.no_work, validate_review_usage, observes=review_usage.can_resume
+    ),
     operations.Operation(
         "retained_acceptance", operations.no_work, validate_acceptance, observes=no_progress.pending_legacy
     ),

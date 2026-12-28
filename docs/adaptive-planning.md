@@ -28,6 +28,11 @@ has the evidence for it:
 | How many review rounds? | The runner | The draft's declared milestones and the files they touch (`plan_size`) | Every plan gets the 2-call review allowance (`review_plan` then `finalize_plan`), while `plan_size` (`small`, `medium`, `large`) is recorded in `planning_depth`; a cold third review invented blockers on untouched criteria (2026-12-03). |
 | Does feedback on a plan need requirements gathering? | The runner, then the Planner | The run's status: a complete plan waiting for your approval | The Planner revises the plan you were shown, then the Plan Reviewer reviews it. The Planner can send feedback that changes what is being built back to Requirements. See [below](#feedback-on-a-plan-you-were-shown). |
 
+Under the [two-review policy](../AGENTS.md), a review that returns a report counts even if the report
+is rejected. When AutoCode confirms controller loss, verifies cleanup and archives an interrupted review
+without a result, it reconciles the charge once. The attempt, usage and overall planning-call charge
+stay recorded. A saved run at this stop can continue through the same checks under its existing limits.
+
 For this to work, the Planner's draft includes its `initial_task` (the first
 Builder task). In the fixed sequence only the final review writes one.
 

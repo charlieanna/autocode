@@ -1,7 +1,7 @@
-"""Count receipt-bound planning reviews once across an inherited review cycle.
+"""Reconcile receipt-bound planning reviews after inheritance or controller loss.
 
-The saved attempts and historical counters are evidence, never rewritten. Only
-an exactly evidenced duplicate in the current policy counter can be corrected.
+The saved attempts and historical counters are evidence, never rewritten. The current allowance
+counts each returned review once.
 """
 
 from __future__ import annotations
@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
+
+
+REVIEW_STAGES = ("review_plan", "finalize_plan", "plan_review", "plan_finalize")
 
 
 def _charges(record):
@@ -65,7 +68,7 @@ def _evidence(state: RunState):
             return None
         attempt = attempts[0]
         if (
-            attempt.get("stage") not in ("review_plan", "finalize_plan", "plan_review", "plan_finalize")
+            attempt.get("stage") not in REVIEW_STAGES
             or type(attempt.get("exit_code")) is not int
             or attempt["exit_code"] != 0
             or any(
@@ -80,8 +83,35 @@ def _evidence(state: RunState):
 
 
 def correction(state: RunState):
-    """A pure correction for an already-saved counter from the old activation formula."""
+    """Project ordinary charges that do not represent another returned review."""
     planning = state.get("planning") or {}
+    if isinstance(planning, dict) and (charges := _charges(planning)) and planning["plan_review_calls"] >= len(charges):
+        # Reconciliation archives the attempt without an exit code. The provider usage and
+        # overall planning-call charge still stand, just as they do after a timeout.
+        interrupted = []
+        for charge in charges:
+            rows = [
+                row
+                for row in state.get("stages", [])
+                if isinstance(row, dict) and row.get("planning_review_charge") == charge
+            ]
+            if len(rows) != 1:
+                continue
+            row = rows[0]
+            if (
+                row.get("stage") in REVIEW_STAGES
+                and row.get("exit_code") is None
+                and all(row.get(key) is True for key in ("interrupted", "abandoned", "automatic_recovery", "rejected"))
+                and isinstance(row.get("cleanup_evidence"), dict)
+                and row["cleanup_evidence"].get("kind")
+                and not row.get("planning_review_refunded")
+                and not row.get("planning_recovery_grant")
+                and not row.get("report_only")
+            ):
+                interrupted.append(charge)
+        if interrupted:
+            used = planning["plan_review_calls"]
+            return {"previous": used, "used": used - len(interrupted), "interrupted": sorted(interrupted)}
     if not isinstance(planning, dict) or planning.get("review_depth_reduced") is not True:
         return None
     evidence = _evidence(state)
@@ -109,7 +139,7 @@ def can_resume(state: RunState):
     return bool(
         adjusted
         and state.get("status") == "PAUSED_PLANNING_BUDGET"
-        and state.get("next_stage") in ("review_plan", "finalize_plan")
+        and state.get("next_stage") in REVIEW_STAGES
         and type(limit) is int
         and (limit == 0 or limit >= 2 and adjusted["used"] < limit)
         and not any(
@@ -126,15 +156,23 @@ def reconcile(state: RunState, *, at):
         return False
     planning = state["planning"]
     planning["plan_review_calls"] = adjusted["used"]
-    planning["review_calls_before_policy"] = adjusted["archived"]
+    if interrupted := adjusted.get("interrupted"):
+        for row in state["stages"]:
+            if isinstance(row, dict) and row.get("planning_review_charge") in interrupted:
+                planning["review_charges"].remove(row["planning_review_charge"])
+                row["planning_review_refunded"] = True
+        reason = "Reconciled interrupted Plan Reviewer attempts without reports. Usage and spending limits retained."
+    else:
+        planning["review_calls_before_policy"] = adjusted["archived"]
+        reason = "Counted inherited Plan Reviewer charge receipts once; saved attempts, history and limits retained"
     state.setdefault("reconciliation_notes", []).append(
         {
             "at": at,
             "stage": state.get("next_stage"),
             "previous_review_calls": adjusted["previous"],
             "review_calls": adjusted["used"],
-            "inherited_charges": adjusted["charges"],
-            "reason": "Counted inherited Plan Reviewer charge receipts once; saved attempts, history and limits retained",
+            **({"interrupted_charges": interrupted} if interrupted else {"inherited_charges": adjusted["charges"]}),
+            "reason": reason,
         }
     )
     return True

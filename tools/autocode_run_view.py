@@ -2009,6 +2009,8 @@ def needs(
                 "and its saved allowance; no new plan is approved.",
             }
         if review_usage.can_resume(state):
+            if (review_usage.correction(state) or {}).get("interrupted"):
+                return {"kind": "continue", "action": "--resume-paused"}
             return {
                 "kind": "resume",
                 "action": "--resume-paused",
