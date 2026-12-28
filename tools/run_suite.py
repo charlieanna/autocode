@@ -83,6 +83,7 @@ import ast
 import compileall
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -728,6 +729,18 @@ def run_parallel(
     return not failed
 
 
+def parse_module_timeout(text: str) -> float:
+    """A finite, nonnegative --module-timeout: 0 is the documented no-limit spelling, so a
+    negative or non-finite value is a usage error rather than another way to drop the bound."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--module-timeout takes seconds, not {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"--module-timeout must be finite and nonnegative, not {text!r}")
+    return value
+
+
 def parse_shard(text: str) -> tuple[int, int]:
     """``K/N`` with 1 <= K <= N, as --shard takes it."""
     try:
@@ -843,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--module-timeout",
-        type=float,
+        type=parse_module_timeout,
         metavar="SECONDS",
         help="with --jobs above 1, end a test module still running after SECONDS and report it as a timed-out failure; "
         f"0 sets no limit (default: {FAST_MODULE_TIMEOUT:g}, or {SLOW_MODULE_TIMEOUT:g} for a module in suite_slow.json)",
