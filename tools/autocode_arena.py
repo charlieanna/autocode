@@ -1229,6 +1229,14 @@ def proposal(store: Store, cohort: str):
     }
 
 
+def _positive_deadline(text: str) -> int:
+    """An Arena deadline in seconds: it must leave time for the work it bounds."""
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
 def parser() -> argparse.ArgumentParser:
     """The arguments `autocode arena` reads; `autocode completion` reads them too."""
     result = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -1258,7 +1266,9 @@ def parser() -> argparse.ArgumentParser:
         required=True,
         help="which split the case belongs to",
     )
-    add.add_argument("--oracle-timeout", type=int, default=60, help="seconds per oracle run (default: 60)")
+    add.add_argument(
+        "--oracle-timeout", type=_positive_deadline, default=60, help="seconds per oracle run (default: 60)"
+    )
     run = sub.add_parser("run", help="run one case for a cohort")
     run.add_argument("case", help="case ID")
     run.add_argument("--cohort", required=True, help="cohort the attempt is recorded under")
@@ -1283,8 +1293,10 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--fixture", action="store_true", help="run on the fake provider")
     run.add_argument("--i-authorize-live-model-spend", action="store_true", help="allow a paid live-model run")
     run.add_argument("--approve-benchmark-plans", action="store_true", help="approve each plan without review")
-    run.add_argument("--timeout", type=int, default=1200, help="per CLI invocation deadline")
-    run.add_argument("--oracle-timeout", type=int, default=60, help="seconds per oracle run (default: 60)")
+    run.add_argument("--timeout", type=_positive_deadline, default=1200, help="per CLI invocation deadline")
+    run.add_argument(
+        "--oracle-timeout", type=_positive_deadline, default=60, help="seconds per oracle run (default: 60)"
+    )
     reconcile_parser = sub.add_parser(
         "reconcile", help="record an interrupted attempt's run usage beside its RUNNING row"
     )
@@ -1342,8 +1354,6 @@ def main(argv=None):
         elif args.action == "ingest":
             result = ingest(args, store)
         elif args.action == "run":
-            if args.timeout <= 0 or args.oracle_timeout <= 0:
-                raise ArenaError("deadlines must be positive")
             result = attempt(args, store)
         elif args.action == "reconcile":
             result = reconcile(args, store)

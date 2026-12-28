@@ -16,6 +16,9 @@ PR template asks for an entry here; a change without one is incomplete.
   `0` remains the documented no-limit spelling.
 - **`autocode verify` and `autocode simplify` refuse a non-positive `--timeout`** instead of accepting it
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
+- **`autocode arena ingest` refuses a non-positive `--oracle-timeout`** (as `arena run` already refused its
+  deadlines) instead of reporting an instant oracle timeout and leaving a partial case directory that blocked
+  retrying the same case. All three Arena deadlines share one positive parser type, refused before anything runs.
 - **`autocode components` refuses a non-positive `--timeout` or `--max-advances`** before any component
   starts, through the same shared positive-integer parser type verify and simplify use.
 - **`autocode wait` and `autocode events --follow` refuse a non-finite `--timeout`.** `nan` passed the old
