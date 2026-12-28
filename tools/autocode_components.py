@@ -41,9 +41,11 @@ from typing import Any
 try:
     from . import autocode_local_run as local_run
     from . import autocode_multicomponent as mc
+    from . import autocode_util as util
 except ImportError:
     import autocode_local_run as local_run
     import autocode_multicomponent as mc
+    import autocode_util as util
 
 
 def _resolve(path: Path, workspace: Path) -> Path:
@@ -173,12 +175,12 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument(
         "--max-advances",
-        type=int,
+        type=util.positive_int,
         default=20,
         metavar="N",
         help="CLI relaunches per component before an honest stop (default: 20)",
     )
-    result.add_argument("--timeout", type=int, metavar="SECONDS", help="wall-clock budget per component")
+    result.add_argument("--timeout", type=util.positive_int, metavar="SECONDS", help="wall-clock budget per component")
     return result
 
 

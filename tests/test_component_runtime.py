@@ -1027,6 +1027,16 @@ class CliRefusalTests(unittest.TestCase):
                 self.assertIn("component store", stderr.getvalue())
                 self.assertFalse((repo / ".autocode-components").exists())
 
+    def test_nonpositive_budget_is_a_usage_error_before_any_component_starts(self):
+        for flag in ("--timeout", "--max-advances"):
+            for value in ("0", "-1"):
+                with self.subTest(flag=flag, value=value):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                        autocode_components.cli(["architecture", f"{flag}={value}"])
+                    self.assertEqual(2, caught.exception.code)
+                    self.assertIn("must be greater than zero", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
