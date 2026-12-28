@@ -25,6 +25,7 @@ try:
     from . import autocode_recovery_exhaustion as exhaustion
     from . import autocode_recovery_progress as progress
     from . import autocode_resolver_human as human
+    from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
     from . import autocode_support as support
     from . import autocode_validation_exhaustion_recovery as validation
@@ -41,6 +42,7 @@ except ImportError:
     import autocode_recovery_exhaustion as exhaustion
     import autocode_recovery_progress as progress
     import autocode_resolver_human as human
+    import autocode_run_status as run_status
     import autocode_source_scope as source_scope
     import autocode_support as support
     import autocode_validation_exhaustion_recovery as validation
@@ -99,8 +101,7 @@ def settle(runner, args, parser, state: RunState, state_path, run_dir, workspace
         candidate = copy.deepcopy(state)
         review_usage.reconcile(candidate, at=runner.now())
         human.supersede_operational(candidate, "Review accounting was corrected under the saved limit")
-        candidate.update({"status": "RUNNING", "phase": "PLANNING"})
-        candidate.pop("stop_reason", None)
+        run_status.running(candidate, "PLANNING")
         if decided.operational_incident:
             decided.operational_selection = "retained_review_usage"
             proof = {"note": candidate["reconciliation_notes"][-1], "source_revision": _revision(state, workspace)}
