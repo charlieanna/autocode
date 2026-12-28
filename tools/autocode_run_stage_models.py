@@ -18,7 +18,7 @@ tool's models, so the only way was to drop 18 hours of work and start again. On 
 engine, the list offers each other signed-in tool's models too, spelled ``TOOL:MODEL`` (the quota answer's
 form, ``autocode_role_transport.split_answer``), and ``--stage-model STAGE TOOL:MODEL EFFORT`` saves the
 binding a launch's ``--role-transport`` would, checked by the same launch checks
-(``autocode_route_tool.bind``). A Codex-engine run keeps its own tool and the list says why (``tools_stop``).
+(``autocode_route_tool.bind``). On Codex-engine runs, only stages already bound to a facade tool may move to another tool.
 
 A change is saved only between stages: never while a stage attempt or runner check is open, and
 never while the run is RUNNING (the run lock also refuses a second writer then). The next launch
@@ -149,7 +149,12 @@ def view(state: RunState, run_dir, workspace, *, resolve=None, discover=None, wh
         backends={role: route_backend.provider(state.get("settings"), role) for role in routes(state)},
         others=tools,
         facade_engine=tools_stop is None,
+        facade_roles={role for role in routes(state) if _quota_route().engine(settings, role) == "opencode"},
     )
+    if settings.get("engine") == "codex":
+        for stage in listed["stages"]:
+            if stage["tool"] != "codex":
+                stage["options"] = [option for option in stage["options"] if option["tool"] != "codex"]
     reason = busy(state)
     return {**listed, "run_dir": str(run_dir), "changeable": reason is None, "reason": reason, "tools_stop": tools_stop}
 
@@ -162,17 +167,21 @@ def tool(settings: dict, role: str) -> str:
 def others(settings: dict, workspace, *, resolve=None, discover=None, which=None, environ=None):
     """``([(tool, label, options, stop)], tools_stop)``: each other installed tool a stage of this run may move to.
 
-    Only a run on the facade engine moves a stage to another tool; ``tools_stop`` says why when it cannot.
+    Only stages on the facade engine move to another tool; ``tools_stop`` says why when none can.
     A tool that cannot list its models is listed with that reason as its ``stop`` and offers none. The
     test suites switch this off with the second vendor's switch: their fixture runs must never list a real
     tool signed in on the developer's machine.
     """
-    if settings.get("engine") != "opencode":
+    if not any(
+        _quota_route().engine(settings, role) == "opencode"
+        for role in _choices().ORDER
+        if role in (settings.get("roles") or {})
+    ):
         return [], CODEX_KEEPS
     second_vendor = _second_vendor()
     if (os.environ if environ is None else environ).get(second_vendor.OFF_SWITCH, "").strip().lower() == "off":
         return [], None
-    own = settings.get("provider") or "opencode"
+    own = "codex" if settings.get("engine") == "codex" else settings.get("provider") or "opencode"
     found = []
     for name, executable in MOVABLE_TOOLS:
         if name == own or not (which or shutil.which)(executable):
@@ -189,7 +198,14 @@ def others(settings: dict, workspace, *, resolve=None, discover=None, which=None
 
 # The tools a person may move a started run's stage to, each (provider, executable): the built-in
 # signed-in tools a new run may bind with ``--role-transport``, in the second vendors' order.
-MOVABLE_TOOLS = (("claude", "claude"), ("codex", "codex"), ("agy", "agy"), ("gemini", "gemini"))
+MOVABLE_TOOLS = (
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("agy", "agy"),
+    ("gemini", "gemini"),
+    ("opencode", "opencode"),
+    ("kilocode", "kilo"),
+)
 
 
 def split(state: RunState, role: str, model: str) -> tuple[str | None, str]:

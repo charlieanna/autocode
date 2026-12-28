@@ -377,8 +377,10 @@ The view's `tools` lists those tools, each with a `stop` when it could not list 
 each stage's `tool` names the one it runs on now. `TOOL:MODEL` saves the binding `--role-transport`
 would save at launch, after the same checks: the tool's sign-in, its listing and billing route for
 the model, and every independence rule. The assignment records the move as its `tool`, and every
-other stage keeps its tool. `TOOL:MODEL` naming the run's own tool moves a stage back. A run on the
-Codex engine keeps its own tool, and the list says so in `tools_stop`.
+other stage keeps its tool. `TOOL:MODEL` naming a facade run's own tool moves a stage back. A Codex
+run can move a stage already bound to another tool; native Codex stages keep their own tool. This also
+lets a quota-stopped external stage continue on a different connected tool without losing its recovery
+evidence.
 
 ## Choosing models automatically
 

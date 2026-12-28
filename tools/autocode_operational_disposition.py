@@ -602,12 +602,13 @@ _ROUTE_ONLY_KEYS = frozenset(
 )
 
 
-def _route_only_settings_change(previous: dict, selected: dict) -> bool:
+def _route_only_settings_change(previous: dict, selected: dict, *, allow_transport: bool = False) -> bool:
     """True only when ``previous`` and ``selected`` differ exclusively in model/effort route fields."""
     if not isinstance(previous, dict) or not isinstance(selected, dict):
         return False
-    if {k: v for k, v in previous.items() if k not in _ROUTE_ONLY_KEYS} != {
-        k: v for k, v in selected.items() if k not in _ROUTE_ONLY_KEYS
+    route_keys = _ROUTE_ONLY_KEYS | ({"transport_identities"} if allow_transport else set())
+    if {k: v for k, v in previous.items() if k not in route_keys} != {
+        k: v for k, v in selected.items() if k not in route_keys
     }:
         return False
     prev_roles, sel_roles = previous.get("roles") or {}, selected.get("roles") or {}
@@ -618,7 +619,10 @@ def _route_only_settings_change(previous: dict, selected: dict) -> bool:
         if not isinstance(prev_cfg, dict) or not isinstance(sel_cfg, dict):
             return False
         changed = {k for k in prev_cfg.keys() | sel_cfg.keys() if prev_cfg.get(k) != sel_cfg.get(k)}
-        if not changed <= {"model", "reasoning_effort"}:
+        allowed = (
+            {"model", "reasoning_effort", "engine", "provider"} if allow_transport else {"model", "reasoning_effort"}
+        )
+        if not changed <= allowed:
             return False
     return True
 
@@ -654,7 +658,10 @@ def _authenticated_recovery_settings(
             if util.digest(cursor) == expected_digest:
                 return cursor
     for candidate in quota_route.unassigned_candidates(state, cursor, events=later_events):
-        if _route_only_settings_change(candidate, current) and util.digest(candidate) == expected_digest:
+        if (
+            _route_only_settings_change(candidate, current, allow_transport=True)
+            and util.digest(candidate) == expected_digest
+        ):
             return candidate
     return None
 
