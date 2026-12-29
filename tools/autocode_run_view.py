@@ -61,6 +61,7 @@ try:
     from . import autocode_accepted_source as accepted_source
     from . import autocode_adaptive_planning as adaptive_planning
     from . import autocode_agent_background as agent_background
+    from . import autocode_agent_context as agent_context
     from . import autocode_answer_options as answer_options
     from . import autocode_approval_provenance as approval_provenance
     from . import autocode_chat_view as chat_view
@@ -145,6 +146,7 @@ except ImportError:
     import autocode_accepted_source as accepted_source
     import autocode_adaptive_planning as adaptive_planning
     import autocode_agent_background as agent_background
+    import autocode_agent_context as agent_context
     import autocode_answer_options as answer_options
     import autocode_approval_provenance as approval_provenance
     import autocode_chat_view as chat_view
@@ -672,6 +674,7 @@ def view(
         "request_context": request_usage.view(state),
         "output_transport": output_policy.view(state),
         # Runner-owned assignment provenance, never a model diagnosis or completion proof.
+        "agent_assistance": deepcopy(state.get("agent_assistance", [])),
         "direct_rework_assignments": deepcopy(state.get("direct_rework_assignments", [])),
         # The route each role's next launch uses (autocode_role_route): its model, engine, primary
         # job, reasoning level and the tool that runs it, plus the account its model bills and why
@@ -1680,6 +1683,8 @@ def needs(
     human_projection = resolver_human.projection(state) if human_projection is None else human_projection
     refreshing_decision = resolver_human.needs_publication(state, human_projection)
     status = state.get("status", "")
+    if status == agent_context.ASSISTANCE:
+        return agent_context.assistance_need(state)
     if status == "PAUSED_SOURCE_UNAVAILABLE":
         # Only a fresh source/supervision observation in view() may name its
         # bound continuation. Missing source is machinery, never a person question.

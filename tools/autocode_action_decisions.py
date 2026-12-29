@@ -25,6 +25,7 @@ import sys
 
 try:
     from . import autocode_acceptance_tests as acceptance
+    from . import autocode_agent_context as agent_context
     from . import autocode_answer_output as answer_output
     from . import autocode_approval_provenance as approval_provenance
     from . import autocode_changeset_barrier as changeset_barrier
@@ -58,6 +59,7 @@ try:
     from .autocode_action_resolver import OPERATIONAL_NOT_ANSWER
 except ImportError:
     import autocode_acceptance_tests as acceptance
+    import autocode_agent_context as agent_context
     import autocode_answer_output as answer_output
     import autocode_approval_provenance as approval_provenance
     import autocode_changeset_barrier as changeset_barrier
@@ -225,6 +227,10 @@ def deferred_approval(status_before, state: RunState):
 
 def preflight(runner, args, parser, state: RunState, state_path, run_dir, workspace, decided):
     """Reject ineligible decisions before recovery can migrate their checkpoint."""
+    if state.get("status") == agent_context.ASSISTANCE and not args.answer:
+        return runner.status_command.reject_input(
+            runner, state, workspace, run_dir, "Answer the current assistance request first."
+        )
     if (
         any(getattr(args, name, None) for name in ("answer", "delegate", "delegate_all"))
         and not resolver_human.current(state)
@@ -319,6 +325,16 @@ def apply_user_action(runner, args, parser, state: RunState, state_path, run_dir
             "Queued intervention must be applied before approval, review, or completion",
         )
     candidate = copy.deepcopy(state)
+    if candidate.get("status") == agent_context.ASSISTANCE:
+        try:
+            revision = source_scope.snapshot(workspace, candidate, base_snapshot=support.snapshot)["revision"]
+            clarification = agent_context.answer_assistance(candidate, args.answer, args.resolver_token, revision)
+            if clarification:
+                goals.feedback(candidate, clarification, interpret=False, semantic_hold=True)
+            runner.commit_user_action(state, candidate, run_dir, require_current_inputs=True)
+        except ValueError as error:
+            return runner.status_command.reject_input(runner, state, workspace, run_dir, error)
+        return 0
     require_current_inputs = bool(
         args.approve_review or args.reject_review or args.reconcile_review or args.accept_completion
     )

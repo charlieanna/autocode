@@ -77,6 +77,50 @@ def _make_state(
 
 
 class AgentContextUnitTests(unittest.TestCase):
+    def test_assistance_is_bound_to_the_next_builder_attempt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            _init_git(root)
+            state = _make_state(root)
+            state.update(
+                status="RUNNING",
+                phase="BUILDING",
+                next_stage="builder",
+                current_task={"id": "task"},
+                goal_contract={"hash": "approved"},
+            )
+            self.assertFalse(agent_context.offer_assistance(state, "m", root))
+            state["builder_retry_decisions"] = [
+                {"action": "retry", "reason": "Missing assertion", "milestone_key": "m"}
+            ]
+            state["settings"]["agent_integration"] = False
+            self.assertFalse(agent_context.offer_assistance(state, "m", root))
+            state["settings"]["agent_integration"] = True
+            self.assertTrue(agent_context.offer_assistance(state, "m", root))
+            need = agent_context.assistance_need(state)
+            token, revision = need["resolver_token"], need["source_revision"]
+            advice = ["assist=Assert the tax amount."]
+            for answers, key, source in (
+                (advice, "old", revision),
+                (advice, token, "changed"),
+                (advice * 2, token, revision),
+                (["assist= "], token, revision),
+                (["ask=ok"], token, revision),
+                (["assist=ask-human: "], token, revision),
+            ):
+                with self.assertRaises(ValueError):
+                    agent_context.answer_assistance(state, answers, key, source)
+            agent_context.answer_assistance(state, advice, token, revision)
+            self.assertFalse(agent_context.offer_assistance(state, "m", root))
+            with self.assertRaises(ValueError):
+                agent_context.answer_assistance(state, advice, token, revision)
+            prompt, _ = stage_context.context_packet(state, "builder", root / "state.json")
+            self.assertIn("Assert the tax", prompt)
+            self._assert_execution_context_delivered(prompt)
+            self.assertEqual(_HYPOTHESIS_CONTEXT, agent_context.for_stage(state, "tester"))
+            state["stages"].append({"stage": "builder"})
+            self.assertEqual(_HYPOTHESIS_CONTEXT, agent_context.for_stage(state, "builder"))
+
     def test_load_validates_bounds_blank_utf8_and_stdin(self):
         self.assertIsNone(agent_context.load(text=None, path=None))
         self.assertEqual("- repro: pytest -q", agent_context.load(text="- repro: pytest -q", path=None))
