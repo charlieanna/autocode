@@ -21,6 +21,9 @@ the public interface.
 - Owner decision, 2026-12-29. For agent-initiated work ask the outer agent for bounded advice
   before exhausting Builder retries. Only unresolved requirements or scope decisions go to the
   person. Keep the approved boundaries and independent verification. See [agent steps](docs/agent-step.md).
+- Owner request, 2026-12-29. Run child-process suites independently inside verification
+  containment. On macOS keep local socket access confined to the launch's private temporary
+  directory. See [contained Tester evidence](docs/named-test-proof.md#contained-tester-evidence).
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.

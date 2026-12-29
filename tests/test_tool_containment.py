@@ -1963,6 +1963,43 @@ class KernelTests(unittest.TestCase):
         subprocess.run([*git, "add", "--", "source.py", "pkg"], check=True)
         subprocess.run([*git, "commit", "-qm", "fixture"], check=True)
 
+    @unittest.skipUnless(NATIVE == containment.SEATBELT, "macOS verifier socket boundary")
+    def test_verification_child_socket_is_private_to_its_temporary_directory(self):
+        (self.workspace / "pkg").mkdir()
+        self.commit_workspace()
+        reader = containment.prepare(
+            self.workspace, read_roots=self.roots, environment=self.env, verification_copy=True
+        )
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as outside:
+            address = str(Path(directory) / "other")
+            outside.bind(address)
+            outside.listen()
+            program = """
+import os, socket, sys, tempfile
+path = tempfile.mkdtemp() + '/child'
+with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+    server.bind(path)
+    server.listen()
+    client.connect(path)
+    peer, _ = server.accept()
+    peer.sendall(b'ok')
+    assert client.recv(2) == b'ok'
+os.symlink(sys.argv[1], path + '-link')
+for family, endpoint, action in [
+    (socket.AF_UNIX, sys.argv[1], 'connect'),
+    (socket.AF_UNIX, path + '-link', 'connect'),
+    (socket.AF_INET, ('127.0.0.1', 0), 'bind'),
+]:
+    with socket.socket(family) as s:
+        try:
+            getattr(s, action)(endpoint)
+        except PermissionError:
+            continue
+        raise AssertionError(endpoint)
+"""
+            result = self.run_shell(shlex.join([sys.executable, "-c", program, address]), reader)
+            self.assertEqual(0, result.returncode, result.stderr)
+
     def test_a_readers_verification_copy_cannot_be_changed_and_its_policy_does_not_grow(self):
         # The same invocation that creates outputs must see the original inputs throughout.
         # One rule or mount protects them regardless of the number of copied paths (#3812).

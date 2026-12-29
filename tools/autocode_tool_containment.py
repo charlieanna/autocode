@@ -10,6 +10,7 @@ version, so stage records say which kernel boundary applied.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1155,6 +1157,12 @@ def _reject_loopback_request(checks, authority):
         )
 
 
+def verification_socket_rules(scratch: Path) -> str:
+    """Allow test processes to communicate only below their own private temp directory."""
+    endpoint = "unix-socket (path-prefix " + json.dumps(str(scratch / "tmp") + "/", ensure_ascii=False) + ")"
+    return f"(allow network-bind (local {endpoint}))\n(allow network-outbound (remote {endpoint}))\n"
+
+
 def prepare(
     workspace,
     *,
@@ -1255,6 +1263,8 @@ def prepare(
             outputs.mkdir(mode=0o700)
             view_launcher = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", *copy_view.launcher(verification["tree"])]
     profile = control / POLICY_FILES[host]
+    # Planning uses private_run_reads and retains its socket-free policy.
+    child_sockets = host == SEATBELT and verification is not None and private_reads is None
     watched = []
     if host == SEATBELT:
         profile.write_text(
@@ -1268,7 +1278,8 @@ def prepare(
                 writer_path_kinds=kinds,
                 private_reads=private_reads,
                 sealed_trees=[verification["tree"]] if verification else (),
-            ),
+            )
+            + (verification_socket_rules(scratch) if child_sockets else ""),
             encoding="utf-8",
         )
     else:
@@ -1297,6 +1308,16 @@ def prepare(
     safe = tool_shell.environment(
         shell_runtime, scratch, control.name, env, verification, tool_environment, aliases=tool_aliases
     )
+    if child_sockets:
+        # Darwin sockaddr_un paths are limited to 104 bytes. Keep the real directory in
+        # scratch and give the tool a short spelling without granting access to /tmp.
+        temporary = scratch / "tmp"
+        temporary.mkdir(mode=0o700)
+        alias = tempfile.TemporaryDirectory(prefix="ac-", dir="/private/tmp")
+        atexit.register(alias.cleanup)
+        short = Path(alias.name) / "t"
+        short.symlink_to(temporary)
+        safe.update(TMPDIR=str(short), TMP=str(short), TEMP=str(short))
     sandbox = [SANDBOX_EXEC, "-f", str(profile)] if host == SEATBELT else [BWRAP, "--args", "3"]
     argv = [
         *view_launcher,

@@ -475,6 +475,8 @@ def whole_client_policy(
     # Seatbelt takes the last matching rule, and the verification copy lives in that scratch. Its
     # denials follow the grant: written before it, they were undone by it.
     text += "".join(line + "\n" for line in _verification_denials(boundary))
+    if boundary.get("verification_copy"):
+        text += containment.verification_socket_rules(scratch)
     text += "(deny network-outbound (with errno EACCES) (remote tcp))\n"
     text += "(allow network-outbound (remote unix-socket (path-literal " + json.dumps(str(socket_path)) + ")))\n"
     if os_readonly_inputs:

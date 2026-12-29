@@ -1112,7 +1112,10 @@ and changes neither the review verdict nor the finding-test requirement.
 
 ## Contained Tester Evidence
 
-A contained Tester cannot bind or connect sockets. If the named regression
+A contained Tester cannot bind or connect TCP or UDP sockets. On macOS a
+verification copy permits filesystem Unix sockets in the launch's private
+temporary directory. The shell sets a short TMPDIR alias to that directory so
+child processes can use it even in deeply nested worktrees. Keep TMPDIR set. If the named regression
 tests exercise real HTTP/end-to-end behavior, it must not run that network-dependent
 regression command again: inspect the named tests and cite the runner's existing
 clean-copy proof, not a model claim of execution. At launch, the runner checks

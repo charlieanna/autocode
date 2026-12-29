@@ -132,6 +132,13 @@ class ClientPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verification copy seal changed"):
             isolation._verification_denials(boundary)
 
+    def test_verification_shell_and_kilo_share_only_the_private_socket_directory(self):
+        boundary = self.boundary(seal=copies.SEAL)
+        rules = containment.verification_socket_rules(self.scratch)
+        self.assertIn(rules, self.policy(boundary))
+        del boundary["verification_copy"], boundary["verification_copy_sha256"]
+        self.assertNotIn(rules, self.policy(boundary))
+
     def test_a_boundary_without_a_copy_adds_no_denial(self):
         boundary = self.boundary()
         del boundary["verification_copy"], boundary["verification_copy_sha256"]
