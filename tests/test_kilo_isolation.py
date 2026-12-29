@@ -300,6 +300,7 @@ class ClientPolicyKernelTests(unittest.TestCase):
     def run_under_policy(self, command):
         return subprocess.run(
             ["/usr/bin/sandbox-exec", "-f", str(self.profile), "/bin/sh", "-c", command],
+            cwd=self.tree,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -336,7 +337,7 @@ for family, endpoint, action in [
 """
             command = shlex.join([sys.executable, "-c", program, address])
             shell = Path(self.boundary["shell"])
-            result = subprocess.run([shell, "-c", command], capture_output=True, text=True, timeout=30)
+            result = subprocess.run([shell, "-c", command], cwd=self.tree, capture_output=True, text=True, timeout=30)
             self.assertEqual(0, result.returncode, result.stderr)
             inherited = self.profile.parent / "inherited-shell"
             inherited.write_bytes(isolation._inherited_shell_body(shell.read_bytes(), self.boundary["profile"]))
