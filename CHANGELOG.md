@@ -27,6 +27,9 @@ PR template asks for an entry here; a change without one is incomplete.
 - **`autocode wait` and `autocode events --follow` refuse a non-finite `--timeout`.** `nan` passed the old
   `<= 0` check and `inf` set a deadline that never arrives, so a bounded wait hung; both now read one shared
   positive-finite parser type, and omitting `--timeout` remains the unbounded spelling.
+- **`autocode conversation --timeout` refuses a non-positive or non-finite value** instead of passing it to
+  the task-run subprocess, where `inf` crashed with an `OverflowError` traceback and `nan` set no real deadline.
+  The usage error names the invalid input before any run is touched, as `visual-capture --timeout` already did.
 
 ### Changed
 
