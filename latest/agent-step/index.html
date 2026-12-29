@@ -2106,7 +2106,7 @@
 
 
 <h1 id="autocode-inside-your-coding-agent">AutoCode inside your coding agent<a class="headerlink" href="#autocode-inside-your-coding-agent" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/15c900b8dcfa4bf7bede28e44c0faccc2d25bb83/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/ae5a1b07756f0424c0cb153d90d7b36b9330a0f5/README.md">← Back to README</a></p>
 <p>Keep working in Claude Code, Codex, Cursor or another coding agent. Once you have
 a change, ask <strong>"Use AutoCode to verify this change."</strong> In Claude Code you can
 also type <code>/autocode verify my changes</code>. The agent can reuse the goal, files and
@@ -2236,6 +2236,13 @@ environment variable a <code>-</code> reads it from; both are null while the run
   <code>PAUSED_DESIGN_CONFLICT</code>, <code>PAUSED_PLANNING_STALLED</code>, <code>PAUSED_PLANNING_BUDGET</code> or a
   repairable <code>PAUSED_COMPONENT_PLAN</code>) take your words for what to change; AutoCode
   drafts a revised plan for a new approval.</li>
+<li><strong>Builder assistance</strong> is an <code>answer</code> with <code>needs.audience = outer_agent</code>. Before a corrective
+  Builder attempt the calling agent gets the failure, approved task and file scope once per
+  milestone. Use <code>agent-step answer assist "CORRECTION" --token TOKEN</code> or MCP <code>autocode_respond</code>
+  with action <code>answer</code>. The advice goes to the Builder only. The existing retry budget, plan,
+  independent checks and spending cap still apply. To clarify requirements or scope send
+  <code>ask-human: QUESTION</code> as the answer. Relay the resulting <code>human</code> question to the person and
+  pass their reply as <code>clarification</code> with the new token. This returns to planning for approval.</li>
 <li><strong>A question</strong> (<code>answer</code>) takes your answer and <code>needs.resolver_token</code> from the
   view you answered. Several answers to questions of the same request go in one
   call (<code>answer ID TEXT --and ID TEXT</code>, MCP <code>answers</code>), under that one token; the
@@ -2424,7 +2431,7 @@ claude plugin install autocode@autocode
 latest GitHub release). Both find it through the repository's <code>skills.sh.json</code> and its
 <code>examples/agent-step/skills/autocode</code> directory.</p>
 <p>The plugin adds the AutoCode skill
-(<a href="https://github.com/charlieanna/autocode/blob/15c900b8dcfa4bf7bede28e44c0faccc2d25bb83/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
+(<a href="https://github.com/charlieanna/autocode/blob/ae5a1b07756f0424c0cb153d90d7b36b9330a0f5/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
 Ask for verification as above. To delegate a new feature, ask "Use AutoCode to
 add a --json flag to the report command." Claude starts the run, shows you its
 questions and plan, and passes on only your answers and approval. Without the plugin,

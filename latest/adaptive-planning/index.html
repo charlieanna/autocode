@@ -2075,7 +2075,7 @@ has the evidence for it:</p>
 </tr>
 </tbody>
 </table>
-<p>Under the <a href="https://github.com/charlieanna/autocode/blob/15c900b8dcfa4bf7bede28e44c0faccc2d25bb83/AGENTS.md">two-review policy</a>, a review that returns a report counts even if the report
+<p>Under the <a href="https://github.com/charlieanna/autocode/blob/ae5a1b07756f0424c0cb153d90d7b36b9330a0f5/AGENTS.md">two-review policy</a>, a review that returns a report counts even if the report
 is rejected. When AutoCode confirms controller loss, verifies cleanup and archives an interrupted review
 without a result, it reconciles the charge once. The attempt, usage and overall planning-call charge
 stay recorded. A saved run at this stop can continue through the same checks under its existing limits.</p>
@@ -2260,7 +2260,7 @@ The decision, its reasons, the plan's size and the request's clarity are saved a
 <code>stage_decisions</code> shows the skipped planning reviews with "auto lane: the plan is small and clear". A follow-up
 keeps the run's lane; on a fast-lane run its draft skips the Plan Reviewer only when it qualifies too.</p>
 <p>The owner made the measured proof the condition for AutoCode choosing a lane: the same small catalog tasks run on
-both lanes, scored by their hidden tests (<a href="https://github.com/charlieanna/autocode/blob/15c900b8dcfa4bf7bede28e44c0faccc2d25bb83/docs/bugs/auto-lane-paired-runs.md">paired runs</a>).</p>
+both lanes, scored by their hidden tests (<a href="https://github.com/charlieanna/autocode/blob/ae5a1b07756f0424c0cb153d90d7b36b9330a0f5/docs/bugs/auto-lane-paired-runs.md">paired runs</a>).</p>
 <h2 id="comparing-it-with-todays-pipeline">Comparing it with today's pipeline<a class="headerlink" href="#comparing-it-with-todays-pipeline" title="Permanent link">&para;</a></h2>
 <p><code>scenarios/run.py plan-compare</code> plans each request in <code>scenarios/planning.toml</code>
 twice, once with today's pipeline and once with <code>--adaptive-planning</code>. Each run
