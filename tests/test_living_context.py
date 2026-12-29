@@ -131,6 +131,31 @@ class LivingContextTests(unittest.TestCase):
         self.assertIn("Partial pages count", project["base"]["sources"]["design.md"])
         self.assertIn("before approval", project["rule"])
 
+    def test_root_guidance_survives_competing_nested_matches(self):
+        for name in ("AGENTS.md", "Readme.md"):
+            (self.consumer / name).write_text("Root rules.")
+        for index in range(6):
+            folder = self.consumer / f"design-review-{index}"
+            folder.mkdir()
+            (folder / "README.md").write_text("Example.")
+        base = self.commit()
+        (self.consumer / "AGENTS.md").write_text("New rules.")
+        (self.consumer / "Readme.md").write_text("A" * (living_context.MAX_SYSTEM_CONTEXT_BYTES + 1))
+        head = self.commit()
+        state = {"workspace": str(self.consumer), "settings": {"review_only": True}, "task": "Review design"}
+        linked = [{"id": "pr:org:api:77", "base_commit": base, "head_commit": head}]
+        data = living_context.for_stage(state, linked)
+        for side, rules in (("base", "Root rules."), ("proposal", "New rules.")):
+            sources = data[side]["sources"]
+            self.assertEqual(rules, sources.get("AGENTS.md"))
+            if side == "base":
+                self.assertEqual("Root rules.", sources.get("Readme.md"))
+            else:
+                self.assertNotIn("Readme.md", sources)
+                self.assertEqual("Readme.md", data[side]["other_sources"][0])
+            self.assertEqual(4, len(sources))
+            self.assertIn("design-review-0/README.md", sources)
+
     def test_long_discovered_documents_are_marked_for_full_inspection(self):
         (self.consumer / "design.md").write_text("Background. " * 200 + "The retry limit is three.\n")
         for number in range(6):

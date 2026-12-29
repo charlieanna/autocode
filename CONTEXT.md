@@ -16,6 +16,8 @@ the public interface.
 - A review completes with `approve`, `request_changes` or `requirements_unverified`. A confirmed
   blocker takes precedence. Missing material requirements withhold approval. A review may report safe
   partial work and the work remaining in an issue. The approved [project-context plan](https://chatgpt.com/space/page_5d1f18d3b97881918590f95112eb229d) records this decision.
+  When a revision lacks project context, prioritize its root AGENTS.md and README.md over
+  nested examples. List oversized documents by path for inspection without loading their contents.
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.
