@@ -1045,6 +1045,44 @@ class OperationalDispositionTests(unittest.TestCase):
         )
         return planning
 
+    def test_interrupted_review_resumes_through_authenticated_planning_hold(self):
+        import autocode as core
+        import autocode_action_retained_recovery as retained
+        import autocode_internal_failure_view as failure
+
+        self.enterContext(patch.object(retained.source_scope, "snapshot", return_value={"revision": "source-revision"}))
+
+        self.planning_limit_incident()
+        self.state["planning"]["review_charges"] = ["lost", "returned"]
+        self.state["stages"].extend(
+            [
+                dict(
+                    stage="review_plan",
+                    planning_review_charge="lost",
+                    interrupted=True,
+                    rejected=True,
+                    abandoned=True,
+                    automatic_recovery=True,
+                    cleanup_evidence={"kind": "supervisor"},
+                    exit_code=None,
+                ),
+                dict(stage="review_plan", planning_review_charge="returned", exit_code=0),
+            ]
+        )
+        self.assertIsNone(failure.presentation(self.state, include_hold=True))
+        writer = SimpleNamespace(**core.__dict__)
+        decided = actions.Decided()
+        args = Arguments(resume_paused=True)
+        state_path = self.run / "state.json"
+        self.assertIsNone(admission.guard(writer, args, None, self.state, state_path, self.run, self.root, decided))
+        self.assertEqual(
+            (True, None), retained.settle(writer, args, None, self.state, state_path, self.run, self.root, decided)
+        )
+        self.assertTrue(admission.ready(self.state, decided))
+        self.assertEqual(1, self.state["planning"]["plan_review_calls"])
+        self.state["planning"]["plan_review_calls"] = 0
+        self.assertFalse(admission.ready(self.state, decided))
+
     def test_existing_planning_limit_metadata_keeps_used_calls_and_requires_its_real_commit(self):
         planning = self.planning_limit_incident()
         owner = copy.deepcopy(self.state)
