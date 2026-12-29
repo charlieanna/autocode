@@ -18,6 +18,9 @@ PR template asks for an entry here; a change without one is incomplete.
   and reporting an instant suite timeout. The shared parser type names the invalid input before any check runs.
 - **`autocode components` refuses a non-positive `--timeout` or `--max-advances`** before any component
   starts, through the same shared positive-integer parser type verify and simplify use.
+- **`autocode wait` and `autocode events --follow` refuse a non-finite `--timeout`.** `nan` passed the old
+  `<= 0` check and `inf` set a deadline that never arrives, so a bounded wait hung; both now read one shared
+  positive-finite parser type, and omitting `--timeout` remains the unbounded spelling.
 
 ### Changed
 
