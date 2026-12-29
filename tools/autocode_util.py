@@ -294,16 +294,53 @@ def digest_prefix_length(values, expected):
 # Raw captures stay untouched; this pass is applied where text is copied out.
 # A word that starts `risk-` is not an `sk-` key: AutoCode's own `risk-<sha256>` declaration ids (#720).
 # Only that word: a key after a letter is still masked, as after the `n` of a JSON-escaped newline.
-_SECRET_PATTERNS = (
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"),
-    re.compile(r"(?<!\bri)sk-[A-Za-z0-9]{20,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/-]{12,}"),
-    re.compile(r'(?i)\b(?:api[_-]?key|secret|token|password|passwd)\b\s*[=:]\s*[\'"]?[^\s\'"]{8,}'),
-)
 _REDACTED = "[REDACTED]"
+# Each pattern with its replacement; a captured group keeps the readable
+# context (the assignment name, the auth scheme, the URL) and masks only
+# the credential itself.
+_SECRET_PATTERNS = (
+    # A PEM private key, whole block or the base64 body a truncated log kept.
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=]|\s|\\n)+?"
+            r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            re.MULTILINE,
+        ),
+        _REDACTED,
+    ),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), _REDACTED),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), _REDACTED),
+    (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), _REDACTED),
+    (re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"), _REDACTED),
+    (re.compile(r"(?<!\bri)sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}"), _REDACTED),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), _REDACTED),
+    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), _REDACTED),
+    (re.compile(r"xox[baprs]-[0-9A-Za-z-]{12,}"), _REDACTED),
+    # A JWT: the base64 header always opens with the `{"` these letters encode.
+    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), _REDACTED),
+    (re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/-]{8,}={0,2}"), r"\1" + _REDACTED),
+    # A password embedded in a URL, as in a clone remote someone pasted.
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^/\s:@]{1,64}:)[^/\s@]{4,256}@"),
+        r"\1" + _REDACTED + "@",
+    ),
+    # An assignment whose name carries the keyword as one segment, env-style
+    # (`OPENAI_API_KEY=`, `aws_secret_access_key =`) or JSON (`"api_key":`).
+    # Segmented, so `input_tokens=` and `secretary=` stay readable, and
+    # AutoCode's own non-secret public identifiers (`contract_token`,
+    # `token_variable`, `r<n>:<sha256>`) are preserved for evidence exports.
+    # The segment counts are bounded so a long hyphenated run cannot make the
+    # pattern backtrack through every partition of it.
+    (
+        re.compile(
+            r"(?i)((?<![A-Za-z0-9_-])(?!(?:contract_token|token_variable)\b)"
+            r"(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
+            r"(?:api[_-]?key|secret|token|password|passwd)(?:[_-][A-Za-z0-9]{1,32}){0,3}"
+            r"[\"']?\s*[=:]\s*[\"']?)(?!r[1-9]\d*:[0-9a-f]{64}\b)[^\s'\"]{8,}"
+        ),
+        r"\1" + _REDACTED,
+    ),
+)
 
 
 def redact(text: str, secret_values=()) -> str:
@@ -318,8 +355,8 @@ def redact(text: str, secret_values=()) -> str:
     for value in secret_values:
         if isinstance(value, str) and len(value) >= 8:
             text = text.replace(value, _REDACTED)
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub(_REDACTED, text)
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text
 
 

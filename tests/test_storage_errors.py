@@ -74,7 +74,7 @@ class StorageErrorTests(unittest.TestCase):
 
     def test_opted_in_stderr_is_redacted_before_the_explicit_output_bound(self):
         secret = "opaque_credential_near_the_truncation_boundary"
-        stderr = "x" * 1989 + "\ntoken=" + secret + "\n" + "y" * 5000
+        stderr = "x" * 1983 + "\ntoken=" + secret + "\n" + "y" * 5000
         error = subprocess.CalledProcessError(128, ["/usr/bin/git", "fast-import"], stderr=stderr)
         message = storage.describe(error, operation="preparing work", location="/tmp/run", include_captured_stderr=True)
         self.assertIn("[REDACTED]", message)

@@ -30,8 +30,57 @@ class RedactionTests(unittest.TestCase):
                 self.assertNotIn(sample.split()[-1] if " " in sample else sample, out)
                 self.assertIn("[REDACTED]", out)
 
+    def test_env_style_assignments_and_other_credential_shapes_are_replaced(self):
+        # The shapes a provider log or a pasted environment actually carries:
+        # an env-style name around the keyword, and credential formats the
+        # provider-output redactor already knows (src/autocode/providers/env.py).
+        secrets = (
+            "sk-proj-" + "A" * 40,
+            "sk-svcacct-" + "B" * 40,
+            "AIza" + "C" * 35,
+            "xoxb-123456789012-" + "d" * 12,
+            "glpat-" + "e" * 20,
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0." + "f" * 30,
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "z" * 24,
+            "s3cr3tpassword",
+            "dXNlcjpwYXNzd29yZA==",
+            "MIIE" + "g" * 40,
+        )
+        samples = (
+            f"OPENAI_API_KEY={secrets[0]}",
+            f"key {secrets[1]}",
+            f"GOOGLE_API_KEY={secrets[2]}",
+            f"slack {secrets[3]}",
+            f"gitlab {secrets[4]}",
+            f"jwt {secrets[5]}",
+            f"aws_secret_access_key = {secrets[6]}",
+            f"SOME_TOKEN={secrets[7]}",
+            f'"api_key": "{secrets[7]}"',
+            f"https://user:{secrets[8]}@example.com/path",
+            f"Authorization: Basic {secrets[9]}",
+            f"-----BEGIN RSA PRIVATE KEY-----\n{secrets[10]}\n-----END RSA PRIVATE KEY-----",
+        )
+        pairs = zip(samples, secrets[:8] + (secrets[7],) + secrets[8:], strict=True)
+        for sample, secret in pairs:
+            with self.subTest(sample=sample[:40]):
+                out = util.redact(sample)
+                self.assertNotIn(secret, out)
+                self.assertIn("[REDACTED]", out)
+
     def test_plain_text_is_untouched(self):
-        for text in ("the token is not here", "PASS 5/5", "", "ghp_short"):
+        for text in (
+            "the token is not here",
+            "PASS 5/5",
+            "",
+            "ghp_short",
+            "input_tokens=12345678",
+            "the token budget is 12345678 tokens",
+            "passwordless login enabled for everyone",
+            "secretary=abcdefgh",
+            '"contract_token": "r3:14ffa964e67fae68c3ccec8ce17251991e01625e28247ecf87a6ba174adce7d9"',
+            '"token_variable": "AUTOCODE_GOAL_APPROVAL_TOKEN"',
+        ):
             self.assertEqual(text, util.redact(text))
 
     def test_a_risk_declaration_id_is_not_an_sk_key(self):
