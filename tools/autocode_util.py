@@ -299,12 +299,15 @@ _REDACTED = "[REDACTED]"
 # context (the assignment name, the auth scheme, the URL) and masks only
 # the credential itself.
 _SECRET_PATTERNS = (
-    # A PEM private key, whole block or the base64 body a truncated log kept.
+    # A PEM private key, whole block or the base64 body lines a truncated
+    # log kept. The old pattern ended at the first line end (`$` under
+    # MULTILINE), so every body line after the first leaked.
     (
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=]|\s|\\n)+?"
-            r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
-            re.MULTILINE,
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+            r"(?:.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)"
+            r"|(?:(?:\\n|\r?\n)[A-Za-z0-9+/=]+(?=\\n|\r?\n|\Z|[\"']))+)?",
+            re.DOTALL,
         ),
         _REDACTED,
     ),

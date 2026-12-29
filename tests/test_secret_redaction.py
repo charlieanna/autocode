@@ -68,6 +68,17 @@ class RedactionTests(unittest.TestCase):
                 self.assertNotIn(secret, out)
                 self.assertIn("[REDACTED]", out)
 
+    def test_a_multiline_pem_private_key_is_masked_whole(self):
+        # A real PEM body spans many base64 lines; masking only the first
+        # line (the old pattern stopped at the first line end) leaks the rest.
+        body = ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ", "secondBodyLine1234567890+/==", "third==")
+        complete = "before\n-----BEGIN PRIVATE KEY-----\n" + "\n".join(body) + "\n-----END PRIVATE KEY-----\nafter"
+        self.assertEqual("before\n[REDACTED]\nafter", util.redact(complete))
+        truncated = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(body)
+        self.assertEqual("[REDACTED]", util.redact(truncated))
+        followed = truncated + "\nthe build then failed: see above"
+        self.assertEqual("[REDACTED]\nthe build then failed: see above", util.redact(followed))
+
     def test_plain_text_is_untouched(self):
         for text in (
             "the token is not here",

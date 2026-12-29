@@ -11,6 +11,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Export redaction masks a multiline PEM private key whole.** The pattern added with the
+  credential shapes below stopped at the first line end, so every base64 body line after the
+  first left the run directory unmasked; a truncated key with no `END` line now masks its
+  remaining body lines too, and text after the block stays readable.
 - **Negative `--context-soft-tokens` and `--rotate-after-input-tokens` are refused** like every other numeric
   limit, instead of being saved: a negative rotation threshold read as already reached on every check, so
   sessions rotated constantly, and a negative soft budget read as always over budget.
