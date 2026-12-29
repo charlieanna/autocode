@@ -374,6 +374,7 @@ def _snapshot(root: Path, revision: str, task: str) -> dict[str, Any]:
     except (ValueError, UnicodeDecodeError, OSError):
         return {**result, "unavailable": [revision]}
     candidates = {}
+    oversized = set()
     paths = (*REPO_CONTEXT_PATHS, *REPO_SYSTEM_PATHS)
     for line in listing.split("\0"):
         meta, _, path = line.partition("\t")
@@ -383,6 +384,8 @@ def _snapshot(root: Path, revision: str, task: str) -> dict[str, Any]:
         if mode not in ("100644", "100755") or int(size) > MAX_SYSTEM_CONTEXT_BYTES:
             if path in paths:
                 result.setdefault("unavailable", []).append(path)
+            elif mode in ("100644", "100755"):
+                oversized.add(path)
             continue
         candidates[path] = oid
     # Keep short leads for first use. Stages inspect relevant sources in full and cite lines.
@@ -396,12 +399,17 @@ def _snapshot(root: Path, revision: str, task: str) -> dict[str, Any]:
             "agents",
         }
         leads = sorted(
-            (p for p in candidates if p not in paths),
-            key=lambda p: (-len(terms.intersection(re.findall(r"\w+", p.lower()))), len(p), p),
+            (candidates.keys() | oversized).difference(paths),
+            key=lambda p: (
+                p.lower() not in ("agents.md", "readme.md"),
+                -len(terms.intersection(re.findall(r"\w+", p.lower()))),
+                len(p),
+                p,
+            ),
         )
-        if len(leads) > 4:
-            result["other_sources"] = leads[4:32]
-        paths += tuple(leads[:4])
+        paths += tuple(p for p in leads if p in candidates)[:4]
+        if others := [p for p in leads if p not in paths]:
+            result["other_sources"] = others[:28]
     for path in paths:
         if path not in candidates:
             continue
