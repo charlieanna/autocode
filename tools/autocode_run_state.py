@@ -120,6 +120,7 @@ KEYS: frozenset[str] = frozenset(
         "brief_feedback",
         "builder_diff_reviews",
         "builder_failure_hold",
+        "agent_assistance",
         "builder_retries",
         "builder_retry_decisions",
         "builder_retry_key",
@@ -483,6 +484,7 @@ class RunState(TypedDict, total=False):
     uncertain_artifacts: list  # attempts whose cleanup is unverified
     job_failure: dict  # job_failure writes the classified failure; quota_route reads it
     failure_history: dict  # failure identity -> attempts (builder_failure)
+    agent_assistance: list[dict]
     builder_retries: dict  # retry allowances by lane
     builder_diff_reviews: list[dict]  # autocode_diff_review: one row per Builder attempt with edits; read by its note
     no_progress_batches: int  # consecutive no-progress batches

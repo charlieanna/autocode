@@ -98,6 +98,13 @@ environment variable a `-` reads it from; both are null while the run works or n
   `PAUSED_DESIGN_CONFLICT`, `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET` or a
   repairable `PAUSED_COMPONENT_PLAN`) take your words for what to change; AutoCode
   drafts a revised plan for a new approval.
+- **Builder assistance** is an `answer` with `needs.audience = outer_agent`. Before a corrective
+  Builder attempt the calling agent gets the failure, approved task and file scope once per
+  milestone. Use `agent-step answer assist "CORRECTION" --token TOKEN` or MCP `autocode_respond`
+  with action `answer`. The advice goes to the Builder only. The existing retry budget, plan,
+  independent checks and spending cap still apply. To clarify requirements or scope send
+  `ask-human: QUESTION` as the answer. Relay the resulting `human` question to the person and
+  pass their reply as `clarification` with the new token. This returns to planning for approval.
 - **A question** (`answer`) takes your answer and `needs.resolver_token` from the
   view you answered. Several answers to questions of the same request go in one
   call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the

@@ -54,6 +54,7 @@ TABLE: dict[str, tuple[str, str]] = {
         "A person's decision is required; the run stopped rather than guess.",
         "--resume-paused continues after you resolve the stop reason.",
     ),
+    "PAUSED_AGENT_ASSISTANCE": ("The Builder needs assistance.", "Answer the current request before the next attempt."),
     "PAUSED_REQUESTED": ("A person asked the run to pause.", "--resume-paused continues when you are ready."),
     "PAUSED_UNANSWERED_QUESTION": (
         "A question is still open; the run will not proceed past it.",

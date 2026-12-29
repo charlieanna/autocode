@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_acceptance_verification_retry as acceptance_retry
+    from . import autocode_agent_context as agent_context
     from . import autocode_approval_provenance as approval_provenance
     from . import autocode_budget_state as budget_state
     from . import autocode_build_worktree as build_worktree
@@ -65,6 +66,7 @@ try:
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_acceptance_verification_retry as acceptance_retry
+    import autocode_agent_context as agent_context
     import autocode_approval_provenance as approval_provenance
     import autocode_budget_state as budget_state
     import autocode_build_worktree as build_worktree
@@ -528,6 +530,11 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
             # the saved state so the replacement writer runs before boundary
             # callbacks or a pause-after-stage can claim work was completed.
             return runner.orchestrator.SKIP if result is None else result
+        if stage == "builder" and agent_context.offer_assistance(
+            current, autopilot.builder_policy.key(current), workspace
+        ):
+            runner.write_json(state_path, current)
+            raise runner.orchestrator.LoopExit(2)
         request = autopilot.prepare_request(
             current,
             stage,

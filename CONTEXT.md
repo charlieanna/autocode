@@ -18,6 +18,9 @@ the public interface.
   partial work and the work remaining in an issue. The approved [project-context plan](https://chatgpt.com/space/page_5d1f18d3b97881918590f95112eb229d) records this decision.
   When a revision lacks project context, prioritize its root AGENTS.md and README.md over
   nested examples. List oversized documents by path for inspection without loading their contents.
+- Owner decision, 2026-12-29. For agent-initiated work ask the outer agent for bounded advice
+  before exhausting Builder retries. Only unresolved requirements or scope decisions go to the
+  person. Keep the approved boundaries and independent verification. See [agent steps](docs/agent-step.md).
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.

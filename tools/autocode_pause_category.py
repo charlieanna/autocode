@@ -111,6 +111,7 @@ STATUS_GROUPS = MappingProxyType(
         "autocode": frozenset(
             {
                 "PAUSED_CONTROLLER_EXIT",
+                "PAUSED_AGENT_ASSISTANCE",
                 "PAUSED_ASSIGNMENT_SCOPE",
                 "PAUSED_BUDGET",
                 "PAUSED_BUILDER_CLASSIFICATION",
@@ -220,6 +221,8 @@ def category(status: object, needs: Mapping[str, object] | None = None) -> str |
     ):
         return "model_or_provider"
 
+    if needs.get("audience") == "outer_agent":
+        return "autocode"
     scope = needs.get("resolver_scope")
     if needs.get("kind") == "answer" and isinstance(scope, str) and scope in _OPERATIONAL_SCOPES:
         origin = needs.get("pause_origin")

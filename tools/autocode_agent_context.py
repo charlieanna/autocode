@@ -24,9 +24,17 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_findings as findings
     from . import autocode_prompts as prompts
+    from . import autocode_run_status as run_status
+    from . import autocode_source_scope as source_scope
+    from . import autocode_util as util
 except ImportError:
+    import autocode_findings as findings
     import autocode_prompts as prompts
+    import autocode_run_status as run_status
+    import autocode_source_scope as source_scope
+    import autocode_util as util
 
 SETTING: Final = "agent_context"
 MAX_CHARS: Final = 32_000
@@ -129,8 +137,129 @@ def current(state: RunState) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+ASSISTANCE = "PAUSED_AGENT_ASSISTANCE"
+
+
+def offer_assistance(state: RunState, milestone_key: str, workspace) -> bool:
+    """Stop once before spending a Builder retry, without granting another one."""
+    task = state.get("current_task") or {}
+    if (
+        not state["settings"].get("agent_integration")
+        or state.get("parent_run")
+        or state.get("status") != "RUNNING"
+        or state.get("next_stage") != "builder"
+        or not task.get("id")
+        or any(item["milestone_key"] == milestone_key for item in state.get("agent_assistance", []))
+    ):
+        return False
+    decision: dict = next(
+        (
+            row
+            for row in reversed(state.get("builder_retry_decisions", []))
+            if row.get("milestone_key") == milestone_key
+        ),
+        {},
+    )
+    previous = any(
+        row.get("stage") == "builder" and row.get("task_id") == task["id"] for row in state.get("stages", [])
+    )
+    problems = [
+        row["finding"]
+        for row in findings.blocking_entries(state)
+        if row.get("assigned_task") == task["id"]
+        or row.get("id") in task.get("findings", [])
+        or (previous and not row.get("assigned_task"))
+    ]
+    if decision.get("action") not in ("retry", "escalate") and not problems:
+        return False
+    state.setdefault("agent_assistance", []).append(
+        {
+            "milestone_key": milestone_key,
+            "stage_count": len(state["stages"]),
+            "plan_hash": (state.get("goal_contract") or {}).get("hash"),
+            "task_id": task["id"],
+            "source_revision": source_scope.snapshot(workspace, state)["revision"],
+            "at": util.now(),
+            "phase": state["phase"],
+            "reason": "\n".join(problems) or decision["reason"],
+        }
+    )
+    run_status.pause(state, ASSISTANCE, "The outer agent can help before the next Builder attempt.")
+    return True
+
+
+def assistance_need(state: RunState) -> dict:
+    task = state["current_task"] or {}
+    request = state["agent_assistance"][-1]
+    question = request.get("question")
+    return {
+        "kind": "answer",
+        "request_kind": "assistance",
+        "audience": "human" if question else "outer_agent",
+        "resolver_token": util.digest([state["workspace"], state["goal_contract"], task, request]),
+        "questions": [
+            {
+                "id": "clarification" if question else "assist",
+                "question": question
+                or (
+                    "Inspect this failed attempt. Give the Builder a bounded correction within the approved plan, "
+                    "or reply 'ask-human: QUESTION' only for a decision about requirements or scope."
+                ),
+            }
+        ],
+        "reason": request["reason"],
+        "objective": task.get("objective"),
+        "affected_paths": task.get("affected_paths"),
+        "criteria": task.get("acceptance_criteria"),
+        "source_revision": request["source_revision"],
+    }
+
+
+def answer_assistance(state: RunState, answers, token, revision):
+    """An agent contributes advice only. A person changing scope goes back through planning."""
+    need = assistance_need(state)
+    request = state["agent_assistance"][-1]
+    key, _, text = answers[0].partition("=") if answers else ("", "", "")
+    if (
+        not answers
+        or len(answers) != 1
+        or state.get("status") != ASSISTANCE
+        or request.get("answered_at")
+        or key != need["questions"][0]["id"]
+        or token != need["resolver_token"]
+        or revision != request["source_revision"]
+        or state["next_stage"] != "builder"
+        or request["task_id"] != (state["current_task"] or {}).get("id")
+    ):
+        raise ValueError("Stale or mismatched assistance request. Inspect the current task and source.")
+    text = text.strip()
+    normalize(text, flag="Assistance")
+    if need["audience"] == "human":
+        request.update(answer=text, answered_at=util.now())
+        return f"Outer agent question: {request['question']}\nPerson's answer: {text}"
+    if text.startswith("ask-human:"):
+        question = text.removeprefix("ask-human:").strip()
+        normalize(question, flag="Clarification")
+        request.update(question=question, asked_at=util.now())
+        run_status.pause(state, ASSISTANCE, "The outer agent needs a requirements decision.")
+    else:
+        request.update(advice=text, answered_at=util.now())
+        run_status.running(state, request["phase"])
+    return None
+
+
 def for_stage(state: RunState, stage: str) -> str | None:
     """Outer-agent context is supplied to planning and execution stages; execution rules keep the approved plan first."""
+    if stage == "builder" and state.get("agent_assistance"):
+        request = state["agent_assistance"][-1]
+        task = state.get("current_task") or {}
+        if (
+            request.get("advice")
+            and request["plan_hash"] == (state.get("goal_contract") or {}).get("hash")
+            and len(state["stages"]) == request["stage_count"]
+            and request["task_id"] == task.get("id")
+        ):
+            return "\n".join(filter(None, (current(state), request["advice"])))
     return current(state) if stage in PLANNING_STAGES or stage in EXECUTION_STAGES else None
 
 

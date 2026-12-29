@@ -257,6 +257,48 @@ class SkillCommandLineTests(StepCommandLine):
     def setUp(self):
         self.workspace, self.env = fixture_workspace(self)
 
+    def assistance_pause(self):
+        self.env.update(LIVE_FIXTURE_FIRST_BUILD_UNTESTED="1", LIVE_FIXTURE_CLARITY="clear")
+        plan = self.summary(
+            "start", BRIEF, "--mode", "fast", "--wait", WAIT, "--", *FIXTURE_OPTIONS, "--in-place", "--no-spec-first"
+        )
+        if plan["needs"]["kind"] == "answer":
+            plan = self.confirmed(plan)
+        self.assertEqual("approve_plan", plan["needs"]["kind"], plan)
+        pause = self.summary("approve", plan["token"], "--wait", WAIT)
+        self.assertEqual("PAUSED_AGENT_ASSISTANCE", pause["status"], pause)
+        self.assertEqual("outer_agent", pause["needs"]["audience"])
+        self.assertTrue(pause["needs"]["reason"])
+        return pause, plan["token"]
+
+    def test_human_clarification_requires_new_approval(self):
+        pause, original = self.assistance_pause()
+        question = "Should invalid input be rejected or ignored?"
+        human = self.summary("answer", "assist", "ask-human: " + question, "--token", pause["token"], "--wait", WAIT)
+        self.assertEqual("human", human["needs"]["audience"], human)
+        self.assertEqual(question, human["needs"]["questions"][0]["question"])
+        self.assertNotEqual(pause["token"], human["token"])
+        revised = self.summary(
+            "answer", "clarification", "Reject invalid input.", "--token", human["token"], "--wait", WAIT
+        )
+        if revised["needs"]["kind"] == "answer":
+            revised = self.confirmed(revised)
+        self.assertEqual("approve_plan", revised["needs"]["kind"], revised)
+        self.assertNotEqual(revised["token"], original)
+
+    def test_assistance_before_builder_retry(self):
+        pause, _ = self.assistance_pause()
+        done = self.summary(
+            "answer",
+            "assist",
+            "Prove both greeting and invalid input with the approved tests.",
+            "--token",
+            pause["token"],
+            "--wait",
+            WAIT,
+        )
+        self.assertEqual("TASK_COMPLETE", done["status"], done)
+
     def test_status_leaves_an_in_place_plan_unchanged_and_approvable(self):
         run = taskrun.TaskRun.start(self.workspace, BRIEF, options=FIXTURE_OPTIONS, env=self.env, timeout=300)
         view = run.status()
