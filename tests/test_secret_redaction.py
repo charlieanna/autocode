@@ -79,6 +79,92 @@ class RedactionTests(unittest.TestCase):
         followed = truncated + "\nthe build then failed: see above"
         self.assertEqual("[REDACTED]\nthe build then failed: see above", util.redact(followed))
 
+    def test_pem_redaction_preserves_intervening_content_and_covers_encoded_and_collapsed_forms(self):
+        body = ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ", "secondBodyLine1234567890+/==")
+        # A truncated key (or prose BEGIN) before another key must not swallow
+        # logs or JSON structure between them.
+        two_keys = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + "\n".join(body)
+            + "\nimportant log line\n"
+            + "-----BEGIN PRIVATE KEY-----\nOTHER1111111111111111\n-----END PRIVATE KEY-----\nafter"
+        )
+        self.assertEqual("[REDACTED]\nimportant log line\n[REDACTED]\nafter", util.redact(two_keys))
+
+        nested_json = json.dumps(
+            {
+                "err": "-----BEGIN PRIVATE KEY-----\n" + "\n".join(body),
+                "status": "passed",
+                "nested": {"other": "-----BEGIN PRIVATE KEY-----\nOTHER111\n-----END PRIVATE KEY-----"},
+            }
+        )
+        self.assertEqual(
+            {"err": "[REDACTED]", "status": "passed", "nested": {"other": "[REDACTED]"}},
+            json.loads(util.redact(nested_json)),
+        )
+
+        # Bare BEGIN in prose and non-private CERTIFICATE blocks stay safe.
+        prose = "starts with -----BEGIN PRIVATE KEY----- in logs.\nKeep this.\nEnds with -----END PRIVATE KEY-----."
+        self.assertEqual(
+            "starts with [REDACTED] in logs.\nKeep this.\nEnds with -----END PRIVATE KEY-----.",
+            util.redact(prose),
+        )
+        cert = "-----BEGIN CERTIFICATE-----\n" + "\n".join(body) + "\n-----END CERTIFICATE-----"
+        self.assertEqual(cert, util.redact(cert))
+
+        # Encrypted OpenSSL PEM headers (complete and truncated).
+        encrypted_headers = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n"
+        encrypted_complete = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + encrypted_headers
+            + "\n".join(body)
+            + "\n-----END RSA PRIVATE KEY-----\nafter"
+        )
+        self.assertEqual("[REDACTED]\nafter", util.redact(encrypted_complete))
+        encrypted_truncated = (
+            "-----BEGIN RSA PRIVATE KEY-----\n" + encrypted_headers + "\n".join(body) + "\nbuild failed: bad key"
+        )
+        self.assertEqual("[REDACTED]\nbuild failed: bad key", util.redact(encrypted_truncated))
+
+        # JSON-escaped LF/CRLF, indented YAML, trailing spaces, ellipsis cutoffs,
+        # and single-line space-collapsed summaries (chat_log._prose).
+        for sample, expected in (
+            (
+                json.dumps({"k": "-----BEGIN PRIVATE KEY-----\n" + "\n".join(body) + "\n-----END PRIVATE KEY-----"}),
+                json.dumps({"k": "[REDACTED]"}),
+            ),
+            (
+                json.dumps({"k": "-----BEGIN PRIVATE KEY-----\r\n" + "\r\n".join(body)}),
+                json.dumps({"k": "[REDACTED]"}),
+            ),
+            (
+                "  key: |\n    -----BEGIN PRIVATE KEY-----\n    " + "\n    ".join(body) + "\n  other: value",
+                "  key: |\n    [REDACTED]\n  other: value",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY----- \n" + " \n".join(body) + "\nafter: ok",
+                "[REDACTED]\nafter: ok",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\n" + body[0] + "\nsecondBodyLine1234567890...",
+                "[REDACTED]...",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY----- " + " ".join(body),
+                "[REDACTED]",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY----- " + body[0] + " failed to parse",
+                "[REDACTED] failed to parse",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY----- " + body[0] + " short -----END PRIVATE KEY----- after",
+                "[REDACTED] after",
+            ),
+        ):
+            with self.subTest(sample=sample[:60]):
+                self.assertEqual(expected, util.redact(sample))
+
     def test_plain_text_is_untouched(self):
         for text in (
             "the token is not here",
