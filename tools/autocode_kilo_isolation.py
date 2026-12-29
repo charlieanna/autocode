@@ -446,7 +446,8 @@ def whole_client_policy(
     text = containment._render_policy(
         root,
         target,
-        read_roots=[*request["read_roots"], target, control],
+        # The inherited shell keeps its prepared Bash executable and its dynamic libraries.
+        read_roots=[*request["read_roots"], *boundary.get("shell_runtime", {}).get("read_roots", ()), target, control],
         protected_paths=request["protected_paths"],
         write_roots=(),
     )
