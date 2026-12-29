@@ -1683,8 +1683,6 @@ def needs(
     human_projection = resolver_human.projection(state) if human_projection is None else human_projection
     refreshing_decision = resolver_human.needs_publication(state, human_projection)
     status = state.get("status", "")
-    if status == agent_context.ASSISTANCE:
-        return agent_context.assistance_need(state)
     if status == "PAUSED_SOURCE_UNAVAILABLE":
         # Only a fresh source/supervision observation in view() may name its
         # bound continuation. Missing source is machinery, never a person question.
@@ -1695,6 +1693,8 @@ def needs(
         or (operational_block.presentation(state, include_hold=True))
     ):
         return None
+    if status == agent_context.ASSISTANCE:
+        return agent_context.assistance_need(state) if state.get("agent_assistance") else None
     if status == "PAUSED_VERIFICATION_UNCERTAIN" and (
         runner_check.restart_recoverable(state, run_dir or state.get("run_dir"))
         or runner_check.cleanup_recoverable(state, run_dir or state.get("run_dir"))

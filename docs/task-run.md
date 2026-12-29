@@ -2613,6 +2613,10 @@ is `null` until a stage launches contained.
 or `null` for a run of the whole repository; see
 [Monorepo packages](workflow.md#monorepo-packages).
 
+`agent_assistance` records each [Builder assistance request](agent-step.md), its milestone,
+task, source revision, reason, and any subsequent advice or question and answer. An empty list
+means no assistance was requested. Only a current `needs` question accepts a response.
+
 `direct_rework_assignments` records a repair assigned directly from a Completion
 Owner's accepted REWORK report. Each entry binds the original and assigned tasks,
 contract, source, report and evidence hashes, and the ordinary retry charged by

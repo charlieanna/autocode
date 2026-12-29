@@ -208,6 +208,7 @@ class RunViewTests(unittest.TestCase):
                 "planning_calls",
                 "request_context",
                 "output_transport",
+                "agent_assistance",
                 "direct_rework_assignments",
                 "efficiency",
                 "run_metrics",
