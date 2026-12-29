@@ -179,7 +179,7 @@ class ArenaFixture(ArenaCommandFixture):
         self.store = Store(self.root / "arena")
         self.store.initialize()
 
-    def ingest(self, ident="greeting", split="development", oracle=None):
+    def ingest(self, ident="greeting", split="development", oracle=None, *extra):
         return self.call(
             "ingest",
             ident,
@@ -199,6 +199,7 @@ class ArenaFixture(ArenaCommandFixture):
             "greeting",
             "--split",
             split,
+            *extra,
         )
 
 
@@ -929,6 +930,24 @@ class ArenaTests(ArenaFixture, unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("controls failed", result.stderr)
         self.assertEqual([], self.store.cases())
+
+    def test_nonpositive_arena_deadlines_are_usage_errors_before_any_case_is_created(self):
+        for value in ("0", "-1"):
+            with self.subTest(ingest_oracle_timeout=value):
+                result = self.ingest("greeting", "development", None, "--oracle-timeout", value)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn("--oracle-timeout", result.stderr)
+                self.assertIn("must be greater than zero", result.stderr)
+                self.assertFalse((self.store.root / "cases" / "greeting").exists())
+                self.assertEqual([], self.store.cases())
+        for flag in ("--timeout", "--oracle-timeout"):
+            with self.subTest(run_flag=flag):
+                result = self.call("run", "greeting", "--cohort", "c", flag, "0")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(flag, result.stderr)
+                self.assertIn("must be greater than zero", result.stderr)
+        # The refused ingests left nothing behind, so the same case ingests cleanly.
+        self.assertEqual(0, self.ingest().returncode)
 
     def test_every_action_but_init_names_a_missing_store_and_the_command_that_creates_it(self):
         missing = Store(self.root / "no-arena")
