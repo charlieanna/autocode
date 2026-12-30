@@ -68,6 +68,43 @@ class RedactionTests(unittest.TestCase):
                 self.assertNotIn(secret, out)
                 self.assertIn("[REDACTED]", out)
 
+    def test_prefixed_api_keys_and_key_assignments_are_replaced(self):
+        # Well-known prefixed keys a pasted environment or provider log carries,
+        # plus key assignments whose name has no api/secret/token segment.
+        secrets = (
+            "sk_live_" + "A" * 24,
+            "rk_test_" + "B" * 24,
+            "whsec_" + "C" * 32,
+            "npm_" + "D" * 36,
+            "hf_" + "E" * 34,
+            "pypi-" + "F" * 40,
+            "SG." + "G" * 22 + "." + "H" * 43,
+            "dop_v1_" + "a" * 64,
+            "I" * 44 + "==",
+            "J" * 32,
+        )
+        samples = (
+            f"stripe {secrets[0]}",
+            f"stripe restricted {secrets[1]}",
+            f"webhook signing {secrets[2]}",
+            f"registry {secrets[3]}",
+            f"huggingface {secrets[4]}",
+            f"upload {secrets[5]}",
+            f"mail {secrets[6]}",
+            f"cloud {secrets[7]}",
+            f"DefaultEndpointsProtocol=https;AccountName=x;AccountKey={secrets[8]};EndpointSuffix=y",
+            f"private_key={secrets[9]}",
+        )
+        for sample, secret in zip(samples, secrets, strict=True):
+            with self.subTest(sample=sample[:40]):
+                out = util.redact(sample)
+                self.assertNotIn(secret, out)
+                self.assertIn("[REDACTED]", out)
+        # A Stripe publishable key is public by design, and short prefixed
+        # words in prose are not credentials.
+        for text in ("pk_live_" + "K" * 24, "sk_live_short", "hf_hub", "npm_install"):
+            self.assertEqual(text, util.redact(text))
+
     def test_a_multiline_pem_private_key_is_masked_whole(self):
         # A real PEM body spans many base64 lines; masking only the first
         # line (the old pattern stopped at the first line end) leaks the rest.
