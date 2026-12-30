@@ -2106,7 +2106,7 @@
 
 
 <h1 id="autocode-inside-your-coding-agent">AutoCode inside your coding agent<a class="headerlink" href="#autocode-inside-your-coding-agent" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/d691e5c7d2b2c233fb31177ed191adc681da7993/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/4e11867417e636033be7c6236d767f38b8b84cc0/README.md">← Back to README</a></p>
 <p>Keep working in Claude Code, Codex, Cursor or another coding agent. Once you have
 a change, ask <strong>"Use AutoCode to verify this change."</strong> In Claude Code you can
 also type <code>/autocode verify my changes</code>. The agent can reuse the goal, files and
@@ -2236,6 +2236,10 @@ environment variable a <code>-</code> reads it from; both are null while the run
   <code>PAUSED_DESIGN_CONFLICT</code>, <code>PAUSED_PLANNING_STALLED</code>, <code>PAUSED_PLANNING_BUDGET</code> or a
   repairable <code>PAUSED_COMPONENT_PLAN</code>) take your words for what to change; AutoCode
   drafts a revised plan for a new approval.</li>
+<li><strong>Tester assistance</strong> uses the same answer action with <code>needs.audience = outer_agent</code>.
+  When a rejected check needs fresh execution, the calling agent can give procedural guidance
+  once per stage and milestone before the existing retry. The Tester or review checkpoint
+  must run the check and supply authenticated evidence. This decision cannot go to the person.</li>
 <li><strong>Builder assistance</strong> is an <code>answer</code> with <code>needs.audience = outer_agent</code>. Before a corrective
   Builder attempt the calling agent gets the failure, approved task and file scope once per
   milestone. Use <code>agent-step answer assist "CORRECTION" --token TOKEN</code> or MCP <code>autocode_respond</code>
@@ -2431,7 +2435,7 @@ claude plugin install autocode@autocode
 latest GitHub release). Both find it through the repository's <code>skills.sh.json</code> and its
 <code>examples/agent-step/skills/autocode</code> directory.</p>
 <p>The plugin adds the AutoCode skill
-(<a href="https://github.com/charlieanna/autocode/blob/d691e5c7d2b2c233fb31177ed191adc681da7993/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
+(<a href="https://github.com/charlieanna/autocode/blob/4e11867417e636033be7c6236d767f38b8b84cc0/examples/agent-step/skills/autocode/SKILL.md"><code>examples/agent-step/skills/autocode</code></a>).
 Ask for verification as above. To delegate a new feature, ask "Use AutoCode to
 add a --json flag to the report command." Claude starts the run, shows you its
 questions and plan, and passes on only your answers and approval. Without the plugin,
