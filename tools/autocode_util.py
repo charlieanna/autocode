@@ -295,19 +295,37 @@ def digest_prefix_length(values, expected):
 # A word that starts `risk-` is not an `sk-` key: AutoCode's own `risk-<sha256>` declaration ids (#720).
 # Only that word: a key after a letter is still masked, as after the `n` of a JSON-escaped newline.
 _REDACTED = "[REDACTED]"
+# Structured PEM private-key matcher (no `re.DOTALL` wildcard `.*?`), so a
+# truncated key or bare `BEGIN` header never eats unrelated text or corrupts
+# JSON up to a later `END` line and never scans quadratically when unclosed.
+_PEM_EOL = r"(?:\\r\\n|\\n|\r?\n)"
+_PEM_NL = rf"[ \t]*{_PEM_EOL}[ \t]*"
+_PEM_HEADER = r"(?i:Proc-Type|DEK-Info):[ \t]*[A-Za-z0-9,._+/=-]{1,120}"
+_PEM_B64_LINE = rf"{_PEM_NL}[A-Za-z0-9+/=]+(?=[ \t]*(?:\.\.\.|…)?(?:{_PEM_EOL}|\Z|[\"'`]))"
+_PEM_SPACE_B64 = r"[ \t]+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+=+)(?=\s|\Z|[\"'`]|\.\.\.|…)"
+_PEM_END = r"-----END [A-Z0-9 ]*PRIVATE KEY-----"
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"(?:"
+    # Newline-delimited PEM (literal LF/CRLF or JSON-escaped \n / \r\n):
+    # optional OpenSSL headers (+ blank line), base64 body lines, optional END.
+    rf"(?:{_PEM_NL}{_PEM_HEADER})+"
+    rf"(?:[ \t]*{_PEM_EOL}(?={_PEM_B64_LINE}|{_PEM_NL}{_PEM_END}))?"
+    rf"(?:{_PEM_B64_LINE})*(?:{_PEM_NL}{_PEM_END})?"
+    rf"|(?:{_PEM_B64_LINE})+(?:{_PEM_NL}{_PEM_END})?"
+    rf"|{_PEM_NL}{_PEM_END}"
+    # Space-collapsed PEM (single-line chat/recovery summaries): optional
+    # OpenSSL headers, then either base64 tokens through END or truncated
+    # base64-shaped chunks.
+    rf"|(?:[ \t]+{_PEM_HEADER})*(?:(?:[ \t]+[A-Za-z0-9+/=]+)*[ \t]+{_PEM_END}|(?:{_PEM_SPACE_B64})+)"
+    rf"|(?:[ \t]+{_PEM_HEADER})+"
+    r")?"
+)
 # Each pattern with its replacement; a captured group keeps the readable
 # context (the assignment name, the auth scheme, the URL) and masks only
 # the credential itself.
 _SECRET_PATTERNS = (
-    # A PEM private key, whole block or the base64 body a truncated log kept.
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=]|\s|\\n)+?"
-            r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
-            re.MULTILINE,
-        ),
-        _REDACTED,
-    ),
+    (_PEM_PRIVATE_KEY_RE, _REDACTED),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), _REDACTED),
     (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), _REDACTED),
     (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), _REDACTED),
