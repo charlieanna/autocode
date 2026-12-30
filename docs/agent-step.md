@@ -98,6 +98,10 @@ environment variable a `-` reads it from; both are null while the run works or n
   `PAUSED_DESIGN_CONFLICT`, `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET` or a
   repairable `PAUSED_COMPONENT_PLAN`) take your words for what to change; AutoCode
   drafts a revised plan for a new approval.
+- **Tester assistance** uses the same answer action with `needs.audience = outer_agent`.
+  When a rejected check needs fresh execution, the calling agent can give procedural guidance
+  once per stage and milestone before the existing retry. The Tester or review checkpoint
+  must run the check and supply authenticated evidence. This decision cannot go to the person.
 - **Builder assistance** is an `answer` with `needs.audience = outer_agent`. Before a corrective
   Builder attempt the calling agent gets the failure, approved task and file scope once per
   milestone. Use `agent-step answer assist "CORRECTION" --token TOKEN` or MCP `autocode_respond`

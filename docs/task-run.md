@@ -2613,7 +2613,7 @@ is `null` until a stage launches contained.
 or `null` for a run of the whole repository; see
 [Monorepo packages](workflow.md#monorepo-packages).
 
-`agent_assistance` records each [Builder assistance request](agent-step.md), its milestone,
+`agent_assistance` records each [Builder or Tester assistance request](agent-step.md), its milestone,
 task, source revision, reason, and any subsequent advice or question and answer. An empty list
 means no assistance was requested. Only a current `needs` question accepts a response.
 

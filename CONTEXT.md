@@ -24,6 +24,9 @@ the public interface.
 - Owner request, 2026-12-29. Run child-process suites independently inside verification
   containment. On macOS keep local socket access confined to the launch's private temporary
   directory. See [contained Tester evidence](docs/named-test-proof.md#contained-tester-evidence).
+- Owner request, 2026-12-30. Before a fresh Tester attempt for missing execution evidence,
+  request procedural advice from the calling agent. The Tester must independently run the
+  checks. Execution problems stay with agents. See [agent steps](docs/agent-step.md).
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.
