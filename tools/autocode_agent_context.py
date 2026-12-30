@@ -138,39 +138,64 @@ def current(state: RunState) -> str | None:
 
 
 ASSISTANCE = "PAUSED_AGENT_ASSISTANCE"
+ASSISTED_STAGES = ("builder", "tester", "review_checkpoint")
 
 
 def offer_assistance(state: RunState, milestone_key: str, workspace) -> bool:
-    """Stop once before spending a Builder retry, without granting another one."""
+    """Offer process help before an already scheduled retry, never grant another one."""
+    stage = state.get("next_stage")
     task = state.get("current_task") or {}
     if (
         not state["settings"].get("agent_integration")
         or state.get("parent_run")
         or state.get("status") != "RUNNING"
-        or state.get("next_stage") != "builder"
+        or stage not in ASSISTED_STAGES
         or not task.get("id")
-        or any(item["milestone_key"] == milestone_key for item in state.get("agent_assistance", []))
+        or any(
+            item.get("stage", "builder") == stage and item["milestone_key"] == milestone_key
+            for item in state.get("agent_assistance", [])
+        )
     ):
         return False
-    decision: dict = next(
-        (
-            row
-            for row in reversed(state.get("builder_retry_decisions", []))
-            if row.get("milestone_key") == milestone_key
-        ),
-        {},
-    )
-    previous = any(
-        row.get("stage") == "builder" and row.get("task_id") == task["id"] for row in state.get("stages", [])
-    )
-    problems = [
-        row["finding"]
-        for row in findings.blocking_entries(state)
-        if row.get("assigned_task") == task["id"]
-        or row.get("id") in task.get("findings", [])
-        or (previous and not row.get("assigned_task"))
-    ]
-    if decision.get("action") not in ("retry", "escalate") and not problems:
+    if stage == "builder":
+        decision: dict = next(
+            (
+                row
+                for row in reversed(state.get("builder_retry_decisions", []))
+                if row.get("milestone_key") == milestone_key
+            ),
+            {},
+        )
+        previous = any(
+            row.get("stage") == "builder" and row.get("task_id") == task["id"] for row in state.get("stages", [])
+        )
+        problems = [
+            row["finding"]
+            for row in findings.blocking_entries(state)
+            if row.get("assigned_task") == task["id"]
+            or row.get("id") in task.get("findings", [])
+            or (previous and not row.get("assigned_task"))
+        ]
+        if decision.get("action") not in ("retry", "escalate") and not problems:
+            return False
+        reason = "\n".join(problems) or decision["reason"]
+    else:
+        history = state.get("resolve_repair_history") or []
+        if not history:
+            return False
+        retry = history[-1]
+        if (
+            retry.get("kind") != "missing_execution"
+            or not retry.get("runner_owned")
+            or retry.get("stage") != stage
+            or retry.get("task_id") != task["id"]
+            or retry.get("contract_hash") != (state.get("goal_contract") or {}).get("hash")
+            or retry.get("error") != state.get("next_action")
+        ):
+            return False
+        reason = retry["error"]
+    revision = source_scope.snapshot(workspace, state)["revision"]
+    if stage != "builder" and revision != retry["source_revision"]:
         return False
     state.setdefault("agent_assistance", []).append(
         {
@@ -178,13 +203,15 @@ def offer_assistance(state: RunState, milestone_key: str, workspace) -> bool:
             "stage_count": len(state["stages"]),
             "plan_hash": (state.get("goal_contract") or {}).get("hash"),
             "task_id": task["id"],
-            "source_revision": source_scope.snapshot(workspace, state)["revision"],
+            "source_revision": revision,
             "at": util.now(),
             "phase": state["phase"],
-            "reason": "\n".join(problems) or decision["reason"],
+            "reason": reason,
+            "stage": stage,
         }
     )
-    run_status.pause(state, ASSISTANCE, "The outer agent can help before the next Builder attempt.")
+    role = "Builder" if stage == "builder" else "Tester"
+    run_status.pause(state, ASSISTANCE, f"The outer agent can help before the next {role} attempt.")
     return True
 
 
@@ -192,14 +219,21 @@ def assistance_need(state: RunState) -> dict:
     task = state["current_task"] or {}
     request = state["agent_assistance"][-1]
     question = request.get("question")
+    stage = request.get("stage", "builder")
+    if stage != "builder":
+        question = (
+            "Give the Tester procedural advice for rerunning the rejected check independently. "
+            "Do not supply results, evidence, or a verdict. Do not ask the person about execution."
+        )
     return {
         "kind": "answer",
         "request_kind": "assistance",
-        "audience": "human" if question else "outer_agent",
+        "stage": stage,
+        "audience": "human" if request.get("question") else "outer_agent",
         "resolver_token": util.digest([state["workspace"], state["goal_contract"], task, request]),
         "questions": [
             {
-                "id": "clarification" if question else "assist",
+                "id": "clarification" if request.get("question") else "assist",
                 "question": question
                 or (
                     "Inspect this failed attempt. Give the Builder a bounded correction within the approved plan, "
@@ -228,7 +262,7 @@ def answer_assistance(state: RunState, answers, token, revision):
         or key != need["questions"][0]["id"]
         or token != need["resolver_token"]
         or revision != request["source_revision"]
-        or state["next_stage"] != "builder"
+        or state["next_stage"] != need["stage"]
         or request["task_id"] != (state["current_task"] or {}).get("id")
     ):
         raise ValueError("Stale or mismatched assistance request. Inspect the current task and source.")
@@ -238,6 +272,8 @@ def answer_assistance(state: RunState, answers, token, revision):
         request.update(answer=text, answered_at=util.now())
         return f"Outer agent question: {request['question']}\nPerson's answer: {text}"
     if text.startswith("ask-human:"):
+        if need["stage"] != "builder":
+            raise ValueError("Tester execution requires procedural advice from the outer agent.")
         question = text.removeprefix("ask-human:").strip()
         normalize(question, flag="Clarification")
         request.update(question=question, asked_at=util.now())
@@ -250,11 +286,12 @@ def answer_assistance(state: RunState, answers, token, revision):
 
 def for_stage(state: RunState, stage: str) -> str | None:
     """Outer-agent context is supplied to planning and execution stages; execution rules keep the approved plan first."""
-    if stage == "builder" and state.get("agent_assistance"):
+    if stage in ASSISTED_STAGES and state.get("agent_assistance"):
         request = state["agent_assistance"][-1]
         task = state.get("current_task") or {}
         if (
             request.get("advice")
+            and request.get("stage", "builder") == stage
             and request["plan_hash"] == (state.get("goal_contract") or {}).get("hash")
             and len(state["stages"]) == request["stage_count"]
             and request["task_id"] == task.get("id")

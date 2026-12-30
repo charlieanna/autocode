@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import autocode_agent_context as agent_context
 import autocode_execution_rejection_retry as execution_rejection_retry
 import autocode_goals as goals
 import autocode_receipt_auth as receipt_auth
@@ -221,6 +222,37 @@ class ProbeRejectionRetryTests(unittest.TestCase):
                 self.assertFalse(execution_rejection_retry.queue_tester_rerun(state, record, error))
                 self.assertEqual(before, state)
                 self.assertNotIn("resolve_repair_history", state)
+
+    def test_agent_help_before_one_independent_evidence_retry(self):
+        from tests.test_agent_context import _init_git
+
+        _init_git(self.root)
+        for stage in ("tester", "review_checkpoint"):
+            with self.subTest(stage=stage):
+                state = self._state(next_stage=stage)
+                state["settings"]["agent_integration"] = True
+                self.assertFalse(agent_context.offer_assistance(state, "m", self.root))
+                record = self._record(stage=stage)
+                record["source_revision"] = util.snapshot(self.root)["revision"]
+                error = receipt_auth.CaptureExecutionRequired("Run capture as its own Bash command")
+                self.assertTrue(execution_rejection_retry.queue_tester_rerun(state, record, error))
+                self.assertTrue(agent_context.offer_assistance(state, "m", self.root))
+                need = agent_context.assistance_need(state)
+                self.assertEqual("outer_agent", need["audience"])
+                self.assertEqual(stage, need["stage"])
+                self.assertEqual(str(error), need["reason"])
+                advice = "Use a separate call for each capture."
+                token, revision = need["resolver_token"], need["source_revision"]
+                with self.assertRaises(ValueError):
+                    agent_context.answer_assistance(state, ["assist=ask-human: Should I retry?"], token, revision)
+                agent_context.answer_assistance(state, ["assist=" + advice], token, revision)
+                self.assertEqual("RUNNING", state["status"])
+                self.assertEqual(stage, state["next_stage"])
+                self.assertEqual(advice, agent_context.for_stage(state, stage))
+                self.assertIsNone(agent_context.for_stage(state, "builder"))
+                self.assertFalse(agent_context.offer_assistance(state, "m", self.root))
+                self.assertFalse(execution_rejection_retry.queue_tester_rerun(state, record, error))
+                self.assertEqual(1, len(state["resolve_repair_history"]))
 
     def test_capture_execution_required_routes_to_fresh_tester_retry_despite_exploratory_failure(self):
         # Compound/filtered capture rejections cannot be fixed by tools-off report repair, and an

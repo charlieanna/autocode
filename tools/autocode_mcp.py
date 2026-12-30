@@ -77,6 +77,8 @@ INSTRUCTIONS = (
     "Never edit files in the workspace before starting a run or while a run is working in it. "
     "For needs.audience outer_agent, inspect the failure yourself. Use autocode_respond action answer "
     "with question_id assist, token and bounded corrective advice as text. Never edit the workspace. "
+    "For tester or review_checkpoint assistance, offer execution guidance only. Never supply evidence, "
+    "results or a verdict, or ask the person how to execute a check. "
     "Only for a genuine requirements or scope choice send 'ask-human: QUESTION' instead, then relay the "
     "human question and wait for the person's answer under the new token. Do not ask about machinery. "
     "Otherwise follow the normal decision rules. "

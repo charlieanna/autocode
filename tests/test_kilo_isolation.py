@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,13 @@ class ClientPolicyTests(unittest.TestCase):
         boundary = self.boundary(seal="unknown")
         with self.assertRaisesRegex(ValueError, "verification copy seal changed"):
             isolation._verification_denials(boundary)
+
+    def test_verification_shell_and_kilo_share_only_the_private_socket_directory(self):
+        boundary = self.boundary(seal=copies.SEAL)
+        rules = containment.verification_socket_rules(self.scratch)
+        self.assertIn(rules, self.policy(boundary))
+        del boundary["verification_copy"], boundary["verification_copy_sha256"]
+        self.assertNotIn(rules, self.policy(boundary))
 
     def test_a_boundary_without_a_copy_adds_no_denial(self):
         boundary = self.boundary()
@@ -292,11 +300,50 @@ class ClientPolicyKernelTests(unittest.TestCase):
     def run_under_policy(self, command):
         return subprocess.run(
             ["/usr/bin/sandbox-exec", "-f", str(self.profile), "/bin/sh", "-c", command],
+            cwd=self.tree,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
         )
+
+    def test_verification_child_socket_is_private_to_its_temporary_directory(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as outside:
+            address = str(Path(directory) / "other")
+            outside.bind(address)
+            outside.listen()
+            program = """
+import os, socket, sys, tempfile
+path = tempfile.mkdtemp() + '/child'
+with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+    server.bind(path)
+    server.listen()
+    client.connect(path)
+    peer, _ = server.accept()
+    peer.sendall(b'ok')
+    assert client.recv(2) == b'ok'
+os.symlink(sys.argv[1], path + '-link')
+for family, endpoint, action in [
+    (socket.AF_UNIX, sys.argv[1], 'connect'),
+    (socket.AF_UNIX, path + '-link', 'connect'),
+    (socket.AF_INET, ('127.0.0.1', 0), 'bind'),
+]:
+    with socket.socket(family) as s:
+        try:
+            getattr(s, action)(endpoint)
+        except PermissionError:
+            continue
+        raise AssertionError(endpoint)
+"""
+            command = shlex.join([sys.executable, "-c", program, address])
+            shell = Path(self.boundary["shell"])
+            result = subprocess.run([shell, "-c", command], cwd=self.tree, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, result.stderr)
+            inherited = self.profile.parent / "inherited-shell"
+            inherited.write_bytes(isolation._inherited_shell_body(shell.read_bytes(), self.boundary["profile"]))
+            inherited.chmod(0o700)
+            result = self.run_under_policy(shlex.join([str(inherited), "-c", command]))
+            self.assertEqual(0, result.returncode, result.stderr)
 
     def test_python_can_load_its_runtime_dependencies_in_client_policy(self):
         result = self.run_under_policy(shlex.join([sys.executable, "-c", "import ssl; print('ready')"]))

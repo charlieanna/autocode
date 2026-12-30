@@ -696,6 +696,7 @@ class LaunchContainment(unittest.TestCase):
         worker["role"] = "planner"
         updated = launch.containment_prompt(text, worker, stage="tester")
         self.assertIn("CONTAINED TESTER", updated)
+        self.assertIn("private Unix sockets under the supplied TMPDIR", updated)
         self.assertIn("No current runner-authenticated regression PASS", updated)
 
 

@@ -530,7 +530,7 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
             # the saved state so the replacement writer runs before boundary
             # callbacks or a pause-after-stage can claim work was completed.
             return runner.orchestrator.SKIP if result is None else result
-        if stage == "builder" and agent_context.offer_assistance(
+        if stage in agent_context.ASSISTED_STAGES and agent_context.offer_assistance(
             current, autopilot.builder_policy.key(current), workspace
         ):
             runner.write_json(state_path, current)
