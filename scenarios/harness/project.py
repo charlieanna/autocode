@@ -70,6 +70,8 @@ def materialize(seed: Path, project: Path, *overlays: Path, npm_setup: bool = Fa
                 "GOPROXY": "https://proxy.golang.org",
                 "GOFLAGS": "-modcacherw",
             }
+            # Otherwise even a rejected manifest can leave a telemetry child writing during HOME cleanup.
+            subprocess.run(["go", "telemetry", "off"], cwd=home, env=env, check=True, timeout=30)
             manifest = subprocess.check_output(["go", "mod", "edit", "-json"], cwd=project, env=env, timeout=30)
             if any(not entry["New"].get("Version") for entry in json.loads(manifest).get("Replace") or []):
                 raise ValueError("Go setup refuses local module replacements")

@@ -308,7 +308,9 @@ and missing native tools are reported as skipped rather than a passing test.
 
 Pinned Go repositories with public module dependencies can declare `[setup] go = true`.
 Before any solution overlay, the harness runs `go mod vendor` through the public Go proxy
-in a fresh home with the installed toolchain. It rejects local replacements, existing
+in a fresh home with the installed toolchain. The harness turns off Go telemetry in that
+temporary home before reading the module, so a background worker cannot race cleanup.
+The host's Go settings stay unchanged. Setup rejects local replacements, existing
 vendor trees and missing or changed manifests. The ignored dependencies stay in the
 disposable project so offline stages can run the same checks without access to a host cache.
 
