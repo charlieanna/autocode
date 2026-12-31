@@ -1896,7 +1896,7 @@
 
 
 <h1 id="task-run-interface">Task-run interface<a class="headerlink" href="#task-run-interface" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/4e11867417e636033be7c6236d767f38b8b84cc0/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/0257306dfeb3e72021a78180773562e1cf4f5b10/README.md">← Back to README</a></p>
 <p>How a program drives one AutoCode task run: start it, read where it stands,
 answer what it asks, and let it continue. This is the only supported way for
 code outside the runner (the scenario harness, <code>autocode issue</code>, the
@@ -3324,7 +3324,7 @@ attempts' elapsed over the deliveries). An early stop therefore never counts as 
 <h2 id="canonical-completion-evidence">Canonical completion evidence<a class="headerlink" href="#canonical-completion-evidence" title="Permanent link">&para;</a></h2>
 <p>Every newly completed task publishes <code>evidence.json</code> and <code>evidence.md</code> beside
 its <code>state.json</code>. The version 1 JSON schema is
-<a href="https://github.com/charlieanna/autocode/blob/4e11867417e636033be7c6236d767f38b8b84cc0/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
+<a href="https://github.com/charlieanna/autocode/blob/0257306dfeb3e72021a78180773562e1cf4f5b10/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
 Markdown is rendered deterministically from that document. The report records
 the approved plan, checked source snapshot, criterion results, independent
 commands and their exit codes, artifact paths and hashes, roles/models and
@@ -4206,7 +4206,7 @@ blocking finding. Identical failures only support that exemption when the cited
 file and line range are verified unchanged in the actual applied scratch source;
 changed, unknown and out-of-range locations retain the blocker. Legacy findings
 and reviews without an explicit patch retain blocking behavior. This attribution
-applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/4e11867417e636033be7c6236d767f38b8b84cc0/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
+applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/0257306dfeb3e72021a78180773562e1cf4f5b10/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
 <p><code>proof_stability</code> is the proving tests' repeats: <code>repeats</code>, <code>unstable</code> (each
 test, which side, its kind and the run outcomes), <code>unrepeated</code>, <code>next_step</code> when
 a test disagreed, and <code>note</code>; <code>null</code> when the proof did not repeat tests.
@@ -5891,10 +5891,35 @@ its findings. It is the review job (<code>workflow</code> <code>review</code>, n
 request) on the path every task takes (#3010): Requirements, the Planner, the Plan Reviewer, the
 person's approval of the displayed plan, the Builder, the Tester and the Completion Reviewer. No
 retired stage runs. Every stage reads one rule: the only deliverable is <code>review/findings.json</code> in a
-fixed shape (<code>verdict</code> <code>approve</code> or <code>request_changes</code>, <code>change_under_review</code>, and <code>findings</code> with <code>id</code>,
+fixed shape (<code>verdict</code> <code>approve</code>, <code>requirements_unverified</code> or <code>request_changes</code>, <code>change_under_review</code>, and <code>findings</code> with <code>id</code>,
 <code>severity</code> <code>blocking</code> or <code>advisory</code>, <code>file</code>, <code>lines</code>, <code>summary</code> and <code>evidence</code>), how to find the change
 under review (a pull request the request names, a branch, a commit range, a patch file or the
 uncommitted change), and that every blocking finding is confirmed by the Tester from its evidence.</p>
+<p>For an origin pull request, the runner reads the recorded base and head commits. At intake and on
+follow-up it fetches missing objects by exact ID from origin without moving refs, checking out files
+or overwriting <code>FETCH_HEAD</code>. If an object remains unavailable, the corresponding project snapshot
+records the gap. Never infer the missing proposal from the checked-out branch.</p>
+<p>The review stages share <code>review_scope</code>, an index of the recorded description, linked issue headings
+and omitted spans. Each stage reads the original sources alongside that index. The plan and independent
+checks cover issue reproductions, individual regression cases, tool versions and actual inputs,
+affected consumers and documented limitations. Requirements reads the review scope and relevant
+project files first. When its first reply reaches the exploration limit, the report repair receives
+the same list of files read that citation validation uses. A file listing alone cannot support a citation.
+With both revisions recorded, <code>review_context_diff</code> gives the Planner and subsequent stages a Git
+command with wider context for finding existing tests next to new ones.
+The plan identifies relevant existing cases by name. The review checks each on both revisions
+and measures the conditions each consumer check depends on. A command can exit successfully while skipping
+an ignored scratch directory. The reviewer checks the processed files before crediting the result.
+The review compares recursive checks with explicit tracked files. Cached test dependencies needed
+inside a private temporary directory are staged in scratch and independently verified.
+The review records individual commitments in <code>parts</code> and deferred work in <code>remaining_work</code>.</p>
+<p>A dropped Tester stream can use the existing single retry after completed tools only when the
+runner verifies the original read-only sandbox and verification copy again. The launch binding,
+unchanged source and index, stopped processes, and dropped-stream checks still apply. The runner
+retains charges and the failed attempt. No partial answer earns credit.</p>
+<p>When a fixed Builder route and its explicitly selected final attempt use the same model, a new
+failure can use that last attempt on the saved route. Repeating the same failed experiment cannot.
+This keeps the existing attempt limit, independent verification and account restrictions.</p>
 <p>The rule also covers a proposal (2026-12-04): an issue, a design document or a plan that says what to
 build is judged by what it commits to against the repository as it is now; comments on it are context, so
 a comment naming a concern does not settle it and an earlier review's verdict decides nothing. A blocking
