@@ -454,6 +454,16 @@ class TaskAndHeadlineTests(unittest.TestCase):
         self.assertEqual("Requirements working", plain["headline"])
         self.assertIsNone(plain["retry"])
 
+    def test_a_connection_help_request_says_what_help_is_needed(self):
+        """The provider stopped answering (autocode_agent_context.ask_for_connection): "1 question to answer"
+        hid what help the run needs from whoever reads the line."""
+        need = {"kind": "answer", "request_kind": "connection", "questions": [{"id": "assist", "question": "?"}]}
+        saved = state(status="PAUSED_AGENT_ASSISTANCE", active_stage=None)
+        view = progress_view.progress(saved, accepted=[], stage="Requirements", needs=need)
+        self.assertEqual(
+            "help reaching the model provider: check the network, VPN or sign-in, then answer", view["needs_you"]
+        )
+
     def test_a_tester_writing_tests_before_the_builder_says_so(self):
         """2026-11-11 live run: "Tester working · 0 of 1 task done" while the Tester wrote the approved
         tests before any Builder ran read as a Tester checking finished work that never came."""

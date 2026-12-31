@@ -31,6 +31,11 @@ the public interface.
   without moving refs, carry the author's claims, linked issues and source gaps through the
   review, and verify deferred work. A final attempt explicitly assigned to the same fixed
   Builder stays on that route within the existing allowance. See [review runs](docs/task-run.md#review-only-runs).
+- Owner decision, 2026-12-31. A provider that stops answering asks for help instead of ending the run:
+  after two calls in a row on one connection get no response, AutoCode asks the calling agent, which
+  relays to the person when only they can fix the network, VPN or sign-in, and asks the person when no
+  agent is attached. This replaces #3798's end without asking for that case. While a stage retries, the
+  progress line names the retry and its cause. See [agent steps](docs/agent-step.md).
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.

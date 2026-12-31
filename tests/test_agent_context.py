@@ -121,6 +121,74 @@ class AgentContextUnitTests(unittest.TestCase):
             state["stages"].append({"stage": "builder"})
             self.assertEqual(_HYPOTHESIS_CONTEXT, agent_context.for_stage(state, "builder"))
 
+    def test_an_unreachable_provider_asks_for_help_before_a_third_call(self):
+        """2026-12-31 live run: every call on OpenCode via gocode ended before the provider's first event
+        (network or VPN down). AutoCode made seven such calls over fifty minutes (retries, report repairs
+        of a report that never existed, the Resolver and the Investigator), then ended the run without
+        asking anyone. Two silent calls on one connection now ask the calling agent, or the person when
+        no agent is attached, before a third is launched; the answer lets the next call launch."""
+
+        def call(at, phase="before_first_event", engine="opencode", provider="gocode"):
+            return {
+                "stage": "requirements_gather",
+                "finished_at": at,
+                "engine": engine,
+                "provider": provider,
+                "stall_phase": phase,
+                "timed_out": True,
+                "rejected": True,
+            }
+
+        launch = {"stage": "requirements_gather_report_repair", "engine": "opencode", "provider": "gocode"}
+        state = {
+            "workspace": "/w",
+            "status": "RUNNING",
+            "phase": "DISCOVERING",
+            "next_stage": "requirements_gather",
+            "settings": {"agent_integration": True},
+            "stages": [call("13:02"), {"stage": "resolver", "engine": "runner", "finished_at": "13:02"}],
+        }
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "one silent call is retried")
+        for other in (
+            call("13:12", phase="during_reasoning_or_output"),
+            call("13:12", provider="other"),
+            call("13:12", engine="codex", provider=None),
+        ):
+            with self.subTest(other=other):
+                self.assertIsNone(
+                    agent_context.ask_for_connection({**state, "stages": [*state["stages"], other]}, launch)
+                )
+        state["stages"].append(call("13:12"))
+        reason = agent_context.ask_for_connection(state, launch)
+        self.assertIn("cannot reach the model provider gocode", reason)
+        self.assertIn("VPN", reason)
+        self.assertEqual((agent_context.ASSISTANCE, reason), (state["status"], state["stop_reason"]))
+        need = agent_context.assistance_need(state)
+        self.assertEqual(
+            ("answer", "connection", "outer_agent"), (need["kind"], need["request_kind"], need["audience"])
+        )
+        self.assertEqual("assist", need["questions"][0]["id"])
+        self.assertIn("ask-human:", need["questions"][0]["question"])
+        token = need["resolver_token"]
+        for answers, key in ((["assist=retry"], "old"), (["clarification=retry"], token), (["assist= "], token)):
+            with self.subTest(answers=answers, key=key), self.assertRaises(ValueError):
+                agent_context.answer_assistance(state, answers, key, "any revision")
+        # Only the person can switch on the VPN: the agent relays the question, and the person's answer resumes.
+        agent_context.answer_assistance(state, ["assist=ask-human: Is your VPN on?"], token, "rev")
+        need = agent_context.assistance_need(state)
+        self.assertEqual(("human", "clarification"), (need["audience"], need["questions"][0]["id"]))
+        self.assertEqual("Is your VPN on?", need["questions"][0]["question"])
+        self.assertEqual(agent_context.ASSISTANCE, state["status"])
+        agent_context.answer_assistance(state, ["clarification=It is on now"], need["resolver_token"], "edited source")
+        self.assertEqual(("RUNNING", "DISCOVERING"), (state["status"], state["phase"]))
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "the answer lets the next call launch")
+        state["stages"].append(call("13:25"))
+        self.assertIsNotNone(agent_context.ask_for_connection(state, launch), "two new silent calls ask again")
+        # With no agent attached, the person is asked directly.
+        alone = {**state, "settings": {}, "agent_assistance": [], "status": "RUNNING"}
+        agent_context.ask_for_connection(alone, launch)
+        self.assertEqual("human", agent_context.assistance_need(alone)["audience"])
+
     def test_load_validates_bounds_blank_utf8_and_stdin(self):
         self.assertIsNone(agent_context.load(text=None, path=None))
         self.assertEqual("- repro: pytest -q", agent_context.load(text="- repro: pytest -q", path=None))

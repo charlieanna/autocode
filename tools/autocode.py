@@ -1205,9 +1205,11 @@ def _execute_report_repair(state: RunState, run_dir, workspace, *, native=None):
             format_correction.record_repair_session(active, repair_thread, fresh_reason)
             if (run_dir / "state.json").is_file():
                 runtime.write_json(run_dir / "state.json", state)
-        if error.status in ("PAUSED_INTERVENTION_PENDING", "PAUSED_REPORT_REPAIR_INPUT") and not state.get(
-            "active_stage"
-        ):
+        if error.status in (
+            "PAUSED_INTERVENTION_PENDING",
+            "PAUSED_REPORT_REPAIR_INPUT",
+            "PAUSED_AGENT_ASSISTANCE",
+        ) and not state.get("active_stage"):
             pending["attempts"] -= 1
             runtime.write_json(run_dir / "state.json", state)
         if native is None and automatically_recover_truncated_review(state, run_dir, workspace, error):
