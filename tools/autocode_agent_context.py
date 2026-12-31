@@ -234,7 +234,11 @@ def ask_for_connection(state: RunState, record) -> str | None:
     silence (autocode_stop_kinds). A parallel Builder's own run has no one to ask; its parent does."""
     connection = (record.get("engine"), record.get("provider"))
     stages = state.get("stages") or []
-    asked = [row for row in state.get("agent_assistance") or [] if row.get("kind") == CONNECTION]
+    asked = [
+        row
+        for row in state.get("agent_assistance") or []
+        if row.get("kind") == CONNECTION and row.get("connection") == list(connection)
+    ]
     since = asked[-1]["stage_count"] if asked else 0
     calls = [
         row
@@ -259,6 +263,7 @@ def ask_for_connection(state: RunState, record) -> str | None:
         "kind": CONNECTION,
         "milestone_key": None,
         "stage": state.get("next_stage"),
+        "connection": list(connection),
         "stage_count": len(stages),
         "at": util.now(),
         "phase": state.get("phase"),

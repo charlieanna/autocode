@@ -194,6 +194,14 @@ class AgentContextUnitTests(unittest.TestCase):
         self.assertIsNone(agent_context.ask_for_connection(state, launch), "one new silent call is retried")
         state["stages"].append(call("13:35"))
         self.assertIsNotNone(agent_context.ask_for_connection(state, launch), "two new silent calls ask again")
+        # A request about another connection does not reset this one's count (a second vendor checks the run).
+        mixed = {
+            **state,
+            "status": "RUNNING",
+            "stages": [call("14:00"), call("14:01", engine="codex", provider=None), call("14:02")],
+            "agent_assistance": [{"kind": agent_context.CONNECTION, "connection": ["codex", None], "stage_count": 2}],
+        }
+        self.assertIsNotNone(agent_context.ask_for_connection(mixed, launch))
         # Every question in the status view carries the fields the status schema requires.
         question = run_view.needs(state)["questions"][0]
         self.assertTrue({"id", "question", "why", "options", "proposed_default", "allow_custom"} <= set(question))
