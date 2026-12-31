@@ -148,6 +148,8 @@ class PinnedSeedTests(unittest.TestCase):
             'test "$GOPROXY" = https://proxy.golang.org || exit 1\n'
             'test -z "${HOST_HOME:-}" || exit 1\n'
             "test ! -e overlay.go || exit 1\n"
+            'if [ "$*" = "telemetry off" ]; then touch "$HOME/telemetry-off"; exit 0; fi\n'
+            'test -f "$HOME/telemetry-off" || exit 1\n'
             'if [ "$2" = edit ]; then echo "{}"; exit 0; fi\n'
             'test "$*" = "mod vendor"\n'
             "mkdir vendor && cp go.sum vendor/modules.txt\n"
