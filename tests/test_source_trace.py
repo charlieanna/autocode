@@ -1046,6 +1046,22 @@ class SealTests(unittest.TestCase):
         source_log.save_answer(self.state, question_id, event)
         self.state.setdefault("user_events", []).append(event)
 
+    def test_linked_fragments_cannot_excuse_obligations_or_spend_a_review_call(self):
+        for kind in ("linked issue", "design document"):
+            with self.subTest(kind=kind):
+                linked = {"id": "linked", "kind": kind, "text": "Do not drop trailing zeros from any record."}
+                records = [*obligations.sources(self.state), linked]
+                fragment = {"source_id": "linked", "quote": "trailing zeros", "reason": "separate work"}
+                full = {**fragment, "quote": linked["text"]}
+                raw = {"out_of_scope": [fragment, full], "negation_waivers": []}
+                record = self.record({"source_trace": raw})
+                sealed = trace.reviewed(self.state, self.draft(), raw, record, records)
+                self.assertEqual([full], sealed["source_trace"]["out_of_scope"])
+                trace.verify(self.state, sealed, records, ready=True)
+                raw["out_of_scope"][0] = {**fragment, "quote": "not in the source"}
+                with self.assertRaisesRegex(ValueError, "without quoting it verbatim"):
+                    trace.reviewed(self.state, self.draft(), raw, self.record({"source_trace": raw}), records)
+
     def test_a_waiver_for_a_negation_the_runner_does_not_recognize_is_kept_and_excuses_nothing(self):
         # A live Plan Reviewer waived this sentence of the issue and its whole answer was refused with
         # "A negation waiver quotes a span with no negation": the word list has no "nothing".
