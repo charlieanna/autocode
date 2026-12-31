@@ -150,6 +150,33 @@ class LinkedIssueIntakeTests(unittest.TestCase):
             self.assertEqual(["cat-file", "fetch", "cat-file"], [call.args[1] for call in git.call_args_list])
             self.assertEqual(("origin", "a" * 40), git.call_args_list[1].args[-2:])
 
+    def test_review_diff_shows_the_existing_case_next_to_a_new_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _init_origin_repo(root, "https://github.com/acme/widget.git")
+            git = linked_issues.util.git
+            cases = root / "spec.rb"
+            existing = '  it "keeps precision" do'
+            cases.write_text("describe 'numbers' do\n" + existing + "\n" + "    check\n" * 16 + "  end\nend\n")
+            git(root, "add", "spec.rb")
+            git(root, "commit", "-qm", "base")
+            base = git(root, "rev-parse", "HEAD")
+            cases.write_text(cases.read_text().removesuffix("end\n") + "  it 'rounds' do\n  end\nend\n")
+            git(root, "commit", "-qam", "proposal")
+            head = git(root, "rev-parse", "HEAD")
+            git(root, "checkout", "-q", base)
+            self.assertNotIn(existing, git(root, "diff", "-U3", base, head))
+            pull = {"id": "pr:acme:widget:77", "base_commit": base, "head_commit": head, "text": "Round"}
+            with patch.object(source_log, "review_issues", return_value=([pull], "")):
+                for stage in ("draft_plan", "review_plan", "builder", "tester", "review_completion"):
+                    packet = {}
+                    source_log.add_linked_context({"settings": {"review_only": True}}, packet, stage)
+                    command = packet["review_context_diff"]
+                    self.assertEqual("git", command[0])
+                    diff = git(root, *command[1:])
+                    self.assertIn(existing, diff)
+                    self.assertIn("+  it 'rounds'", diff)
+
     def test_review_passes_one_source_inventory_to_every_stage(self):
         state = {"settings": {"review_only": True}}
         pr = {
@@ -164,6 +191,7 @@ class LinkedIssueIntakeTests(unittest.TestCase):
             for stage in ("requirements_gather", "draft_plan", "review_plan", "builder", "tester", "review_completion"):
                 packet = {}
                 source_log.add_linked_context(state, packet, stage)
+                self.assertNotIn("review_context_diff", packet)
                 scope = packet["review_scope"]
                 self.assertEqual(
                     ["Fixes #42", "- No trailing bytes", "- Empty inputs", "`run unit` and `lint src` pass."],

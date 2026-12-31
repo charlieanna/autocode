@@ -694,6 +694,11 @@ class RuleTests(unittest.TestCase):
     def test_review_preserves_discovery_and_evidence_across_stages(self):
         rule = " ".join(review_only.instruction({"settings": {"review_only": True}}).split())
         for requirement in (
+            "review_context_diff",
+            "existing cases by exact name",
+            "a separate criterion",
+            "measure the precondition",
+            "screen origin",
             "each review_scope.truncated span",
             "EACH linked issue",
             "original example exactly",

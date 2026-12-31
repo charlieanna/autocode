@@ -373,7 +373,20 @@ def add_linked_context(state: RunState, packet: dict, stage: str) -> None:
         if (state.get("settings") or {}).get("review_only") and len(pulls) == 1 and not missing:
             # Index the same recorded sources for discovery, independent review and execution.
             # Keep each list item and trailing prose (including tool claims), outside the comment thread.
-            body = linked_issues.pr_description(pulls[0]["text"])
+            pull = pulls[0]
+            body = linked_issues.pr_description(pull["text"])
+            if pull.get("base_commit") and pull.get("head_commit"):
+                # Include surrounding code without inlining a potentially unbounded diff in every packet.
+                packet["review_context_diff"] = [
+                    "git",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--unified=40",
+                    f"{pull['base_commit']}...{pull['head_commit']}",
+                    "--",
+                ]
             packet["review_scope"] = {
                 "description": [
                     block.strip()

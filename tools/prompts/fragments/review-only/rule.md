@@ -54,6 +54,18 @@ behaviors and evidence rather than one umbrella claim. The Plan Reviewer checks 
 the sources for omissions. The Builder and Tester each do the work independently. Completion checks
 the evidence against the original sources again. A schema check cannot establish behavior.
 
+Before drafting, read the surrounding code using the runner's review_context_diff argument list
+when present. Widen the view to read whole neighboring tests. Inspect the original tests immediately
+before and after each group of new cases. Which still exercise an affected path or option, even
+when the new behavior is disabled? Name those existing cases by exact name and file in a separate
+criterion. Run each on unmodified base and head, and record each selection, count, exit and result
+in checked and tests_run. Suite totals alone cannot show which existing assertions ran.
+
+For each consumer check, measure the precondition as well as the outcome. Put both in the plan
+and in checked. An option or a fixture name alone cannot prove the intended state was reached.
+The Plan Reviewer checks for missing existing cases and unmeasured preconditions before accepting.
+The Tester compares each named case and actual precondition with the report.
+
 - Record each review_scope.truncated span in unverified by source, location and omitted character count.
   In change_under_review measure the complete two-commit range including paths and additions/deletions.
 - For EACH linked issue, reproduce the original example exactly on both revisions when safe. If it
@@ -69,12 +81,12 @@ the evidence against the original sources again. A schema check cannot establish
   Also run with the explicit tracked inputs when traversal skips files. Report both results and gaps.
 - For each changed calculation trace actual inputs, intermediate values, units, offsets and selected
   result at runtime for EACH new case. Compare with the independently observed output. For state
-  changes measure immediately before and after the operation, including derived sizes. Name and
-  rerun relevant pre-existing tests on both revisions and record their individual results.
+  changes measure immediately before and after the operation, including derived sizes.
 - Exercise consumers the tests miss by changing one condition at a time. Include nonzero offsets,
   optional features enabled and disabled, and unchanged paths reached by unconditional effects.
   For rendering, vary gutters, numbering, a second pane with a nonzero origin, inline content and
-  wrapping off. Isolate side effects by comparing with and without the new operation in scratch.
+  wrapping off. Measure the screen origin of the active pane separately from offsets within it.
+  Isolate side effects by comparing with and without the new operation in scratch.
 - Reproduce each agreed limitation from the discussion, quantify the discrepancy, trace the shared
   cause and keep it in remaining_work with the dependency. Distinguish verified behavior from what
   another change merely claims. Record unavailable references without assuming their contents.
