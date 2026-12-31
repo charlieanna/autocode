@@ -18,6 +18,7 @@ import autocode_follow_up as follow_up
 import autocode_goals as goals
 import autocode_replay_recording as replay_recording
 import autocode_requirement_cues as requirement_cues
+import autocode_run_view as run_view
 import autocode_source_log as source_log
 import autocode_stage_context as stage_context
 import autocode_support as support
@@ -128,7 +129,7 @@ class AgentContextUnitTests(unittest.TestCase):
         asking anyone. Two silent calls on one connection now ask the calling agent, or the person when
         no agent is attached, before a third is launched; the answer lets the next call launch."""
 
-        def call(at, phase="before_first_event", engine="opencode", provider="gocode"):
+        def call(at, phase="before_first_event", engine="opencode", provider="gocode", **more):
             return {
                 "stage": "requirements_gather",
                 "finished_at": at,
@@ -137,6 +138,7 @@ class AgentContextUnitTests(unittest.TestCase):
                 "stall_phase": phase,
                 "timed_out": True,
                 "rejected": True,
+                **more,
             }
 
         launch = {"stage": "requirements_gather_report_repair", "engine": "opencode", "provider": "gocode"}
@@ -153,11 +155,16 @@ class AgentContextUnitTests(unittest.TestCase):
             call("13:12", phase="during_reasoning_or_output"),
             call("13:12", provider="other"),
             call("13:12", engine="codex", provider=None),
+            # A person's Stop now, or the cost cap, ended the call: not the provider's silence.
+            call("13:12", timeout_kind="person"),
+            call("13:12", timeout_kind="cost"),
         ):
             with self.subTest(other=other):
                 self.assertIsNone(
                     agent_context.ask_for_connection({**state, "stages": [*state["stages"], other]}, launch)
                 )
+        child = {**state, "parent_run": "/parent", "stages": [*state["stages"], call("13:12")]}
+        self.assertIsNone(agent_context.ask_for_connection(child, launch), "a parallel Builder's parent asks")
         state["stages"].append(call("13:12"))
         reason = agent_context.ask_for_connection(state, launch)
         self.assertIn("cannot reach the model provider gocode", reason)
@@ -179,15 +186,38 @@ class AgentContextUnitTests(unittest.TestCase):
         self.assertEqual(("human", "clarification"), (need["audience"], need["questions"][0]["id"]))
         self.assertEqual("Is your VPN on?", need["questions"][0]["question"])
         self.assertEqual(agent_context.ASSISTANCE, state["status"])
-        agent_context.answer_assistance(state, ["clarification=It is on now"], need["resolver_token"], "edited source")
+        # The command shown to a person reads the token back with "-" (--resolver-token -).
+        agent_context.answer_assistance(state, ["clarification=It is on now"], "-", "edited source")
         self.assertEqual(("RUNNING", "DISCOVERING"), (state["status"], state["phase"]))
         self.assertIsNone(agent_context.ask_for_connection(state, launch), "the answer lets the next call launch")
         state["stages"].append(call("13:25"))
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "one new silent call is retried")
+        state["stages"].append(call("13:35"))
         self.assertIsNotNone(agent_context.ask_for_connection(state, launch), "two new silent calls ask again")
+        # Every question in the status view carries the fields the status schema requires.
+        question = run_view.needs(state)["questions"][0]
+        self.assertTrue({"id", "question", "why", "options", "proposed_default", "allow_custom"} <= set(question))
         # With no agent attached, the person is asked directly.
         alone = {**state, "settings": {}, "agent_assistance": [], "status": "RUNNING"}
         agent_context.ask_for_connection(alone, launch)
         self.assertEqual("human", agent_context.assistance_need(alone)["audience"])
+
+    def test_builder_advice_survives_a_help_request_that_launched_nothing(self):
+        advice = {
+            "stage": "builder",
+            "advice": "Assert the tax amount.",
+            "plan_hash": "approved",
+            "stage_count": 0,
+            "task_id": "task",
+        }
+        state = {
+            "settings": {},
+            "stages": [],
+            "goal_contract": {"hash": "approved"},
+            "current_task": {"id": "task"},
+            "agent_assistance": [advice, {"kind": agent_context.CONNECTION, "answer": "retry", "stage_count": 0}],
+        }
+        self.assertIn("Assert the tax amount.", agent_context.for_stage(state, "builder"))
 
     def test_load_validates_bounds_blank_utf8_and_stdin(self):
         self.assertIsNone(agent_context.load(text=None, path=None))

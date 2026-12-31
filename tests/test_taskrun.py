@@ -147,7 +147,6 @@ class RunViewTests(unittest.TestCase):
             {
                 "line",
                 "headline",
-                "retry",
                 "continuing",
                 "stage",
                 "needs_you",

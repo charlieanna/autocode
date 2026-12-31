@@ -28,12 +28,14 @@ try:
     from . import autocode_prompts as prompts
     from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
+    from . import autocode_stop_kinds as stop_kinds
     from . import autocode_util as util
 except ImportError:
     import autocode_findings as findings
     import autocode_prompts as prompts
     import autocode_run_status as run_status
     import autocode_source_scope as source_scope
+    import autocode_stop_kinds as stop_kinds
     import autocode_util as util
 
 SETTING: Final = "agent_context"
@@ -227,23 +229,27 @@ SILENT_CALLS: Final = 2
 def ask_for_connection(state: RunState, record) -> str | None:
     """Pause with a help request when ``record``'s connection did not answer its last calls; its reason, else None.
 
-    The request names the silent calls it asks about, so the answer lets the next call launch and only
-    two new silent calls ask again."""
+    Only calls after the previous request count, so the answer lets the next call launch and only two
+    new silent calls ask again. A person's stop or the cost cap ending a call is not the provider's
+    silence (autocode_stop_kinds). A parallel Builder's own run has no one to ask; its parent does."""
     connection = (record.get("engine"), record.get("provider"))
+    stages = state.get("stages") or []
+    asked = [row for row in state.get("agent_assistance") or [] if row.get("kind") == CONNECTION]
+    since = asked[-1]["stage_count"] if asked else 0
     calls = [
         row
-        for row in state.get("stages") or []
-        if isinstance(row, dict) and row.get("finished_at") and (row.get("engine"), row.get("provider")) == connection
+        for row in stages[since:]
+        if isinstance(row, dict)
+        and row.get("finished_at")
+        and (row.get("engine"), row.get("provider")) == connection
+        and not stop_kinds.unfailed(row.get("timeout_kind"))
     ][-SILENT_CALLS:]
     if (
         not connection[0]
+        or state.get("parent_run")
         or len(calls) < SILENT_CALLS
         or any(row.get("stall_phase") != "before_first_event" for row in calls)
     ):
-        return None
-    silent = [row["finished_at"] for row in calls]
-    asked = [row for row in state.get("agent_assistance") or [] if row.get("kind") == CONNECTION]
-    if asked and asked[-1]["calls"] == silent:
         return None
     reason = (
         f"AutoCode cannot reach the model provider {connection[1] or connection[0]}: its last {SILENT_CALLS} "
@@ -253,7 +259,7 @@ def ask_for_connection(state: RunState, record) -> str | None:
         "kind": CONNECTION,
         "milestone_key": None,
         "stage": state.get("next_stage"),
-        "calls": silent,
+        "stage_count": len(stages),
         "at": util.now(),
         "phase": state.get("phase"),
         "reason": reason,
@@ -324,6 +330,10 @@ def answer_assistance(state: RunState, answers, token, revision):
     need = assistance_need(state)
     request = state["agent_assistance"][-1]
     key, _, text = answers[0].partition("=") if answers else ("", "", "")
+    if token == "-":
+        # The command shown to a person reads the token back from the run it names, as
+        # autocode_resolver_human.cli_token does for its requests; it grants nothing the run does not hold.
+        token = need["resolver_token"]
     if request.get("kind") == CONNECTION:
         # Nothing in the source binds a connection, so a person's edits while it waits do not refuse the answer.
         if (
@@ -378,8 +388,10 @@ def answer_assistance(state: RunState, answers, token, revision):
 
 def for_stage(state: RunState, stage: str) -> str | None:
     """Outer-agent context is supplied to planning and execution stages; execution rules keep the approved plan first."""
-    if stage in ASSISTED_STAGES and state.get("agent_assistance"):
-        request = state["agent_assistance"][-1]
+    advised = [row for row in state.get("agent_assistance") or [] if row.get("kind") != CONNECTION]
+    if stage in ASSISTED_STAGES and advised:
+        # A help request for a silent provider launched nothing, so the advice before it still applies.
+        request = advised[-1]
         task = state.get("current_task") or {}
         if (
             request.get("advice")

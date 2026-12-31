@@ -1777,6 +1777,31 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(stuck.STAGE, state["next_stage"], "the investigation reruns after reconciliation")
         self.assertIn("stuck_investigation", state)
 
+    def test_a_help_request_before_the_investigator_launches_keeps_the_investigation(self):
+        """The launch gate asks for help when the provider stopped answering (autocode_agent_context.
+        ask_for_connection) before the Investigator starts: nothing ran, so it is not an Investigator
+        failure. Abandoning it overwrote the help request with the stall it was asking about."""
+        state = state_for()
+
+        def dispatch(current, stage):
+            if stage == stuck.STAGE:
+                raise Paused("PAUSED_AGENT_ASSISTANCE", "AutoCode cannot reach the model provider gocode")
+            current["stages"].append({"stage": stage})
+            raise Paused("PAUSED_REPEATED_FAILURE", "rejected again")
+
+        with self.assertRaises(Paused) as caught:
+            stuck.drive(
+                state,
+                dispatch,
+                active=lambda s: s["status"] == "RUNNING",
+                skip=object(),
+                paused=Paused,
+                investigate=True,
+            )
+        self.assertEqual("PAUSED_AGENT_ASSISTANCE", caught.exception.status)
+        self.assertEqual(stuck.STAGE, state["next_stage"], "the investigation runs after the answer")
+        self.assertIn("stuck_investigation", state)
+
     def test_without_investigate_the_loop_is_unchanged(self):
         state = state_for()
         with self.assertRaises(Paused) as caught:

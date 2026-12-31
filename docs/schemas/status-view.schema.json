@@ -481,8 +481,7 @@
           "description": "How far the run has got, from saved records; `line` is for a person, the fields beside it for programs.",
           "required": ["continuing"],
           "properties": {
-            "continuing": {"type": "boolean", "description": "A freshly observed controller is applying a saved stop. This display observation carries no action authority."},
-            "retry": {"type": ["object", "null"], "description": "When the working stage is retrying after settled failures of the same stage: `failures` so far, the `attempt` now running, the plain-language `cause` of the newest failure (also named in `headline`/`line`), and the streak `limit` the core stops at. Null when the working stage is not a retry. Display only; it grants no retry."}
+            "continuing": {"type": "boolean", "description": "A freshly observed controller is applying a saved stop. This display observation carries no action authority."}
           }
         },
         "summary": {

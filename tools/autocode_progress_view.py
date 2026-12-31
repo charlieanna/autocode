@@ -27,22 +27,22 @@ try:
     from . import autocode_acceptance_retry_next as retry_next
     from . import autocode_attempt_ledger as attempt_ledger
     from . import autocode_completion_continuity as completion_continuity
-    from . import autocode_failures as failure_ledger
     from . import autocode_person_text as person_text
     from . import autocode_plan_only as plan_only
     from . import autocode_recovery_history as recovery_history
     from . import autocode_run_status as run_status
     from . import autocode_stage_activity as stage_activity
+    from . import autocode_stop_kinds as stop_kinds
 except ImportError:
     import autocode_acceptance_retry_next as retry_next
     import autocode_attempt_ledger as attempt_ledger
     import autocode_completion_continuity as completion_continuity
-    import autocode_failures as failure_ledger
     import autocode_person_text as person_text
     import autocode_plan_only as plan_only
     import autocode_recovery_history as recovery_history
     import autocode_run_status as run_status
     import autocode_stage_activity as stage_activity
+    import autocode_stop_kinds as stop_kinds
 
 COMPLETE = ("TASK_COMPLETE", "COMPLETE")
 # What each `needs.kind` asks of a person, and the headline while it waits.
@@ -152,15 +152,22 @@ def progress(
     # that is on its second or later attempt after a stall looks identical to a busy one in the
     # headline ("Requirements working" for fifteen minutes while the provider never emitted a
     # first event, live run 2026-12-31), so the retry and its cause belong in the one line every
-    # client reads. Trailing failures only: a later settled attempt that was not a failure ends
-    # the run of failures, and a finished stage's branches below never read this.
+    # client reads. Trailing failures of this request only: a later settled attempt that was not a
+    # failure ends the run of failures, a person's stop or the cost cap is not one (autocode_stop_kinds),
+    # and a finished stage's branches below never read this.
     retrying = None
     if working:
         stage_id = working.get("original_stage") or working.get("stage")
+        turns = _rows(state.get("turns"))
+        since = turns[-1].get("at") if turns else None
         settled = [
             row
             for row in _rows(state.get("stages"))
-            if stage_id and (row.get("original_stage") or row.get("stage")) == stage_id and row.get("finished_at")
+            if stage_id
+            and (row.get("original_stage") or row.get("stage")) == stage_id
+            and row.get("finished_at")
+            and not stop_kinds.unfailed(row.get("timeout_kind"))
+            and not (since and str(row.get("started_at") or "") <= since)
         ]
         failures = 0
         for row in reversed(settled):
@@ -182,7 +189,7 @@ def progress(
                 cause = "the last answer was not accepted"
             else:
                 cause = "the last attempt did not finish"
-            retrying = {"failures": failures, "attempt": failures + 1, "cause": cause}
+            retrying = f"retry {failures + 1} after {cause}"
     planned_only = plan_only.owns(state)
     tasks = _tasks(
         state,
@@ -282,7 +289,7 @@ def progress(
                 else f"{stage} writing tests first"
             )
         if retrying:
-            headline = f"{headline} · retry {retrying['attempt']} after {retrying['cause']}"
+            headline = f"{headline} · {retrying}"
     elif stage and open_record:
         headline = f"{stage}: activity could not be confirmed."
     elif (check := _mapping(state.get("active_runner_check"))).get("summary"):
@@ -308,10 +315,6 @@ def progress(
     return {
         "line": line,
         "headline": headline,
-        # The same retry the headline names, for programs: failures so far, the attempt now
-        # running, why the last one failed, and the streak limit the core stops at. The status
-        # reader may replace this with the failure ledger's episode (same shape) when it has one.
-        "retry": ({**retrying, "limit": failure_ledger.REPEAT_THRESHOLD} if retrying else None),
         "continuing": observed_continuation,
         "stage": stage,
         "needs_you": asked,
