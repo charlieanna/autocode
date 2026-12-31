@@ -558,6 +558,8 @@ def resolve(runner, args, parser):
             task = source_log.linked_issues.resolve_review_refs(workspace, task)
         task_input.assign(state, task)
         source_log.seed(state)
+        if getattr(args, "review_only", None) and not args.dry_run:
+            source_log.prepare_review_revisions(state)
         project_memory_lifecycle.install(state, getattr(args, "_project_memory_input", None))
         # What earlier runs learned about the repository, frozen for this run (#2943).
         project_notes_lifecycle.install(state, project_notes_lifecycle.load(workspace))

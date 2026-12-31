@@ -528,6 +528,20 @@ def swap_checkers(state: RunState, current, config, model):
     return swapped
 
 
+def _same_route_slot(state: RunState, config, current):
+    """The last attempt was explicitly assigned to the same fixed Builder. No route can move."""
+    route = state["settings"]["roles"]["builder"]
+    return (
+        config.get("strong_origin") == "user_explicit"
+        and config.get("strong_model")
+        and config["strong_model"] == route.get("model")
+        and (route.get("model_pinned") or route.get("provider") not in (None, "openai"))
+        and not current.get("strong_unreachable")
+        and not colliding_checkers(state, route["model"])
+        and permission.allows(state["settings"], "builder", route["model"], route.get("reasoning_effort"))
+    )
+
+
 def _escalate(state: RunState, current, config, route):
     """Move the Builder to the strong model, or say why this run cannot: (action, checkers, stop reason)."""
     unreachable = current.get("strong_unreachable") or {}
@@ -706,7 +720,14 @@ def failure(state: RunState, evidence, reason, *, classification="execution"):
         # Another attempt on the route the lane has now; a pause or a deferred attempt stays as it is.
         action = current["action"] if current["action"] in ("pause", "defer") else "retry"
     checkers, stop_reason = {}, EXHAUSTED
-    if action == "escalate":
+    if action in ("escalate", "pause") and _same_route_slot(state, config, current):
+        if action == "escalate" and novelty == "new":
+            action = "retry"
+            reason += "; use the configured final attempt on the same fixed Builder route"
+        else:
+            action = "pause"
+            stop_reason = "Implementation remains blocked with no distinct stronger Builder route"
+    elif action == "escalate":
         action, checkers, stop_reason = _escalate(state, current, config, state["settings"]["roles"]["builder"])
     if novelty == "repeat" and action == "pause":
         stop_reason = stop_reason.rstrip(".") + "." + REPEATED  # two sentences, not one run-on
@@ -794,6 +815,8 @@ def execution_exhausted(state: RunState, evidence, *, changed_code_evidence=None
         return False
     limit = count + (0 if config["strong_model"] else 1)
     position = current.get("position", len(current["failures"]))
+    if _same_route_slot(state, config, current):
+        return novelty == "repeat" or position >= limit + 1
     next_pos = max(position + 1, limit + 1) if novelty == "repeat" else position + 1
     return next_pos > limit + 1
 

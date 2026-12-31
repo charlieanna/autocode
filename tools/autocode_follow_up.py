@@ -218,6 +218,8 @@ def accept(state: RunState, text: str, workspace, now: str, *, outer_context: st
             "previous": previous,
         }
     )
+    if (state.get("settings") or {}).get("review_only"):
+        source_log.prepare_review_revisions(state)
     task_input.assign(
         state,
         f"{say}\n\nThis follows up an earlier request in the same conversation"

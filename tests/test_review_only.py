@@ -691,6 +691,23 @@ class TaskKindGuardTests(unittest.TestCase):
 
 
 class RuleTests(unittest.TestCase):
+    def test_review_preserves_discovery_and_evidence_across_stages(self):
+        rule = " ".join(review_only.instruction({"settings": {"review_only": True}}).split())
+        for requirement in (
+            "each review_scope.truncated span",
+            "EACH linked issue",
+            "original example exactly",
+            "one exact case per run",
+            "actual counts from tool diagnostics",
+            "explicit tracked inputs",
+            "immediately before and after",
+            "consumers the tests miss",
+            "each agreed limitation",
+            "review_scope.description in order",
+            "EACH tool claim its own row",
+        ):
+            self.assertIn(requirement, rule)
+
     def test_every_stage_is_told_how_to_review_a_proposal_as_well_as_a_change(self):
         # Seen 2026-12-04 reviewing issue #4549, an architecture proposal: blocking meant "fixed before merge", and a
         # proposal has nothing to merge, so all nine findings were advisory and unranked. The plan listed the issue's

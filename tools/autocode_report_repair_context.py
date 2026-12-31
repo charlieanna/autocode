@@ -60,8 +60,7 @@ def requirements_sources(state: RunState, stage: str) -> dict:
         "previous_requirements": copy.deepcopy(previous),
         "requirements_correction_sources": requirement_retention.correction_sources(state, previous),
     }
-    if linked := source_log.linked_issue_records(state):
-        result["linked_issues"] = linked
+    source_log.add_linked_context(state, result, stage)
     return result
 
 
