@@ -406,6 +406,54 @@ class TaskAndHeadlineTests(unittest.TestCase):
         self.assertEqual("Builder finished", view["headline"])
         self.assertNotIn("working", [item["state"] for item in view["tasks"]["items"]])
 
+    def test_a_working_retry_after_a_provider_stall_says_where_it_is_stuck(self):
+        """2026-12-31 live run: two Requirements attempts timed out before the provider emitted a
+        first event and a third was running, while every client read "Requirements working ·
+        nothing needed from you" for fifteen minutes. The retry and its cause are in the headline
+        and line every client reads, and in `retry` for programs."""
+        stalled = {
+            "stage": "requirements_gather",
+            "finished_at": "2026-12-31T13:02:02+00:00",
+            "rejected": True,
+            "timed_out": True,
+            "stall_phase": "before_first_event",
+            "exit_code": -15,
+        }
+        saved = state(
+            active_stage={"stage": "requirements_gather"},
+            stages=[stalled, {**stalled, "finished_at": "2026-12-31T13:12:02+00:00"}],
+        )
+        view = project(saved, stage="Requirements")
+        self.assertEqual(
+            "Requirements working · retry 3 after the model provider has not started responding",
+            view["headline"],
+        )
+        self.assertTrue(view["line"].startswith(view["headline"] + " ·"))
+        self.assertEqual(
+            {
+                "failures": 2,
+                "attempt": 3,
+                "cause": "the model provider has not started responding",
+                "limit": 3,
+            },
+            view["retry"],
+        )
+        # A first attempt, and a retry after a settled non-failure, keep the plain headline.
+        self.assertEqual(
+            "Requirements working",
+            project(state(active_stage={"stage": "requirements_gather"}), stage="Requirements")["headline"],
+        )
+        recovered = state(
+            active_stage={"stage": "requirements_gather"},
+            stages=[
+                stalled,
+                {"stage": "requirements_gather", "finished_at": "2026-12-31T13:20:00+00:00", "exit_code": 0},
+            ],
+        )
+        plain = project(recovered, stage="Requirements")
+        self.assertEqual("Requirements working", plain["headline"])
+        self.assertIsNone(plain["retry"])
+
     def test_a_tester_writing_tests_before_the_builder_says_so(self):
         """2026-11-11 live run: "Tester working · 0 of 1 task done" while the Tester wrote the approved
         tests before any Builder ran read as a Tester checking finished work that never came."""
