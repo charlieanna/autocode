@@ -2028,10 +2028,14 @@ def schema_for(state: RunState, stage):
         and state.get("next_stage") == stage
     ):
         return plan_chat.message_context.schema(plan_chat.SCHEMA, plan_chat.pending(state))
-    return design_plan.report_schema(
+    schema = design_plan.report_schema(
         adaptive.report_schema(state, stage, SCHEMAS[stage], goals.PLANNING_BODY_SCHEMA),
         (state.get("settings") or {}).get("design_manifest"),
     )
+    if "contract" in schema["properties"] and review_only.evidence.required_cases(state):
+        schema = copy.deepcopy(schema)
+        schema["properties"]["contract"] = review_only.evidence.body_schema(schema["properties"]["contract"])
+    return schema
 
 
 def proxy_concerns(state: RunState, value):

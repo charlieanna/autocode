@@ -9,8 +9,11 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import autocode_builder_writes as builder_writes
 import autocode_chat_history as chat_history
+import autocode_report_check as report_check
 import autocode_review_only as review_only
 import autocode_run_modes as run_modes
 import autocode_run_view as run_view
@@ -739,6 +742,178 @@ class RuleTests(unittest.TestCase):
         self.assertEqual("", review_only.instruction({"settings": {}}))
 
 
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / review_only.REPORT
+        self.path.parent.mkdir()
+        self.groups = [
+            {"cases": ["original", "candidate"], "fields": ["header", "body", "trailer"]},
+            {"cases": ["empty", "compressed"], "fields": ["bytes", "offset", "decoded"]},
+            {"cases": ["worker", "cache off"], "fields": ["precondition", "outcome"]},
+        ]
+        self.state = {
+            "workspace": str(self.root),
+            "settings": {"review_only": True},
+            "goal_contract": {"body": {"acceptance_criteria": [{"id": "A", "review_evidence": self.groups}]}},
+        }
+        self.observed = {
+            "original": {"header": "v1", "body": "blue", "trailer": "end"},
+            "candidate": {"header": "v2", "body": "blue", "trailer": "end"},
+            "empty": {"bytes": 0, "offset": 0, "decoded": "no payload"},
+            "compressed": {"bytes": 42, "offset": 3, "decoded": "abc"},
+            "worker": {"precondition": "two competing writers", "outcome": "one committed"},
+            "cache off": {"precondition": "cache disabled", "outcome": "read from disk"},
+        }
+        self.report = dict(
+            verdict="approve",
+            checked=["Everything passed"],
+            findings=[],
+            unverified=[],
+            parts=[],
+            tests_run=["decode --all"],
+            remaining_work=[],
+            change_under_review="codec",
+            observations=self.observed,
+        )
+
+    def submit(self):
+        self.path.write_text(json.dumps(self.report))
+        return builder_writes.sent_back(self.state, {"changed_files": [review_only.REPORT]}, self.root)
+
+    def test_no_credit_for_a_summary_a_partial_trace_or_an_omitted_consumer(self):
+        for case, field in (("original", "trailer"), ("compressed", "offset")):
+            del self.observed[case][field]
+        del self.observed["worker"]
+        self.assertTrue(self.submit())
+        note = review_only.builder_note(self.state)
+        for label in ("original", "trailer", "compressed", "offset", "worker"):
+            self.assertIn(label, note)
+        spec = report_check.build_spec(stage="builder", workspace=self.root, schema={}, state=self.state)
+        errors = report_check.check_report("{}", spec=spec)
+        self.assertTrue(errors)
+        self.assertIn(errors[0], note)
+        self.assertIsNone(self.state["review_only"]["findings"])
+        self.assertEqual(self.report, json.loads(self.path.read_text()))
+
+    def test_explicit_missing_measurement_withholds_approval_and_keeps_blockers(self):
+        self.observed["empty"]["offset"] = {"unverified": 1}
+        self.assertTrue(self.submit(), "a dangling index cannot discharge a measurement")
+        self.report.update(unverified=["Decoder lacks offset instrumentation"], verdict="requirements_unverified")
+        self.assertFalse(self.submit())
+        self.assertNotIn("Correct the findings", review_only.builder_note(self.state))
+        self.report.update(findings=[{"severity": "blocking"}], verdict="request_changes")
+        self.assertFalse(self.submit())
+        self.report["verdict"] = "approve"
+        self.assertTrue(self.submit())
+
+    def test_completion_needs_the_exact_report_that_passed(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-qm", "base", "--allow-empty"], check=True)
+        self.assertFalse(self.submit())
+        self.assertTrue(review_only.ready(self.state, util.snapshot(self.root)))
+        self.state["goal_contract"]["hash"] = "different-plan"
+        self.assertFalse(review_only.ready(self.state, util.snapshot(self.root)))
+        self.assertFalse(self.submit())
+        del self.observed["cache off"]
+        self.path.write_text(json.dumps(self.report))
+        self.assertFalse(review_only.ready(self.state, util.snapshot(self.root)))
+        self.assertIn(review_only.REPORT, review_only.rejection(self.state, util.snapshot(self.root)))
+
+    def test_report_check_refuses_missing_sections_and_partial_or_ambiguous_values(self):
+        spec = report_check.build_spec(stage="builder", workspace=self.root, schema={}, state=self.state)
+        self.assertIn("findings.json", str(report_check.check_report("{}", spec=spec)))
+        self.path.write_text('{"observations":{}, "observations":{}}')
+        self.assertIn("Duplicate", str(report_check.check_report("{}", spec=spec)))
+        self.report.pop("observations")
+        self.report.pop("remaining_work")
+        self.report.pop("change_under_review")
+        self.assertTrue(self.submit())
+        for label in ("observations", "remaining_work", "change_under_review"):
+            self.assertIn(label, review_only.builder_note(self.state))
+        self.report.update(observations=self.observed, remaining_work=[], change_under_review="codec")
+        for bad in (" ", "PASS", None, True, [], {"unverified": True}, {"unverified": 0}):
+            with self.subTest(value=bad):
+                self.observed["empty"]["bytes"] = bad
+                self.path.write_text(json.dumps(self.report))
+                self.assertIn("bytes", str(report_check.check_report("{}", spec=spec)))
+        self.observed["empty"]["bytes"] = 0.0
+        self.assertFalse(self.submit())
+        self.assertEqual([], report_check.check_report("{}", spec=spec))
+
+    def test_truncated_source_needs_a_real_gap_even_with_a_blocking_finding(self):
+        self.groups.append({"cases": ["truncated:1"], "fields": ["gap"]})
+        self.report.update(verdict="request_changes", findings=[{"severity": "blocking"}], unverified=[" "])
+        self.observed["truncated:1"] = {"gap": "checked"}
+        self.assertTrue(self.submit())
+        self.observed["truncated:1"]["gap"] = {"unverified": 1}
+        self.assertTrue(self.submit())
+        self.report.update(unverified=["The last 55 characters of the issue are unavailable."])
+        self.assertFalse(self.submit())
+
+    def test_plan_checks_independent_source_and_consumer_coverage_before_approval(self):
+        import autocode_approval_view as approval
+        import autocode_chat_client as chat
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_plan_file as plan_file
+        import autocode_source_log as source_log
+        from goal_fixtures import body
+        from units import autoplanner
+
+        pull = {
+            "id": "pr:test:stream:3",
+            "text": "Pull request description:\n\n> Decode both formats\n> - Recheck the trailer",
+        }
+        issue = {"id": "issue:test:stream:9", "text": "Issue description:\n\n> Decode an empty stream."}
+        plan = body()
+        self.state.pop("goal_contract")
+        self.state.update(task="Review this change", answers={})
+        with patch.object(source_log, "review_issues", return_value=([pull, issue], "")):
+            with self.assertRaisesRegex(ValueError, "review_evidence"):
+                lifecycle.validate_body(self.state, plan)
+            packet = {}
+            source_log.add_linked_context(self.state, packet, "draft_plan")
+            cases = packet["review_scope"]["evidence_cases"]
+            self.assertIn(issue["id"], cases)
+            self.assertIn("description:2", cases)
+            self.assertIn("consumer:disabled", cases)
+            row = plan["acceptance_criteria"][0]
+            row["review_evidence"] = [{"cases": [key], "fields": fields} for key, fields in cases.items()]
+            schema = autoplanner.schema_for(self.state, "draft_plan")
+            criteria = schema["properties"]["contract"]["properties"]["acceptance_criteria"]
+            util.validate_schema([row], criteria)
+            lifecycle.validate_body(self.state, plan)
+            for shown in (
+                chat.render_plan(plan),
+                plan_file.review_markdown(plan),
+                "\n".join(approval.summary(plan, 1, [])),
+            ):
+                self.assertIn("consumer:disabled", shown)
+                self.assertIn("precondition", shown)
+            self.assertNotIn("review_evidence", str(autoplanner.schema_for({}, "draft_plan")))
+            fields = row["review_evidence"][-1]["fields"]
+            for malformed in (["outcome"], ["outcome", "outcome"], [" "]):
+                row["review_evidence"][-1]["fields"] = malformed
+                with self.assertRaisesRegex(ValueError, "fields"):
+                    lifecycle.validate_body(self.state, plan)
+            row["review_evidence"][-1]["fields"] = fields
+            row["review_evidence"].append(row["review_evidence"][0])
+            with self.assertRaisesRegex(ValueError, "unique"):
+                lifecycle.validate_body(self.state, plan)
+            row["review_evidence"].pop()
+            spec = report_check.build_spec(stage="draft_plan", workspace=self.root, schema={}, state=self.state)
+            row["review_evidence"] = [
+                group for group in row["review_evidence"] if group["cases"] != ["consumer:disabled"]
+            ]
+            with self.assertRaisesRegex(ValueError, "consumer:disabled"):
+                lifecycle.validate_body(self.state, plan)
+            errors = report_check.check_report(json.dumps({"contract": plan}), spec=spec)
+            self.assertIn("consumer:disabled", str(errors))
+
+
 class ResultTests(unittest.TestCase):
     def test_inconsistent_report_is_returned_to_builder_before_independent_checks(self):
         import autocode_builder_writes as builder_writes
@@ -818,7 +993,7 @@ class ResultTests(unittest.TestCase):
                 "findings": [],
             }
             path.write_text(json.dumps(report))
-            review_only.record_findings(state, root)
+            self.assertFalse(review_only.check_writes(state, {"changed_files": [review_only.REPORT]}, root))
             result = run_view.workflow_result(state)
             self.assertEqual("requirements_unverified", result["outcome"])
             self.assertEqual(util.file_hash(path), result["artifact_sha256"])

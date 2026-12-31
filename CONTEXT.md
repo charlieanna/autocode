@@ -31,6 +31,9 @@ the public interface.
   without moving refs, carry the author's claims, linked issues and source gaps through the
   review, and verify deferred work. A final attempt explicitly assigned to the same fixed
   Builder stays on that route within the existing allowance. See [review runs](docs/task-run.md#review-only-runs).
+- Owner request, 2026-12-31. For PR reviews, bind the cases and measurements to the approved
+  plan. The findings file must contain every planned observation or identify the specific
+  evidence gap. Check completeness before independent review and keep the checked file intact.
 - Keep this file concise and current. Change an existing rule only for a specific user instruction,
   confirmed decision or matching approved plan. Update the rule with the implementation and cite its
   source. Preserve existing project instructions and respect package and read-only boundaries.

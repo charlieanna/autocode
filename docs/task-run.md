@@ -3716,6 +3716,37 @@ The review compares recursive checks with explicit tracked files. Cached test de
 inside a private temporary directory are staged in scratch and independently verified.
 The review records individual commitments in `parts` and deferred work in `remaining_work`.
 
+For a single identified PR, `review_scope.evidence_cases` names the minimum cases and fields.
+They cover the numbered description blocks, linked issues, truncated spans and four ways to
+exercise affected consumers. Check a nondefault configuration, another execution context,
+the path with the feature disabled and the effects of the operation itself. A case that cannot
+apply needs a reason grounded in the source. The Planner adds the individual examples,
+output segments, intermediate values and measurements that the change requires. The Plan
+Reviewer checks the list for omissions against the original sources and diff.
+
+Each criterion lists its groups in `review_evidence`. For example, a group with
+`"cases": ["empty", "compressed"]` and `"fields": ["size", "offset"]` requires four values.
+The approval view shows these groups. The Builder records the actual values under
+`observations` in `review/findings.json`. A partial example follows.
+
+```json
+{
+  "observations": {
+    "empty": {"size": 0, "offset": 0},
+    "compressed": {"size": 42, "offset": {"unverified": 1}}
+  },
+  "unverified": ["The decoder did not expose the compressed offset."]
+}
+```
+
+References count from one. An explained gap withholds approval, and a confirmed blocker
+still takes precedence. A truncated span's `gap` must reference an explanation. A missing
+case or value goes back to the Builder with the other omissions in one bounded repair.
+`report-check` checks the draft plan and the Builder's file against the same requirements
+before submission. Completion requires the exact file admitted for this plan and turn.
+These checks establish coverage. The Tester still independently verifies the measurements.
+An older approved plan without groups keeps its original checks.
+
 A dropped Tester stream can use the existing single retry after completed tools only when the
 runner verifies the original read-only sandbox and verification copy again. The launch binding,
 unchanged source and index, stopped processes, and dropped-stream checks still apply. The runner

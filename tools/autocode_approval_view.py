@@ -186,6 +186,8 @@ def summary(
                     lines.append(f"    Replaces existing test: {entry.get('file')}::{entry.get('test')}")
             if row.get("verification_method"):
                 lines.append(f"    Checked by: {row['verification_method']}")
+            for group in row.get("review_evidence") or []:
+                lines.append(f"    Record {', '.join(group['fields'])} for each of {', '.join(group['cases'])}.")
             if row.get("human_review") is True:
                 lines.append("    Also needs your review of the result before the run can complete.")
         lines += ["What passing proves:"] + [

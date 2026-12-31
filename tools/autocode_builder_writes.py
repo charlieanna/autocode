@@ -32,9 +32,6 @@ def sent_back(state: RunState, record: dict, workspace) -> bool:
     Otherwise the attempt kept to its files, and a Review only run's findings are recorded for the chat's result."""
     if acceptance_tests.check_untouched(state, workspace):
         return True
-    if review_only.check_writes(state, record, workspace):
-        return True
-    if not review_only.enabled(state) and diff_review.check(state, record):
-        return True
-    review_only.record_findings(state, workspace)
-    return False
+    if review_only.enabled(state):
+        return review_only.check_writes(state, record, workspace)
+    return diff_review.check(state, record)

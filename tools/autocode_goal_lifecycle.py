@@ -223,6 +223,9 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
     contract's at approval): the user's own edit is not held to the Go test names read from their brief."""
     legacy = allow_legacy and not any(key in body for key in BRIEF_FIELDS)
     schema = PLANNING_BODY_SCHEMA if "initial_task" in body else LEGACY_BODY_SCHEMA if legacy else BODY_SCHEMA
+    cases = review_only.evidence.required_cases(state)
+    if cases:
+        schema = review_only.evidence.body_schema(schema)
     s.validate_schema(body, design_plan.body_schema(schema, (state.get("settings") or {}).get("design_manifest")))
     component_plan.validate(
         state.get("task", ""), (state.get("settings") or {}).get("regression", {}).get("test_root"), body
@@ -362,6 +365,8 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
     if any(row["basis"] != "delegated" for row in body["delegated_decisions"]):
         raise ValueError("Delegation must be explicitly recorded by the user")
     if ready or not questions:
+        if cases and (problems := review_only.evidence.plan_problems(criteria, cases)):
+            raise ValueError(" ".join(problems))
         if not criteria or any(
             not row["criterion"].strip() or not row["verification_method"].strip() for row in criteria
         ):

@@ -172,6 +172,8 @@ def build_spec(
     }
     if state is None or _conversation_schema(schema):
         return spec
+    if stage == "builder" and review_only.enabled(state) and (cases := review_only.evidence.expected(state)):
+        spec["review_evidence"] = cases
     if stage in acceptance_test_repair.ALL_STAGES:
         spec["covered_acceptance_cases"] = sorted(acceptance_tests.covered(state))
     if stage in claim_evidence.CLAIM_STAGES:
@@ -233,6 +235,8 @@ def build_spec(
         spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
         spec["workflow_kind"] = (state.get("workflow") or {}).get("kind")
         spec["review_only"] = review_only.enabled(state)
+        if cases := review_only.evidence.required_cases(state):
+            spec["review_cases"] = cases
         spec["workflow_mode"] = ((state.get("settings") or {}).get("workflow") or {}).get("mode")
         # Shared decidable planning admission checks projected before submit (#4308).
         spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
@@ -403,6 +407,8 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
         ):
             errors.append("Plan acceptance_criteria must contain criterion objects after reference expansion")
             return
+        if spec.get("review_cases") and not contract.get("open_blocking_questions"):
+            errors.extend(review_only.evidence.plan_problems(criteria or [], spec["review_cases"]))
         if records:
             source_trace.resolve_sentence_ids(contract, records)
             try:
@@ -888,6 +894,10 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     errors += criteria_wording.task_requirement_problems(stage, data, spec.get("run_requirements"))
     if stage == "requirements_gather":
         _check_requirements_gather(data, spec, errors)
+    elif stage == "builder" and spec.get("review_evidence"):
+        _, problem = review_only.inspect_report(workspace / review_only.REPORT, spec["review_evidence"])
+        if problem:
+            errors.append(problem)
     elif stage in _PLANNING_STAGES:
         _check_planning(stage, data, spec, errors)
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":

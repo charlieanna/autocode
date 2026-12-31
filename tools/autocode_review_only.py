@@ -26,7 +26,8 @@ follow-up turn in the same chat is review-only too. "Fix them" belongs in a new 
 State key written here: ``review_only`` = {"start": the saved workspace's Git commit, "start_turn": the turn index
 that captured it, "start_stage": the index of the stage it was taken before, "fixed": whether a Builder launch
 fixed it for the turn, "builder_edits": [{"turn", "contract_hash", "paths", "resolved"?}], "findings": the latest
-Builder's summary of ``REPORT`` or None, "findings_turn": the turn index that recorded it}. Read here, by
+Builder's summary of ``REPORT`` or None, "findings_turn" and "findings_contract": the turn and plan
+that admitted it}. Read here, by
 autocode_chat_history and by the completion gate. Imports only lower-level modules.
 """
 
@@ -44,17 +45,21 @@ if TYPE_CHECKING:
 try:
     from . import autocode_code_checkpoints as code_checkpoints
     from . import autocode_prompts as prompts
+    from . import autocode_review_evidence as evidence
     from . import autocode_source_snapshot as source_snapshot
     from . import autocode_stray_writes as stray_writes
     from . import autocode_util as util
     from .autocode_change_report import UNVERIFIED
+    from .autocode_draft_examples import unique_object
 except ImportError:
     import autocode_code_checkpoints as code_checkpoints
     import autocode_prompts as prompts
+    import autocode_review_evidence as evidence
     import autocode_source_snapshot as source_snapshot
     import autocode_stray_writes as stray_writes
     import autocode_util as util
     from autocode_change_report import UNVERIFIED
+    from autocode_draft_examples import unique_object
 
 SETTING = "review_only"
 FLAG = "--review-only"
@@ -245,30 +250,8 @@ def check_writes(state: RunState, record: dict, workspace) -> bool:
     if not stray:
         for row in entry.get("builder_edits") or []:
             row["resolved"] = True  # a clean attempt: the Builder's prompt stops naming the old edit
-        try:
-            report = json.loads((Path(workspace) / REPORT).read_bytes())
-        except (OSError, ValueError):
-            return False  # the Tester's existing report criterion covers an absent or unreadable report
-        problem = ""
-        if (
-            not isinstance(report, dict)
-            or not isinstance(report.get("verdict"), str)
-            or report["verdict"] not in VERDICTS
-            or not isinstance(report.get("findings", []), list)
-            or not isinstance(report.get("unverified", []), list)
-        ):
-            problem = "The verdict, findings and unverified requirements must use the report's documented shape."
-        else:
-            blocking = any(
-                row.get("severity") == "blocking" for row in report.get("findings") or [] if isinstance(row, dict)
-            )
-            gaps = report.get("unverified") or []
-            expected = "request_changes" if blocking else UNVERIFIED if gaps else report["verdict"]
-            if report["verdict"] != expected:
-                problem = f"The findings and unverified requirements require verdict {expected}."
-        if not problem and report["verdict"] == UNVERIFIED and not gaps:
-            problem = "List each unverified requirement and its missing evidence in unverified."
-        elif not problem and report["verdict"] == "approve":
+        found, problem = inspect_report(Path(workspace) / REPORT, evidence.expected(state))
+        if not problem and found and found["verdict"] == "approve":
             try:
                 from . import autocode_source_log as source_log
             except ImportError:
@@ -289,6 +272,9 @@ def check_writes(state: RunState, record: dict, workspace) -> bool:
             repairs.append({"turn": _turn(state), "problem": problem})
             state["next_stage"] = "builder"
             return True
+        entry["findings"] = found
+        entry["findings_turn"] = _turn(state)
+        entry["findings_contract"] = (state.get("goal_contract") or {}).get("hash")
         for row in repairs:
             row["resolved"] = True
         return False
@@ -321,22 +307,21 @@ def check_writes(state: RunState, record: dict, workspace) -> bool:
     )
 
 
-def record_findings(state: RunState, workspace) -> None:
-    """Save the summary of REPORT as the Builder left it, for the chat's result; None when it is unreadable."""
-    if not enabled(state):
-        return
-    entry = state.setdefault("review_only", {"builder_edits": [], "findings": None})
-    entry["findings"] = summary(Path(workspace) / REPORT)
-    entry["findings_turn"] = _turn(state)
-
-
 def summary(path: Path) -> dict | None:
     """The verdict and findings of a findings file, bounded, or None when it is missing or not the shape."""
+    return inspect_report(path, {})[0]
+
+
+def inspect_report(path: Path, cases: dict) -> tuple[dict | None, str]:
+    """Preflight and admission check the same bytes used for the recorded summary and digest."""
     try:
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError("expected a regular file")
         raw = path.read_bytes()
-        report = json.loads(raw)
-    except (OSError, ValueError):
-        return None
+        report = json.loads(raw, object_pairs_hook=unique_object)
+    except (OSError, ValueError) as error:
+        # Without an observation contract the Tester's existing report criterion handles absence.
+        return None, f"Cannot read {REPORT}: {error}" if cases else ""
     if (
         not isinstance(report, dict)
         or not isinstance(report.get("verdict"), str)
@@ -344,7 +329,7 @@ def summary(path: Path) -> dict | None:
         or not isinstance(report.get("findings", []), list)
         or not isinstance(report.get("unverified", []), list)
     ):
-        return None
+        return None, "The verdict, findings and unverified requirements must use the report's documented shape."
     rows = [row for row in report.get("findings") or [] if isinstance(row, dict)]
 
     def shown(row: dict) -> dict:
@@ -370,6 +355,11 @@ def summary(path: Path) -> dict | None:
         verdict = "request_changes"
     elif report.get("unverified"):
         verdict = UNVERIFIED
+    problems = evidence.report_problems(report, cases) if cases else []
+    if report["verdict"] != verdict:
+        problems.append(f"The findings and unverified requirements require verdict {verdict}.")
+    elif verdict == UNVERIFIED and not report.get("unverified"):
+        problems.append("List each unverified requirement and its missing evidence in unverified.")
     return {
         "verdict": verdict,
         "details": details,
@@ -378,7 +368,7 @@ def summary(path: Path) -> dict | None:
         "blocking": [shown(row) for row in blocking[:SHOWN_FINDINGS]],
         "blocking_count": len(blocking),
         "advisory_count": sum(1 for row in rows if row.get("severity") == "advisory"),
-    }
+    }, " ".join(problems)
 
 
 def current_findings(state: RunState) -> dict | None:
@@ -417,8 +407,8 @@ def response(state: RunState) -> str | None:
 
 
 def ready(state: RunState, current) -> bool:
-    """Whether the turn changed nothing outside WRITES: True on any other run, or when the start is unknown."""
-    return not changed_outside(state, current)
+    """The checked report is still current and nothing outside the review changed."""
+    return not rejection(state, current)
 
 
 def changed_outside(state: RunState, current) -> list[str]:
@@ -450,7 +440,18 @@ def changed_outside(state: RunState, current) -> list[str]:
 
 
 def rejection(state: RunState, current) -> str:
-    """Why completion was refused for a write outside WRITES, or "" when nothing outside it changed."""
+    """Require the very report admitted for this turn, even on a completion retry."""
+    if enabled(state) and evidence.expected(state):
+        entry = state.get("review_only") or {}
+        digest = (entry.get("findings") or {}).get("artifact_sha256")
+        files = (current or {}).get("files") or {}
+        if (
+            not digest
+            or entry.get("findings_turn") != _turn(state)
+            or entry.get("findings_contract") != (state.get("goal_contract") or {}).get("hash")
+            or files.get(REPORT) != digest
+        ):
+            return f"Completion rejected: {REPORT} is missing or differs from the checked report. Request REWORK."
     changed = changed_outside(state, current)
     if not changed:
         return ""
