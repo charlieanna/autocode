@@ -76,9 +76,15 @@ The Tester compares each named case and actual precondition with the report.
   command, exit and observed result on head and on base with only the relevant tests overlaid.
   Also run the unmodified suites on base and head. Attribute every failure. Locate the project's
   declared harness and available local dependency caches before concluding a test cannot run.
-- Recheck each tool and compatibility claim with the installed version. A silent success can process
-  zero files because scratch is ignored. Confirm input paths and actual counts from tool diagnostics.
-  Also run with the explicit tracked inputs when traversal skips files. Report both results and gaps.
+  The Tester runs independently with a private temporary directory. When a harness needs a cache
+  from another stage, prepare a scratch copy of the pinned dependency from the local cache before
+  handoff. Record its identity and how to point the harness at it in the isolated checks. The Tester
+  verifies the dependency and reruns the commands directly, without pipes or output filters.
+- Make a separate criterion for tool coverage. For every tool claim, compare the actual inputs to
+  the tracked inputs at the recorded revision. Scratch is under an ignored directory. Confirm input
+  paths and actual counts from tool diagnostics or a negative control. Even a successful exit can
+  mean zero files. Run file checks with explicit tracked inputs as well as the original command.
+  Require both counts, results and versions in checked. Withhold credit for unexplained skips.
 - For each changed calculation trace actual inputs, intermediate values, units, offsets and selected
   result at runtime for EACH new case. Compare with the independently observed output. For state
   changes measure immediately before and after the operation, including derived sizes.

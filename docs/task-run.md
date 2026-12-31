@@ -3712,7 +3712,14 @@ command with wider context for finding existing tests next to new ones.
 The plan identifies relevant existing cases by name. The review checks each on both revisions
 and measures the conditions each consumer check depends on. A command can exit successfully while skipping
 an ignored scratch directory. The reviewer checks the processed files before crediting the result.
+The review compares recursive checks with explicit tracked files. Cached test dependencies needed
+inside a private temporary directory are staged in scratch and independently verified.
 The review records individual commitments in `parts` and deferred work in `remaining_work`.
+
+A dropped Tester stream can use the existing single retry after completed tools only when the
+runner verifies the original read-only sandbox and verification copy again. The launch binding,
+unchanged source and index, stopped processes, and dropped-stream checks still apply. The runner
+retains charges and the failed attempt. No partial answer earns credit.
 
 When a fixed Builder route and its explicitly selected final attempt use the same model, a new
 failure can use that last attempt on the saved route. Repeating the same failed experiment cannot.

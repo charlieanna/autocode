@@ -44,6 +44,7 @@ try:
     from . import autocode_process as processes
     from . import autocode_provider_exit as provider_exit
     from . import autocode_source_scope as source_scope
+    from . import autocode_tool_containment as containment
     from . import autocode_util as util
 except ImportError:
     import autocode_command_receipt as receipts
@@ -52,6 +53,7 @@ except ImportError:
     import autocode_process as processes
     import autocode_provider_exit as provider_exit
     import autocode_source_scope as source_scope
+    import autocode_tool_containment as containment
     import autocode_util as util
 
 MAX_ERROR_BYTES = 65536
@@ -59,8 +61,8 @@ NETWORK_CODES = frozenset({"ECONNRESET", "ETIMEDOUT", "EPIPE"})
 HTTP_CODES = frozenset({500, 502, 503, 504})
 MAX_NETWORK_RETRIES = 2  # consecutive recoveries in one command-provider chain (#1001)
 # Roles whose stages only read the workspace: Requirements, planning and plan review, completion review and
-# the Investigator. The Builder writes and the Tester runs commands, so an attempt of theirs that ran a tool
-# keeps its hold; one that ended before its first tool had no effect and is retried like any other.
+# the Investigator. A Tester needs proof of a read-only verification copy before its commands can
+# count as reads. The Builder and uncontained Tester keep their hold once a tool ran.
 READ_ONLY_ROLES = frozenset(
     {"requirements", "planner", "task_planner", "plan_reviewer", "completion", "stuck_investigator"}
 )
@@ -244,7 +246,7 @@ def _ended(line):
     return "provider_ended"
 
 
-def no_effect_stream(raw, *, read_only, clean_exit=False):
+def no_effect_stream(raw, *, read_only, clean_exit=False, allowed_tools=None):
     """The cause of a stream the provider ended before the stage had any effect, or None.
 
     One observation replaces a list of failure wordings: the stream holds only model text,
@@ -287,7 +289,9 @@ def no_effect_stream(raw, *, read_only, clean_exit=False):
         if row.get("type") not in _NO_EFFECT_ROWS:
             return None
         if row["type"] == "tool_use" and (
-            not read_only or (part.get("state") or {}).get("status") not in ("completed", "error")
+            not read_only
+            or (allowed_tools is not None and part.get("tool") not in allowed_tools)
+            or (part.get("state") or {}).get("status") not in ("completed", "error")
         ):
             return None
         if row["type"] == "step_finish":
@@ -369,6 +373,7 @@ def _binding(state: RunState, record, before, workspace):
             "engine": record.get("engine"),
             "effort": record.get("reasoning_effort"),
             "session": record.get("expected_session"),
+            **({"tool_containment": record["tool_containment"]} if record.get("tool_containment") else {}),
         }
     )
 
@@ -449,6 +454,18 @@ def recover(runtime, state: RunState, run_dir, workspace, error):
         return False
     # A provider that dropped a read-only stream without an error row exits 0 with no turn.
     clean_exit = getattr(error, "status", None) == "PAUSED_UNCERTAIN_STAGE" and record.get("exit_code") == 0
+    boundary = record.get("tool_containment") or {}
+    isolated = (
+        clean_exit
+        and record.get("role") == record.get("stage") == "tester"
+        and (record.get("provider_exit") or {}).get("signal") == "missing_turn_completed"
+        and isinstance(boundary, dict)
+        and boundary.get("allow_write") is False
+        and boundary.get("workspace") == str(workspace)
+        and boundary.get("tools") == ["bash"]
+        and bool(boundary.get("verification_copy"))
+    )
+    read_only = record.get("role") in READ_ONLY_ROLES or isolated
     if (
         (getattr(error, "status", None) != "PAUSED_PROVIDER_UNCERTAIN" and not clean_exit)
         or state.get("status") != "RUNNING"
@@ -463,7 +480,7 @@ def recover(runtime, state: RunState, run_dir, workspace, error):
             for key in ("pending_report_repair", "uncertain_artifacts", "pending_questions", "pause_requested")
         )
         or activity.get("active_tool_count")
-        or (activity.get("completed_tool_count") and record.get("role") not in READ_ONLY_ROLES)
+        or (activity.get("completed_tool_count") and not read_only)
     ):
         return False
     agent_request = state.get("agent_request") or {}
@@ -485,13 +502,14 @@ def recover(runtime, state: RunState, run_dir, workspace, error):
             for path in (output, output.with_suffix(".reported.json"), output.with_suffix(".response.txt"))
         ):
             return False
-        read_only = record.get("role") in READ_ONLY_ROLES
         raw = _read(record["events"], run_dir, PARTIAL_LIMIT)
         code = (
             not clean_exit
             and len(raw) <= MAX_ERROR_BYTES
             and (retryable_error(raw.decode("utf-8")) or provider_exit.pre_dispatch_retryable(raw.decode("utf-8")))
-        ) or no_effect_stream(raw, read_only=read_only, clean_exit=clean_exit)
+        ) or no_effect_stream(
+            raw, read_only=read_only, clean_exit=clean_exit, allowed_tools=boundary["tools"] if isolated else None
+        )
         if not code:
             return False
         before = json.loads(_read(record["before_ref"], run_dir, 8 * 1024 * 1024))
@@ -502,6 +520,11 @@ def recover(runtime, state: RunState, run_dir, workspace, error):
             or before != after
         ):
             return False
+        if isolated:
+            try:
+                containment.verify(boundary)
+            except RuntimeError:
+                return False
         metadata = record["supervision"]
         pin = hashlib.sha256(_read(metadata["receipt"], run_dir, receipts.MAX_RECEIPT_BYTES)).hexdigest()
         owned = {
