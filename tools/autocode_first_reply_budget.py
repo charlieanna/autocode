@@ -124,6 +124,12 @@ def handoff_spec(state: RunState, *, read_only_discussion: bool = False) -> dict
             "`findings` with literal `source_refs` (keeping `required_behaviors: []` and `acceptance_tests: []` "
             "when no file edits are requested)."
         )
+    elif (state.get("settings") or {}).get("review_only"):
+        tail = (
+            "Identify the review target, scope and deferrals from the task and recorded linked_issues. "
+            "Read the relevant project rules and source directly in a batch for source_refs. "
+            "Leave full diff inspection, individual test discovery and execution planning to draft_plan."
+        )
     else:
         tail = (
             "Spend them on the code the change touches (the target module, its callers and its tests) "

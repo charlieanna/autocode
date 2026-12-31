@@ -375,7 +375,7 @@ def add_linked_context(state: RunState, packet: dict, stage: str) -> None:
             # Keep each list item and trailing prose (including tool claims), outside the comment thread.
             pull = pulls[0]
             body = linked_issues.pr_description(pull["text"])
-            if pull.get("base_commit") and pull.get("head_commit"):
+            if stage != "requirements_gather" and pull.get("base_commit") and pull.get("head_commit"):
                 # Include surrounding code without inlining a potentially unbounded diff in every packet.
                 packet["review_context_diff"] = [
                     "git",

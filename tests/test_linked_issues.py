@@ -168,6 +168,11 @@ class LinkedIssueIntakeTests(unittest.TestCase):
             self.assertNotIn(existing, git(root, "diff", "-U3", base, head))
             pull = {"id": "pr:acme:widget:77", "base_commit": base, "head_commit": head, "text": "Round"}
             with patch.object(source_log, "review_issues", return_value=([pull], "")):
+                intake = report_repair_context.requirements_sources(
+                    {"settings": {"review_only": True}}, "requirements_gather"
+                )
+                self.assertNotIn("review_context_diff", intake)
+                self.assertIn("review_scope", intake)
                 for stage in ("draft_plan", "review_plan", "builder", "tester", "review_completion"):
                     packet = {}
                     source_log.add_linked_context({"settings": {"review_only": True}}, packet, stage)

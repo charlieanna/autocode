@@ -3704,8 +3704,11 @@ records the gap. Never infer the missing proposal from the checked-out branch.
 The review stages share `review_scope`, an index of the recorded description, linked issue headings
 and omitted spans. Each stage reads the original sources alongside that index. The plan and independent
 checks cover issue reproductions, individual regression cases, tool versions and actual inputs,
-affected consumers and documented limitations. With both revisions recorded, `review_context_diff`
-gives the stages a Git command with wider context for finding existing tests next to new ones.
+affected consumers and documented limitations. Requirements reads the review scope and relevant
+project files first. When its first reply reaches the exploration limit, the report repair receives
+the same list of files read that citation validation uses. A file listing alone cannot support a citation.
+With both revisions recorded, `review_context_diff` gives the Planner and subsequent stages a Git
+command with wider context for finding existing tests next to new ones.
 The plan identifies relevant existing cases by name. The review checks each on both revisions
 and measures the conditions each consumer check depends on. A command can exit successfully while skipping
 an ignored scratch directory. The reviewer checks the processed files before crediting the result.
