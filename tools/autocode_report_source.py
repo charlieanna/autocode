@@ -391,8 +391,11 @@ def repair_report_instruction(pending):
             "synthesized strictly from rejected_report.content (inspected_paths, inspected_commands, "
             "assistant_notes), original_executed_checks and source_texts. Ask concise open_questions "
             "if genuine product ambiguity remains; otherwise return a complete grounded handoff citing "
-            "only task, linked_issues and repository paths actually observed in inspected_paths or "
-            "original_executed_checks. Never invent uninspected files, symbols or command outputs.\n"
+            "task and linked_issues for intent. For repository citations in source_refs and ambiguity_audit "
+            "use only files in read_paths. inspected_paths includes mere mentions, including directory listings. "
+            "In ambiguity_audit, repo_convention cites read files, specified_in_source cites requirement or "
+            "source IDs and open_question cites only question IDs in this report. When review_only is true, "
+            "leave required_behaviors and acceptance_tests empty. Never invent reads or results.\n"
         )
     truncated = bool(
         (pending.get("original") or {}).get("truncated_output")

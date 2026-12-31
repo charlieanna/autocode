@@ -429,6 +429,31 @@ class PolicyTests(unittest.TestCase):
             policy.failure(state, "e1", "failure", classification="escalate")
         self.assertEqual(original, state)
 
+    def test_explicit_same_builder_uses_last_slot_for_new_work_without_switching(self):
+        for pin in ({"provider": "qoder"}, {"model_pinned": True}):
+            with self.subTest(pin=pin):
+                state = self.state()
+                route = state["settings"]["roles"]["builder"]
+                route.update(engine="opencode", model="vendor/model", **pin)
+                state["settings"]["builder_retry"].update(strong_origin="user_explicit", strong_model=route["model"])
+                original = copy.deepcopy(state["settings"])
+                self.assertEqual("retry", policy.failure(state, "e1", "citation"))
+                self.assertEqual("retry", policy.failure(state, "e2", "incorrect units"))
+                self.assertEqual("retry", policy.failure(state, "e2", "replay"))
+                self.assertEqual(original, state["settings"])
+                self.assertTrue(policy.execution_exhausted(state, "e3"))
+                self.assertEqual("pause", policy.failure(state, "e3", "still blocked"))
+                self.assertEqual(3, len(state["builder_retry_decisions"]))
+
+    def test_same_model_slot_does_not_repeat_a_failed_experiment(self):
+        state = self.state()
+        state["settings"]["roles"]["builder"].update(provider="qoder", model="vendor/model")
+        state["settings"]["builder_retry"].update(strong_origin="user_explicit", strong_model="vendor/model")
+        self.saw(state, failing=["run tests"])
+        self.assertEqual("retry", policy.failure(state, "e1", "test"))
+        self.assertTrue(policy.execution_exhausted(state, "e2"))
+        self.assertEqual("pause", policy.failure(state, "e2", "same test"))
+
     def test_pins_and_custom_providers_are_not_overridden(self):
         for engine in ("codex", "opencode"):
             for override in ({"model_pinned": True}, {"provider": "custom"}, {"provider": "claude"}):

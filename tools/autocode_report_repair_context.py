@@ -22,6 +22,7 @@ import re
 
 try:
     from . import autocode_changeset_context as changeset_context
+    from . import autocode_code_citations as code_citations
     from . import autocode_contract_revision as contract_revision
     from . import autocode_coordination_context as coordination_context
     from . import autocode_draft_failure_correction as failure_correction
@@ -35,6 +36,7 @@ try:
     from . import autocode_source_trace as source_trace
 except ImportError:
     import autocode_changeset_context as changeset_context
+    import autocode_code_citations as code_citations
     import autocode_contract_revision as contract_revision
     import autocode_coordination_context as coordination_context
     import autocode_draft_failure_correction as failure_correction
@@ -58,10 +60,11 @@ def requirements_sources(state: RunState, stage: str) -> dict:
     previous = ((state.get("requirements_handoff") or {}).get("report") or {}).get("requirements", [])
     result = {
         "previous_requirements": copy.deepcopy(previous),
+        "read_paths": sorted(code_citations.read_paths(state, stage)),
+        "review_only": bool((state.get("settings") or {}).get("review_only")),
         "requirements_correction_sources": requirement_retention.correction_sources(state, previous),
     }
-    if linked := source_log.linked_issue_records(state):
-        result["linked_issues"] = linked
+    source_log.add_linked_context(state, result, stage)
     return result
 
 

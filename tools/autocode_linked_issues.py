@@ -325,7 +325,7 @@ def resolve_review_refs(
     return f"{text[:end]} ({url}){text[end:]}"
 
 
-def _unquote_pr_description(pr_text: str) -> str:
+def pr_description(pr_text: str) -> str:
     """Extract the unquoted PR description body from a rendered PR brief or raw body string."""
     if not isinstance(pr_text, str) or not pr_text:
         return ""
@@ -349,7 +349,7 @@ def extract_pr_issue_links(
     exclude_numbers: set[int] | frozenset[int] = frozenset(),
 ) -> list[dict]:
     """Origin issue links referenced in a PR's description (1-hop ground-truth requirements for PR reviews)."""
-    body = _unquote_pr_description(pr_text)
+    body = pr_description(pr_text)
     if not body:
         return []
     expanded = _resolve_refs_in_text(body, host.lower(), port, owner, repo)

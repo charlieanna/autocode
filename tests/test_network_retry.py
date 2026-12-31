@@ -14,6 +14,7 @@ import autocode as runner
 import autocode_command_supervision as commands
 import autocode_network_retry as retry
 import autocode_source_scope as scope
+import autocode_tool_containment as containment
 import autocode_util as util
 from autocode_taskrun import TaskRun
 
@@ -717,6 +718,40 @@ class RecoveryAdmissionTests(unittest.TestCase):
         child.pop("network_retry_chain")
         retry.bind_attempt(self.state, child, scope.snapshot(self.workspace, self.state), self.workspace)
         self.assertEqual("dropped_stream", child["network_retry_chain"]["cause"])
+
+    def test_dropped_tester_requires_the_same_verified_read_only_copy(self):
+        self.record.update(
+            stage="tester",
+            provider_exit={"signal": "missing_turn_completed"},
+            tool_containment={
+                "workspace": str(self.workspace),
+                "allow_write": False,
+                "tools": ["bash"],
+                "verification_copy": "copy",
+                "verification_copy_sha256": "pinned",
+            },
+        )
+        self.state["next_stage"] = "tester"
+        self.dropped("tester")
+        self.assertFalse(self.recover())  # The stream names a tool outside the verified shell.
+        events = Path(self.record["events"])
+        events.chmod(0o600)
+        events.write_bytes(dropped_stream().replace(b'"read"', b'"bash"'))
+        events.chmod(0o400)
+        with patch.object(containment, "verify") as verify_copy:
+            boundary = self.record["tool_containment"]
+            for change in ({"allow_write": True}, {"verification_copy": None}, {"verification_copy_sha256": "changed"}):
+                with self.subTest(change=change), patch.dict(boundary, change):
+                    self.assertFalse(self.recover())
+            verify_copy.side_effect = RuntimeError("Verification copy changed")
+            self.assertFalse(self.recover())
+            verify_copy.reset_mock(side_effect=True)
+            self.assertTrue(self.recover())
+            verify_copy.assert_called_once_with(boundary)
+        archived = self.state["stages"][-1]
+        self.assertEqual("dropped_stream", archived["network_retry_chain"]["cause"])
+        self.assertTrue(archived["abandoned"])
+        self.assertEqual("tester", self.state["next_stage"])
 
     def test_a_dropped_stream_on_a_writer_a_changed_workspace_or_another_pause_keeps_its_hold(self):
         for role in ("builder", "tester"):

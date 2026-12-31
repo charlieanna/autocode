@@ -10,6 +10,7 @@ import autocode
 import autocode_first_reply_budget as first_reply_budget
 import autocode_interventions as interventions
 import autocode_recovery_dispatch as recovery_dispatch
+import autocode_report_repair_context as repair_context
 import autocode_report_repair_queue as report_repair_queue
 import autocode_report_source as report_source
 import autocode_requirements_handoff as requirements_handoff
@@ -228,6 +229,38 @@ class FirstReplyBudgetTests(unittest.TestCase):
             _write_stopped_attempt(root, run_dir, state)
             with self.assertRaisesRegex(autocode.support.Paused, "1-attempt allowance"):
                 stage_recovery.automatically_recover_first_reply_budget(state, run_dir, root, error)
+
+    def test_budget_finish_distinguishes_read_files_from_mentions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            _init_git_repo(root)
+            run_dir = root / ".autocode/runs/r1"
+            run_dir.mkdir(parents=True)
+            for name in ("tools/app.py", "src/lib.rs"):
+                path = root / name
+                path.parent.mkdir()
+                path.write_text("print(1)\n")
+            state = _base_state(root, run_dir)
+            state["settings"]["review_only"] = True
+            _write_stopped_attempt(root, run_dir, state)
+            events = Path(state["active_stage"]["events"])
+            # A listing mentions another real path. Only tools/app.py was read.
+            rows = [json.loads(line) for line in events.read_text().splitlines()]
+            rows[2]["part"].update(
+                tool="bash", state={"status": "completed", "input": {"command": "ls src"}, "output": "src/lib.rs"}
+            )
+            events.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+            error = autocode.support.Paused("PAUSED_PROVIDER_TIMEOUT", "budget reached")
+            self.assertEqual("timeout", recovery_dispatch.recover(autocode, state, run_dir, root, error))
+            pending = state["pending_report_repair"]
+            content = report_source.repair_report_source(pending["original"])["content"]
+            self.assertIn("src/lib.rs", content["inspected_paths"])
+            packet = repair_context.requirements_sources(state, "requirements_gather")
+            self.assertEqual(["tools/app.py"], packet["read_paths"])
+            self.assertTrue(packet["review_only"])
+            self.assertIn("read_paths", report_source.repair_report_instruction(pending))
+            self.assertIn("draft_plan", first_reply_budget.handoff_spec(state)["instruction"])
+            self.assertIn("linked_issues", first_reply_budget.handoff_spec(state)["instruction"])
 
     def test_partial_evidence_names_what_native_tools_looked_at(self):
         with tempfile.TemporaryDirectory() as directory:

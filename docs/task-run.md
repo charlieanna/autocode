@@ -3691,10 +3691,39 @@ its findings. It is the review job (`workflow` `review`, named by the run rather
 request) on the path every task takes (#3010): Requirements, the Planner, the Plan Reviewer, the
 person's approval of the displayed plan, the Builder, the Tester and the Completion Reviewer. No
 retired stage runs. Every stage reads one rule: the only deliverable is `review/findings.json` in a
-fixed shape (`verdict` `approve` or `request_changes`, `change_under_review`, and `findings` with `id`,
+fixed shape (`verdict` `approve`, `requirements_unverified` or `request_changes`, `change_under_review`, and `findings` with `id`,
 `severity` `blocking` or `advisory`, `file`, `lines`, `summary` and `evidence`), how to find the change
 under review (a pull request the request names, a branch, a commit range, a patch file or the
 uncommitted change), and that every blocking finding is confirmed by the Tester from its evidence.
+
+For an origin pull request, the runner reads the recorded base and head commits. At intake and on
+follow-up it fetches missing objects by exact ID from origin without moving refs, checking out files
+or overwriting `FETCH_HEAD`. If an object remains unavailable, the corresponding project snapshot
+records the gap. Never infer the missing proposal from the checked-out branch.
+
+The review stages share `review_scope`, an index of the recorded description, linked issue headings
+and omitted spans. Each stage reads the original sources alongside that index. The plan and independent
+checks cover issue reproductions, individual regression cases, tool versions and actual inputs,
+affected consumers and documented limitations. Requirements reads the review scope and relevant
+project files first. When its first reply reaches the exploration limit, the report repair receives
+the same list of files read that citation validation uses. A file listing alone cannot support a citation.
+With both revisions recorded, `review_context_diff` gives the Planner and subsequent stages a Git
+command with wider context for finding existing tests next to new ones.
+The plan identifies relevant existing cases by name. The review checks each on both revisions
+and measures the conditions each consumer check depends on. A command can exit successfully while skipping
+an ignored scratch directory. The reviewer checks the processed files before crediting the result.
+The review compares recursive checks with explicit tracked files. Cached test dependencies needed
+inside a private temporary directory are staged in scratch and independently verified.
+The review records individual commitments in `parts` and deferred work in `remaining_work`.
+
+A dropped Tester stream can use the existing single retry after completed tools only when the
+runner verifies the original read-only sandbox and verification copy again. The launch binding,
+unchanged source and index, stopped processes, and dropped-stream checks still apply. The runner
+retains charges and the failed attempt. No partial answer earns credit.
+
+When a fixed Builder route and its explicitly selected final attempt use the same model, a new
+failure can use that last attempt on the saved route. Repeating the same failed experiment cannot.
+This keeps the existing attempt limit, independent verification and account restrictions.
 
 The rule also covers a proposal (2026-12-04): an issue, a design document or a plan that says what to
 build is judged by what it commits to against the repository as it is now; comments on it are context, so

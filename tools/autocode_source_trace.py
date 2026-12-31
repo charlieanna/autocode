@@ -290,6 +290,14 @@ def _normalize_entries(value, label, records):
             raise ValueError(f"source_trace {label} cites {entry.get('source_id')} without quoting it verbatim")
         if not str(entry.get("reason", "")).strip():
             raise ValueError(f"source_trace {label} entry for {entry['source_id']} needs a reason")
+        # A linked source has no mandatory sentence coverage. A verified fragment there cannot
+        # excuse any sentence. Discard that empty exclusion before sealing and on provenance replay.
+        if (
+            label == "out_of_scope"
+            and not _coverage_scoped([source])
+            and not any(_covered(sentence, [quote]) for sentence in cues.sentences(source["text"]))
+        ):
+            continue
         key = (entry["source_id"], quote)
         if key in seen:
             continue

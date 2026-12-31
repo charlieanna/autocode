@@ -108,6 +108,109 @@ class ExtractLinksTests(unittest.TestCase):
 
 
 class LinkedIssueIntakeTests(unittest.TestCase):
+    def test_review_fetches_only_missing_pinned_objects_without_moving_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream, clone = root / "upstream", root / "clone"
+            upstream.mkdir()
+            _init_origin_repo(upstream, "https://github.com/acme/widget.git")
+            git = linked_issues.util.git
+            git(root, "clone", "-q", str(upstream), str(clone))
+            before = git(clone, "show-ref")
+            base = git(clone, "rev-parse", "HEAD")
+            (upstream / "CONTEXT.md").write_text("Proposed rules")
+            git(upstream, "add", "CONTEXT.md")
+            git(upstream, "commit", "-qm", "proposed")
+            head = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "commit", "-qm", "later", "--allow-empty")
+            (clone / "dirty").write_text("local")
+            self.assertEqual("", git(clone, "cat-file", "-t", head, check=False))
+            pull = {"id": "pr:acme:widget:77", "base_commit": base, "head_commit": head}
+            with patch.object(source_log, "review_issues", return_value=([pull], "")):
+                source_log.prepare_review_revisions({"workspace": str(clone)})
+                self.assertEqual("Proposed rules", git(clone, "show", head + ":CONTEXT.md"))
+                self.assertEqual(before, git(clone, "show-ref"))
+                self.assertFalse((clone / ".git/FETCH_HEAD").exists())
+                self.assertEqual("?? dirty", git(clone, "status", "--short"))
+                with patch.object(linked_issues.util, "git", wraps=git) as calls:
+                    source_log.prepare_review_revisions({"workspace": str(clone)})
+                    self.assertFalse(any("fetch" in call.args for call in calls.call_args_list))
+
+    def test_ambiguous_review_never_fetches_and_missing_objects_never_use_head(self):
+        rows = [{"id": "pr:acme:widget:1", "base_commit": "a" * 40, "head_commit": "b" * 40}]
+        with (
+            patch.object(source_log, "review_issues", return_value=(rows, "ambiguous")) as sources,
+            patch.object(linked_issues.util, "git", return_value="") as git,
+        ):
+            source_log.prepare_review_revisions({"workspace": "."})
+            git.assert_not_called()
+            sources.return_value = (rows, "")
+            git.side_effect = ["", ValueError("offline"), "commit"]
+            source_log.prepare_review_revisions({"workspace": "."})
+            self.assertEqual(["cat-file", "fetch", "cat-file"], [call.args[1] for call in git.call_args_list])
+            self.assertEqual(("origin", "a" * 40), git.call_args_list[1].args[-2:])
+
+    def test_review_diff_shows_the_existing_case_next_to_a_new_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _init_origin_repo(root, "https://github.com/acme/widget.git")
+            git = linked_issues.util.git
+            cases = root / "spec.rb"
+            existing = '  it "keeps precision" do'
+            cases.write_text("describe 'numbers' do\n" + existing + "\n" + "    check\n" * 16 + "  end\nend\n")
+            git(root, "add", "spec.rb")
+            git(root, "commit", "-qm", "base")
+            base = git(root, "rev-parse", "HEAD")
+            cases.write_text(cases.read_text().removesuffix("end\n") + "  it 'rounds' do\n  end\nend\n")
+            git(root, "commit", "-qam", "proposal")
+            head = git(root, "rev-parse", "HEAD")
+            git(root, "checkout", "-q", base)
+            self.assertNotIn(existing, git(root, "diff", "-U3", base, head))
+            pull = {"id": "pr:acme:widget:77", "base_commit": base, "head_commit": head, "text": "Round"}
+            with patch.object(source_log, "review_issues", return_value=([pull], "")):
+                intake = report_repair_context.requirements_sources(
+                    {"settings": {"review_only": True}}, "requirements_gather"
+                )
+                self.assertNotIn("review_context_diff", intake)
+                self.assertIn("review_scope", intake)
+                for stage in ("draft_plan", "review_plan", "builder", "tester", "review_completion"):
+                    packet = {}
+                    source_log.add_linked_context({"settings": {"review_only": True}}, packet, stage)
+                    command = packet["review_context_diff"]
+                    self.assertEqual("git", command[0])
+                    diff = git(root, *command[1:])
+                    self.assertIn(existing, diff)
+                    self.assertIn("+  it 'rounds'", diff)
+
+    def test_review_passes_one_source_inventory_to_every_stage(self):
+        state = {"settings": {"review_only": True}}
+        pr = {
+            "id": "pr:acme:widget:77",
+            "text": "Resolve GitHub pull request acme/widget#77\n\nPull request description:\n\n> Fixes #42\n> - No trailing bytes\n> - Empty inputs\n>\n> `run unit` and `lint src` pass.\n\nReviews (1):\n\n> [... 17 more characters not shown]",
+        }
+        issue = {
+            "id": "issue:acme:widget:42",
+            "text": "Issue description:\n\n> ## Reproduction\n> Sample\n> ## Expected\n> Keeps zero bytes.",
+        }
+        with patch.object(source_log, "review_issues", return_value=([pr, issue], "")):
+            for stage in ("requirements_gather", "draft_plan", "review_plan", "builder", "tester", "review_completion"):
+                packet = {}
+                source_log.add_linked_context(state, packet, stage)
+                self.assertNotIn("review_context_diff", packet)
+                scope = packet["review_scope"]
+                self.assertEqual(
+                    ["Fixes #42", "- No trailing bytes", "- Empty inputs", "`run unit` and `lint src` pass."],
+                    scope["description"],
+                )
+                self.assertEqual(["## Reproduction", "## Expected"], scope["issues"][issue["id"]])
+                self.assertEqual([{"source": pr["id"], "omitted_characters": 17}], scope["truncated"])
+                self.assertNotIn("Reviews (1)", str(scope))
+            repair = report_repair_context.requirements_sources(state, "requirements_gather")
+            self.assertEqual(scope, repair["review_scope"])
+            packet = {}
+            source_log.add_linked_context({}, packet, "builder")
+            self.assertNotIn("review_scope", packet)
+
     def test_origin_issue_and_pr_fetched_grounded_and_citable(self):
         server, handler = _serve_github(
             {
