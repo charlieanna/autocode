@@ -83,6 +83,36 @@ class ResolverHumanTests(unittest.TestCase):
             self.assertEqual(refreshed, human.current(self.state))
         with patch.object(human, "_binding", return_value={**fresh, "settings": "changed"}):
             self.assertIsNone(human.refresh_stranded(self.state), "another change is not refreshed")
+        with patch.object(human, "_binding", return_value=fresh), patch.object(human, "current", return_value=None):
+            self.assertIsNone(human.refresh_stranded(self.state), "nothing to refresh without an update")
+        paused = {**copy.deepcopy(self.state), "status": "PAUSED_INVALID_OUTPUT"}
+        with patch.object(human, "_binding", return_value={**fresh, "runtime_sources": "again"}):
+            self.assertIsNone(human.refresh_stranded(paused), "only at the request's own pause")
+
+    def test_a_limit_request_stranded_by_an_update_is_refreshed_but_old_machinery_is_not(self):
+        """A limit's request-only ask has no questions of its own; an old machinery publication is
+        evidence and never reissued (AGENTS.md, what a person is asked)."""
+        self.state["status"] = "PAUSED_COST_LIMIT"
+        self.assertTrue(
+            runtime.record_operational_exhaustion(
+                SimpleNamespace(), self.state, self.state["run_dir"], support.Paused("PAUSED_COST_LIMIT", "cap")
+            )
+        )
+        self.assertEqual("escalate", human.evaluate(self.state))
+        published = human.current(self.state)
+        self.assertEqual([], human.pending_issued(self.state)["identity"]["proposal"]["questions"])
+        fresh = {**human._binding(self.state), "runtime_sources": "updated-autocode"}
+        with patch.object(human, "_binding", return_value=fresh):
+            self.assertIsNone(human.current(self.state))
+            refreshed = human.refresh_stranded(self.state)
+            self.assertEqual(refreshed, human.current(self.state))
+        self.assertEqual(published["request"], refreshed["request"])
+        self.state.pop(human.PUBLIC)
+        self.publish_operational()
+        before = copy.deepcopy(self.state)
+        with patch.object(human, "_binding", return_value={**human._binding(self.state), "runtime_sources": "new"}):
+            self.assertIsNone(human.refresh_stranded(self.state))
+        self.assertEqual(before, self.state)
 
     def test_assigned_scope_refresh_does_not_rebind_other_changes_or_gates(self):
         self.question["id"] = "workspace-scope-current"

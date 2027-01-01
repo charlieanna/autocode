@@ -72,6 +72,10 @@ class QuotaRouteCliTests(unittest.TestCase):
         refreshed = self.view()
         self.assertEqual(("WAITING_FOR_USER", "answer"), (refreshed["status"], refreshed["needs"]["kind"]))
         self.assertEqual(["route-tester"], [question["id"] for question in refreshed["needs"]["questions"]])
+        result = self.launch([*self.args, "--answer", "route-tester=" + OTHER_MODEL], 0)
+        self.assertIn("Saved; no agent launched", result.stdout)
+        _, answered = self.saved()
+        self.assertEqual(OTHER_MODEL, answered["settings"]["roles"]["tester"]["model"])
 
     def test_quota_stop_asks_for_a_model_and_continues_on_the_named_one(self):
         paused = self.quota_stop()
