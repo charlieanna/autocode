@@ -1014,12 +1014,18 @@ def restage_pending(state: RunState):
     return True
 
 
-def refresh_assigned_scope(state: RunState):
-    """Reissue an authentic scope-only receipt stranded solely by a runtime repair.
+def refresh_stranded(state: RunState, *, scope_question: bool = False):
+    """Reissue an authentic published request stranded solely by a runtime repair.
 
-    The caller still validates the exact core-owned repository assignment. No
-    source, contract, settings, accounting or other frontier change is accepted.
-    Publication grants no answer, plan approval or execution authority.
+    A request is bound to AutoCode's own code (``runtime_sources``), so updating AutoCode expires every
+    question it left waiting; a refresh that reissued only workspace-scope questions left a provider's
+    budget question expired for good, and the view offered a refresh that changed nothing (2026-12-31).
+    No source, contract, settings, accounting or other frontier change is accepted, nor a request the
+    disposition retires (an old machinery question is evidence, never reissued). Publication grants
+    no answer, plan approval or execution authority. With ``scope_question`` only a core-assigned
+    workspace-scope question qualifies, as before, also from the refused action's PAUSED_INVALID_OUTPUT;
+    its caller still validates the exact repository assignment. Otherwise the request (a question or
+    a limit's request-only ask) is reissued only at its own pause and only after AutoCode's code changed.
     """
     live = current(state)
     if live:
@@ -1030,16 +1036,22 @@ def refresh_assigned_scope(state: RunState):
     identity = entry["identity"]
     proposal = identity.get("proposal") or {}
     questions = proposal.get("questions") or []
-    if (
-        proposal.get("scope") not in ("clarification", "intake")
-        or not questions
-        or any(not str(row.get("id", "")).startswith("workspace-scope-") for row in questions)
-        or state.get("status") not in (proposal.get("status"), "PAUSED_INVALID_OUTPUT")
-    ):
-        return None
-    binding = _binding(state)
     previous = identity.get("binding") or {}
-    if (
+    if scope_question:
+        if (
+            not questions
+            or proposal.get("scope") not in ("clarification", "intake")
+            or any(not str(row.get("id", "")).startswith("workspace-scope-") for row in questions)
+            or state.get("status") not in (proposal.get("status"), "PAUSED_INVALID_OUTPUT")
+        ):
+            return None
+    elif state.get("status") != proposal.get("status") or disposition.refused(state, proposal):
+        return None
+    try:
+        binding = _binding(state)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None  # an unreadable frontier (an unsealed contract) refreshes nothing, as in current()
+    if (not scope_question and binding["runtime_sources"] == previous.get("runtime_sources")) or (
         {key: value for key, value in binding.items() if key != "runtime_sources"}
         != {key: value for key, value in previous.items() if key != "runtime_sources"}
         or any(binding["interruptions"].values())

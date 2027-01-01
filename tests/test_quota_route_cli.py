@@ -55,6 +55,28 @@ class QuotaRouteCliTests(unittest.TestCase):
         command = record.get("command") or []
         return command[command.index("--model") + 1] if "--model" in command else None
 
+    def test_an_update_to_autocode_leaves_the_quota_question_answerable(self):
+        """2026-12-31 live run: updating AutoCode expired a provider budget question; the view offered
+        only a refresh (--no-chat), which printed "AutoResolver retained the operational request" and
+        changed nothing, so every continue made no progress. The refresh reissues the same question."""
+        self.quota_stop()
+        updated = self.root / "updated-autocode"
+        shutil.copytree(Path(runner.__file__).resolve().parent, updated, ignore=shutil.ignore_patterns("__pycache__"))
+        with (updated / "autocode_roles.py").open("a") as module:
+            module.write("\n# an update to AutoCode\n")
+        self.entry = [self.entry[0], str(updated / "autocode.py")]
+        stale = self.view()
+        self.assertEqual(("RESOLVER_PENDING", "continue"), (stale["status"], stale["needs"]["kind"]))
+        result = self.launch([*self.args, "--no-chat"], 2)
+        self.assertNotIn("retained the operational request", result.stdout)
+        refreshed = self.view()
+        self.assertEqual(("WAITING_FOR_USER", "answer"), (refreshed["status"], refreshed["needs"]["kind"]))
+        self.assertEqual(["route-tester"], [question["id"] for question in refreshed["needs"]["questions"]])
+        result = self.launch([*self.args, "--answer", "route-tester=" + OTHER_MODEL], 0)
+        self.assertIn("Saved; no agent launched", result.stdout)
+        _, answered = self.saved()
+        self.assertEqual(OTHER_MODEL, answered["settings"]["roles"]["tester"]["model"])
+
     def test_quota_stop_asks_for_a_model_and_continues_on_the_named_one(self):
         paused = self.quota_stop()
         published = human.current(paused)

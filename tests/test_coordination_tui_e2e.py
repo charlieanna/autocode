@@ -538,7 +538,9 @@ class CoordinationTuiEndToEnd(unittest.TestCase):
             shutil.copytree(ROOT / "docs", broken_runtime / "docs")
             old_action = broken_runtime / "tools" / "autocode_action_scope.py"
             old_action.write_text(
-                old_action.read_text().replace("human.current(state) or human.refresh_assigned_scope(state)", "None")
+                old_action.read_text().replace(
+                    "human.current(state) or human.refresh_stranded(state, scope_question=True)", "None"
+                )
             )
             client.command = (sys.executable, str(broken_runtime / "tools" / "autocode.py"))
             member = next(row for row in summary["members"] if row["target"] == target)

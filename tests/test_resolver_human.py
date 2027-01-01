@@ -57,7 +57,7 @@ class ResolverHumanTests(unittest.TestCase):
         fresh_binding = {**original_binding, "runtime_sources": "repaired-runtime"}
         with patch.object(human, "_binding", return_value=fresh_binding):
             self.assertIsNone(human.current(self.state))
-            refreshed = human.refresh_assigned_scope(self.state)
+            refreshed = human.refresh_stranded(self.state, scope_question=True)
             self.assertEqual(old["questions"], refreshed["questions"])
             self.assertNotEqual(old["request_id"], refreshed["request_id"])
             self.assertEqual(refreshed, human.current(self.state))
@@ -65,6 +65,60 @@ class ResolverHumanTests(unittest.TestCase):
         self.assertEqual([], self.state["user_events"])
         self.assertEqual("draft", self.state["goal_contract"]["approval_status"])
         self.assertEqual("superseded", self.state["resolver"]["human_escalations"][old["request_id"]]["status"])
+
+    def test_any_request_stranded_only_by_an_update_to_autocode_is_refreshed(self):
+        """2026-12-31 live run: updating AutoCode expired a provider budget question, and the refresh the
+        view offered reissued only workspace-scope questions, so it changed nothing and the run could not
+        go on. Any authentic request whose only change is AutoCode's own code is reissued as it was."""
+        self.queue_question()
+        self.assertEqual("escalate", human.evaluate(self.state))
+        old = human.current(self.state)
+        fresh = {**human._binding(self.state), "runtime_sources": "updated-autocode"}
+        with patch.object(human, "_binding", return_value=fresh):
+            self.assertIsNone(human.current(self.state))
+            self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
+            refreshed = human.refresh_stranded(self.state)
+            self.assertEqual(old["questions"], refreshed["questions"])
+            self.assertNotEqual(old["request_id"], refreshed["request_id"])
+            self.assertEqual(refreshed, human.current(self.state))
+        with patch.object(human, "_binding", return_value={**fresh, "settings": "changed"}):
+            self.assertIsNone(human.refresh_stranded(self.state), "another change is not refreshed")
+        with patch.object(human, "_binding", return_value=fresh), patch.object(human, "current", return_value=None):
+            self.assertIsNone(human.refresh_stranded(self.state), "nothing to refresh without an update")
+        paused = {**copy.deepcopy(self.state), "status": "PAUSED_INVALID_OUTPUT"}
+        with patch.object(human, "_binding", return_value={**fresh, "runtime_sources": "again"}):
+            self.assertIsNone(human.refresh_stranded(paused), "only at the request's own pause")
+
+    def test_a_limit_request_stranded_by_an_update_is_refreshed_but_old_machinery_is_not(self):
+        """A limit's request-only ask has no questions of its own; an old machinery publication is
+        evidence and never reissued (AGENTS.md, what a person is asked)."""
+        self.state["status"] = "PAUSED_COST_LIMIT"
+        self.assertTrue(
+            runtime.record_operational_exhaustion(
+                SimpleNamespace(), self.state, self.state["run_dir"], support.Paused("PAUSED_COST_LIMIT", "cap")
+            )
+        )
+        self.assertEqual("escalate", human.evaluate(self.state))
+        published = human.current(self.state)
+        self.assertEqual([], human.pending_issued(self.state)["identity"]["proposal"]["questions"])
+        fresh = {**human._binding(self.state), "runtime_sources": "updated-autocode"}
+        with patch.object(human, "_binding", return_value=fresh):
+            self.assertIsNone(human.current(self.state))
+            refreshed = human.refresh_stranded(self.state)
+            self.assertEqual(refreshed, human.current(self.state))
+        self.assertEqual(published["request"], refreshed["request"])
+        with (
+            patch.object(human, "_binding", side_effect=ValueError("unsealed contract")),
+            patch.object(human, "current", return_value=None),
+        ):
+            self.assertIsNone(human.refresh_stranded(self.state), "an unreadable frontier refreshes nothing")
+        self.state.pop(human.PUBLIC)
+        self.publish_operational()
+        before = copy.deepcopy(self.state)
+        with patch.object(human, "_binding") as sampled:
+            self.assertIsNone(human.refresh_stranded(self.state))
+        sampled.assert_not_called()  # refused before the workspace is hashed
+        self.assertEqual(before, self.state)
 
     def test_assigned_scope_refresh_does_not_rebind_other_changes_or_gates(self):
         self.question["id"] = "workspace-scope-current"
@@ -79,7 +133,7 @@ class ResolverHumanTests(unittest.TestCase):
                 with patch.object(
                     human, "_binding", return_value={**binding, "runtime_sources": "new", field: "changed"}
                 ):
-                    self.assertIsNone(human.refresh_assigned_scope(self.state))
+                    self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
                 self.assertEqual(original, self.state)
         for change in ("question", "token", "consumed"):
             with self.subTest(change=change):
@@ -93,7 +147,7 @@ class ResolverHumanTests(unittest.TestCase):
                     self.state["resolver"]["human_escalations"][key]["status"] = "consumed"
                 before = copy.deepcopy(self.state)
                 with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}):
-                    self.assertIsNone(human.refresh_assigned_scope(self.state))
+                    self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
                 self.assertEqual(before, self.state)
 
     def test_assigned_scope_refresh_recovers_its_refused_action_pause(self):
@@ -104,7 +158,7 @@ class ResolverHumanTests(unittest.TestCase):
         binding = human._binding(self.state)
         self.state["status"] = "PAUSED_INVALID_OUTPUT"
         with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}):
-            self.assertIsNotNone(human.refresh_assigned_scope(self.state))
+            self.assertIsNotNone(human.refresh_stranded(self.state, scope_question=True))
             self.assertEqual("WAITING_FOR_USER", self.state["status"])
 
     def setUp(self):
