@@ -140,7 +140,9 @@ def main():
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--watch", action="store_true")
-    parser.add_argument("--interval", type=float, default=30)
+    # positive_finite_float, not float: the `< 1` check below lets nan through
+    # (every comparison is false) and inf would sleep forever between checks.
+    parser.add_argument("--interval", type=util.positive_finite_float, default=30)
     args = parser.parse_args()
     if args.interval < 1:
         parser.error("interval must be at least one second")

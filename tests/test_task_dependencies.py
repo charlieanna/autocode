@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -147,3 +148,31 @@ class DependencyFlowTests(unittest.TestCase):
         (self.root / "link").symlink_to("/tmp")
         with self.assertRaises(ValueError):
             contained(self.root, "link/file")
+
+
+class DependencyIntervalTests(unittest.TestCase):
+    def test_a_nonfinite_or_too_small_interval_is_a_usage_error(self):
+        # The worker's own check was `interval < 1`: nan passes every comparison
+        # and inf passes too, so --watch slept forever instead of rechecking.
+        with tempfile.TemporaryDirectory(prefix="dependency-interval-") as tmp:
+            root = Path(tmp)
+            for value in ("nan", "inf", "-inf", "0", "0.5"):
+                with self.subTest(interval=value):
+                    reply = subprocess.run(
+                        [
+                            sys.executable,
+                            str(HERE / "autocode_dependencies.py"),
+                            "--workspace",
+                            str(root),
+                            "--run-dir",
+                            str(root),
+                            "--watch",
+                            f"--interval={value}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(2, reply.returncode, reply.stderr)
+                    self.assertIn("interval", reply.stderr)
+            self.assertFalse((root / "dependency-driver.lock").exists())
