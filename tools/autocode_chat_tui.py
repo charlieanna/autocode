@@ -17,6 +17,7 @@ import contextlib
 import curses
 import json
 import locale
+import math
 import os
 import re
 import signal
@@ -1812,7 +1813,12 @@ class ChatTUI:
             except ValueError:
                 self._transcript.info("/cap", "Usage: /cap N where N is a dollar amount, or /cap 0 to remove the cap.")
                 return None
-            if value is not None and value <= 0:
+            if value is not None and (not math.isfinite(value) or value < 0):
+                # As --max-cost-usd refuses: a nan cap reads as already reached, an inf cap
+                # never is, and a negative amount must not silently remove the cap.
+                self._transcript.info("/cap", "Usage: /cap N where N is a dollar amount, or /cap 0 to remove the cap.")
+                return None
+            if value is not None and value == 0:
                 self._cost_cap = None
                 self._cost_cap_warned = False
                 self._transcript.info("/cap", "Session cost cap removed.")

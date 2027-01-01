@@ -11,6 +11,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The chat's `/cap` refuses a non-finite or negative amount** instead of accepting it:
+  `/cap nan` read as a cap already reached (pausing the run at any spend), `/cap inf` set a
+  cap that could never be reached while reporting it set, and a negative amount silently
+  removed the cap. The saved cap now stays as it was, as `--max-cost-usd` already refused
+  those amounts; `/cap 0` remains the way to remove it.
 - **Export redaction masks a multiline PEM private key whole.** The pattern added with the
   credential shapes below stopped at the first line end, so every base64 body line after the
   first left the run directory unmasked; complete and truncated keys (including encrypted

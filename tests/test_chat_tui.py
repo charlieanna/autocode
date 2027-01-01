@@ -2838,6 +2838,18 @@ class TuiUxScreenTests(unittest.TestCase):
         self.assertIsNone(ui._cost_cap)
         self.assertIn("removed", ui._transcript.blocks[-1][1])
 
+    def test_cost_cap_refuses_a_nonfinite_or_negative_amount(self):
+        """A nan cap read as already reached and an inf cap never is; a negative
+        amount silently removed the cap. All three leave the saved cap alone,
+        as `--max-cost-usd` already refuses them."""
+        ui = screen_ui()
+        ui._run("/cap", asking=False, argument="5.00")
+        for argument in ("nan", "inf", "-inf", "1e999", "-5"):
+            with self.subTest(argument=argument):
+                ui._run("/cap", asking=False, argument=argument)
+                self.assertEqual(5.00, ui._cost_cap)
+                self.assertIn("Usage: /cap N", ui._transcript.blocks[-1][1])
+
     def test_footer_says_chooses_not_history_while_menu_is_open(self):
         ui = screen_ui()
         ui._composer.insert("/")
