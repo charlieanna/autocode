@@ -12,10 +12,12 @@ from pathlib import Path
 
 try:
     from . import autocode_capture_batch_plan as batch_plan
+    from . import autocode_event_matching as event_matching
     from . import autocode_receipts as receipts
     from .autocode_util import ExecutionEvidenceRequired, file_hash
 except ImportError:
     import autocode_capture_batch_plan as batch_plan
+    import autocode_event_matching as event_matching
     import autocode_receipts as receipts
     from autocode_util import ExecutionEvidenceRequired, file_hash
 
@@ -23,6 +25,14 @@ except ImportError:
 class CaptureExecutionRequired(ExecutionEvidenceRequired):
     """A capture or check command ran in a compound, filtered or truncated shell call: only a fresh
     tool-capable stage attempt can re-run it as a standalone command."""
+
+
+def capture_outputs(rows):
+    return [
+        e["item"]
+        for e in rows
+        if e.get("type") == "item.completed" and e.get("item", {}).get("type") in ("command_execution", "tool_output")
+    ]
 
 
 def read_check_receipt(path: Path, idx: int, evidence_ref: str, *, read_json, tool_outputs, receipt_only: bool) -> dict:
@@ -183,7 +193,7 @@ def _filter(words):
 
 
 def _shown(tool_outputs, names, receipt, attested):
-    """Whether an event that names this receipt printed it or capture's attestation of it."""
+    """Find the command that displayed the receipt, for diagnosis only."""
     for item in tool_outputs:
         command = item.get("command")
         if not isinstance(command, str) or "capture" not in command or not any(name in command for name in names):
@@ -192,8 +202,8 @@ def _shown(tool_outputs, names, receipt, attested):
             with contextlib.suppress(ValueError):
                 value = json.loads(line)
                 if value == receipt or (attested is not None and receipts.attests(value, attested)):
-                    return True
-    return False
+                    return command
+    return None
 
 
 def _truncated_shown(tool_outputs, receipt, attested):
@@ -320,53 +330,55 @@ def _run(words, cwd, names, path, workspace, receipt, *, allow_batch, output):
     return (target if target.is_absolute() else cwd / target).resolve() == path.resolve()
 
 
-def _invocation(command, path, workspace, receipt, *, allow_batch, output):
-    """Bind an event to an actual direct capture or the runner-owned batch helper.
+def _invocation(command, path, workspace, receipt, *, allow_batch, output) -> str | None:
+    """Return the replay input redirection (empty for argv alone), or None for no match.
 
     Shell wrappers, setup steps that print nothing (``_setup``), other capture runs and output-only
     filters are allowed. Other shell chains are not proof: a reprint plus a commented or inert
     `capture` word is not an execution.
     """
-    if not isinstance(command, str) or not isinstance(output, str) or _substitutes(command):
-        return False
+    if not isinstance(command, str) or not isinstance(output, str):
+        return None
     try:
-        words = _tokens(command)
-        for _ in range(2):
+        for depth in range(3):
+            command, stdin = event_matching.literal_capture_input(command)
+            if _substitutes(command):
+                return None
+            words = _tokens(command)
+            if depth == 2:
+                break
             if (
                 len(words) == 3
                 and words[0] in ("/bin/sh", "/bin/bash", "/bin/zsh", "/usr/bin/bash", "/usr/bin/zsh")
                 and words[1] in ("-c", "-lc")
             ):
-                body = words[2]
+                command = words[2]
             elif (
                 len(words) == 4
                 and words[0] in ("/bin/bash", "/bin/zsh", "/usr/bin/bash", "/usr/bin/zsh")
                 and words[1:3] == ["-l", "-c"]
             ):
-                body = words[3]
+                command = words[3]
             else:
                 break
-            # The wrapper's shell runs its body as a new command line.
-            if _substitutes(body):
-                return False
-            words = _tokens(body)
-        cwd, names, runs, step = Path(workspace).resolve(), {}, [], []
+        names: dict[str, str] = {}
+        cwd, runs, step = Path(workspace).resolve(), [], []
         for word in [*words, ";"]:
             if word not in (";", "&&"):
                 step.append(word)
                 continue
             if not step:
-                return False
+                return None
             after = _setup(step, cwd, names, workspace)
             if after is False:
-                return False
+                return None
             if after is None:
                 runs.append((step, cwd, dict(names)))
             else:
                 cwd = after
             step = []
         if not runs:
-            return False
+            return None
         matched = False
         for step, cwd, names in runs:
             # Every other run in the line is capture too, which prints only its own receipt lines.
@@ -374,15 +386,15 @@ def _invocation(command, path, workspace, receipt, *, allow_batch, output):
                 step, cwd, names, path, workspace, receipt, allow_batch=allow_batch and len(runs) == 1, output=output
             )
             if found is None:
-                return False
+                return None
             matched |= found
-        return matched
+        return stdin if matched else None
     except (OSError, TypeError, ValueError, IndexError):
-        return False
+        return None
 
 
-def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, capture_context):
-    """The existing receipt checks, shared by acceptance and optional repair context."""
+def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, capture_context) -> tuple[str, str]:
+    """Return the source of authority and any authenticated stdin needed for replay."""
     raw = Path(receipt["full_output"])
     if (
         not raw.resolve().is_relative_to(Path(workspace).resolve() / ".autocode")
@@ -394,7 +406,17 @@ def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, captur
     if receipt_only:
         if not capture_context:
             raise ValueError("Capture receipt does not belong to this validation attempt")
-        return "attempt_bound_capture"
+        return "attempt_bound_capture", ""
+    stdin = event_input(receipt, path, workspace, tool_outputs)
+    if stdin is None:
+        raise ValueError(
+            "No independently executed Validator tool event matches receipt; use this stage's exact capture_command"
+        )
+    return "executed_capture_event", stdin
+
+
+def event_input(receipt, path, workspace, tool_outputs) -> str | None:
+    """Match an event, distinguish an absent event from an observed command that must be rerun."""
     # capture prints one JSON object, then its attestation of the receipt's bytes on stderr
     # (autocode_receipts.attestation_line). Match structurally even if event text adds shell
     # notices or a display filter dropped the receipt line. No word-search for PASS/COMPLETE.
@@ -403,50 +425,51 @@ def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, captur
         attested = receipt_bytes if json.loads(receipt_bytes) == receipt else None
     except (OSError, ValueError):
         attested = None
-    matched = False
     for item in tool_outputs:
-        if not _invocation(
+        stdin = _invocation(
             item.get("command"),
             path,
             workspace,
             receipt,
             allow_batch=item.get("type") == "command_execution" and type(item.get("exit_code")) is int,
             output=item.get("aggregated_output", ""),
-        ):
+        )
+        if stdin is None:
             continue
         for line in item.get("aggregated_output", "").splitlines():
             with contextlib.suppress(ValueError):
                 value = json.loads(line)
-                matched |= value == receipt or (attested is not None and receipts.attests(value, attested))
-    if not matched:
-        names = {str(path), os.path.relpath(path.resolve(), Path(workspace).resolve())}
-        shortened = receipts.display_filter([item.get("command") for item in tool_outputs], names)
-        needs_rerun = False
-        if _truncated_shown(tool_outputs, receipt, attested):
-            detail = receipts.TRUNCATION_HINT
-            needs_rerun = True
-        elif _shown(tool_outputs, names, receipt, attested):
-            # The receipt reached the output, so no filter dropped it: the command line around the
-            # capture run is what the runner could not read as one run (saying "dropped" sent
-            # fresh attempts back to the same command, #4110).
+                if value == receipt or (attested is not None and receipts.attests(value, attested)):
+                    return stdin
+    names = {str(path), os.path.relpath(path.resolve(), Path(workspace).resolve())}
+    shortened = receipts.display_filter([item.get("command") for item in tool_outputs], names)
+    if _truncated_shown(tool_outputs, receipt, attested):
+        detail = receipts.TRUNCATION_HINT
+    elif shown := _shown(tool_outputs, names | {path.name}, receipt, attested):
+        # The receipt reached the output, so no filter dropped it: the command line around the
+        # capture run is what the runner could not read as one run (saying "dropped" sent
+        # fresh attempts back to the same command, #4110).
+        if _substitutes(event_matching.literal_capture_input(shown)[0]):
+            detail = (
+                f": {path.name} uses a shell substitution whose input cannot be verified. "
+                "Pass the literal script as one quoted argument after --, without expanding a file. "
+                "Run capture as its own Bash command and cite the new receipt."
+            )
+        else:
             detail = (
                 ": the event's output shows this receipt, but its command line ran capture together with"
-                " other commands, so it is not one capture run. Run capture as its own Bash command, with"
+                " other commands or did not match its arguments. Run capture as its own Bash command, with"
                 " at most `cd <workspace> &&` before it and `2>&1 | tail -c N` after it, and cite that receipt."
             )
-            needs_rerun = True
-        elif shortened:
-            detail = (
-                f": its capture command sent the output through `{shortened}`, which dropped both the receipt"
-                " line and capture's short exit_code line. Run capture again without filtering its output"
-                " and cite that new receipt."
-            )
-            needs_rerun = True
-        else:
-            detail = ""
-        error_type = CaptureExecutionRequired if needs_rerun else ValueError
-        raise error_type(
-            "No independently executed Validator tool event matches receipt; use this stage's exact capture_command"
-            + detail
+    elif shortened:
+        detail = (
+            f": its capture command sent the output through `{shortened}`, which dropped both the receipt"
+            " line and capture's short exit_code line. Run capture again without filtering its output"
+            " and cite that new receipt."
         )
-    return "executed_capture_event"
+    else:
+        return None
+    raise CaptureExecutionRequired(
+        "No independently executed Validator tool event matches receipt; use this stage's exact capture_command"
+        + detail
+    )

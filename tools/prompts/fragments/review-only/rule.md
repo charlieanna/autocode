@@ -54,6 +54,17 @@ behaviors and evidence rather than one umbrella claim. The Plan Reviewer checks 
 the sources for omissions. The Builder and Tester each do the work independently. Completion checks
 the evidence against the original sources again. A schema check cannot establish behavior.
 
+When Requirements has a review_inventory field, inspect the pinned diff, tests and callers first.
+Classify every review_scope.subjects key using its full description block. Use example for a named
+case, tool for each claimed command or check (even two on one line), deferred for work explicitly
+left for later, claim for other commitments and context for incidental names or background.
+List additional regression cases from the diff in examples. In deferred name any other agreed
+follow-ups from linked issues and discussion. Use empty lists when none apply. In measurements name each runtime
+input, intermediate calculation, unit conversion, offset and selected result to trace for EVERY
+example. List distinct consumers and independently variable conditions in consumers, including
+combinations with preprocessed inputs, different origins and configurations, and unaffected callers
+exposed to side effects. Use short, distinct names. Specify what to measure without predicting results.
+
 When review_scope.evidence_cases is present, it gives the minimum case names and fields.
 Number description blocks and truncated spans from 1 in source order. Issue keys are source IDs.
 The Planner gives every criterion a review_evidence array. A group such as
@@ -77,6 +88,13 @@ to its specific explanation in unverified (1-based). Each truncated span's gap u
 reference. A summary, a pass label or a scratch file alone earns no credit. Run report-check
 before handoff when available. The Tester independently checks every observation against the
 actual results. The Completion Reviewer checks both the coverage and the values in {report}.
+
+For each linked reproduction record base_attributes and head_attributes for that exact input,
+including metadata or styling alongside the complete output. For consumer:side_effects record
+with_operation and without_operation under the same conditions. In each numbered claim, tool or
+example observation, part points to its own 1-based parts row in source order and judgment matches
+that row. If unsettled, both point to the same unverified entry. For a deferred subject, remaining_work
+points to the 1-based entry describing the follow-up and its dependency.
 
 Before drafting, read the surrounding code using the runner's review_context_diff argument list
 when present. Widen the view to read whole neighboring tests. Inspect the original tests immediately

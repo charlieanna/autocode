@@ -2032,6 +2032,19 @@ def schema_for(state: RunState, stage):
         adaptive.report_schema(state, stage, SCHEMAS[stage], goals.PLANNING_BODY_SCHEMA),
         (state.get("settings") or {}).get("design_manifest"),
     )
+    if stage == "requirements_gather" and (scope := review_only.evidence.scope(state)):
+        schema = copy.deepcopy(schema)
+        kind = {"type": "string", "enum": ["claim", "example", "tool", "deferred", "context"]}
+        schema["properties"]["review_inventory"] = obj(
+            {
+                "subjects": obj({key: kind for key in scope["subjects"]}),
+                "measurements": SS,
+                "examples": SS,
+                "deferred": SS,
+                "consumers": {**SS, "minItems": 1},
+            }
+        )
+        schema["required"].append("review_inventory")
     if "contract" in schema["properties"] and review_only.evidence.required_cases(state):
         schema = copy.deepcopy(schema)
         schema["properties"]["contract"] = review_only.evidence.body_schema(schema["properties"]["contract"])
@@ -2233,6 +2246,8 @@ def requirements_checks(state: RunState, stage, value, check_code_refs, record=N
     that pass only ``{"output": ...}`` with no provider events keep the file-existence check."""
     if stage != "requirements_gather":
         return check_code_refs
+    if problems := review_only.evidence.inventory_problems(value):
+        raise ValueError("; ".join(problems))
     # A mechanical ref-kind mislabel (a specified_in_source dimension whose refs are all code the
     # stage read) is corrected deterministically before the gate, so it costs no repair or person
     # pause (#3975); the receipt is kept as the stage's evidence. A semantic fault still reaches validate.

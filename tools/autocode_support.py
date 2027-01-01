@@ -252,7 +252,7 @@ def _receipt_mismatch_error(check, receipt, path, workspace, tool_outputs, *, re
             parsed_receipt, receipt_hash = receipt_repair.receipt_snapshot(receipt_bytes)
             if parsed_receipt != receipt:
                 raise ValueError("Receipt changed before repair context authentication")
-            authority = _authenticate_check_receipt(
+            authority, _ = _authenticate_check_receipt(
                 receipt, path, workspace, tool_outputs, receipt_only=receipt_only, capture_context=capture_context
             )
             with path.open("rb") as handle:
@@ -280,11 +280,7 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
     Fill omitted commands and exit codes only from unique authenticated evidence. A check run inside a longer
     line takes the exit code the line shows; ``hidden_exit`` lists those it hides (autocode_compound_exit)."""
     rows = [] if receipt_only else events(event_path)
-    tool_outputs = [
-        e["item"]
-        for e in rows
-        if e.get("type") == "item.completed" and e.get("item", {}).get("type") in ("command_execution", "tool_output")
-    ]
+    tool_outputs = receipt_auth.capture_outputs(rows)
     ambiguous_ids = (
         event_matching.ambiguous_native_command_ids(Path(event_path).read_text(errors="replace"))
         if not receipt_only
@@ -394,8 +390,15 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
         receipt = receipt_auth.read_check_receipt(
             path, idx, check["evidence_ref"], read_json=read, tool_outputs=tool_outputs, receipt_only=receipt_only
         )
-        if check["command"] is None and isinstance(receipt.get("command"), list):
-            check["command"] = shlex.join(str(part) for part in receipt["command"])
+        cited_input = ""
+        if isinstance(receipt.get("command"), list):
+            argv = shlex.join(str(part) for part in receipt["command"])
+            if check["command"] is None:
+                check["command"] = argv
+            elif check["command"].startswith(argv + " <<"):
+                # A verified check retains its input. Require the same event on revalidation.
+                cited_input = check["command"][len(argv) :]
+                check["command"] = argv
         captured = event_matching.capture_invocation(check["command"])
         if captured and _same_file(captured[0], path, workspace):
             # The check quotes the capture that wrote this receipt; the check is the command it captured.
@@ -416,9 +419,12 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
                 receipt_only=receipt_only,
                 capture_context=capture_context,
             )
-        _authenticate_check_receipt(
+        _, stdin = _authenticate_check_receipt(
             receipt, path, workspace, tool_outputs, receipt_only=receipt_only, capture_context=capture_context
         )
+        if cited_input and cited_input != stdin:
+            raise ValueError("Check input differs from the authenticated capture")
+        check["command"] += stdin
         check["exit_code"] = receipt["exit_code"]
     # Failed or ambiguous normalization must not partly repair the caller's report.
     for original, derived in zip(checks, normalized, strict=False):

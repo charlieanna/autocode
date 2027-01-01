@@ -109,6 +109,34 @@ def _plain_words(command):
         return None
 
 
+def literal_capture_input(command: str) -> tuple[str, str]:
+    """Decode one quoted here-document without running a shell or reading any files.
+
+    A literal document feeds stdin, or supplies a single argument via "$(cat <<'END' ...)".
+    Only the latter loses trailing newlines. Stop at the first delimiter, never the last.
+    """
+    header, newline, rest = command.partition("\n")
+    if not newline or "<<" not in header:
+        return command, ""
+    marker = re.search(r"""[ \t]("\$\(cat[ \t]+)?<<[ \t]*(['"])(\w+)\2[ \t]*$""", header)
+    if not marker:
+        return command, ""
+    prefix = header[: marker.start()]
+    words = _plain_words(prefix)
+    if not words or "#" in prefix or "capture" not in words or "--" not in words:
+        return command, ""
+    end = re.search(rf"^{marker[3]}$", rest, re.MULTILINE)
+    if not end:
+        return command, ""
+    tail = rest[end.end() :]
+    if not marker[1] and not tail.strip(" \t\n"):
+        return prefix, command[marker.start() :]
+    if marker[1] and tail.startswith('\n)"') and (len(tail) == 3 or tail[3] in " \t"):
+        # Retain any output filters or other shell operations for the ordinary invocation checks.
+        return prefix + " " + shlex.quote(rest[: end.start()].rstrip("\n")) + tail[3:], ""
+    return command, ""
+
+
 def capture_invocation(command):
     """``(output, argv)`` when a command line is exactly one run of AutoCode's capture CLI, else None.
 
@@ -116,7 +144,7 @@ def capture_invocation(command):
     check it proves is ``argv`` with receipt ``R``; the invocation itself writes ``R`` and refuses
     to run again once it exists, so it is never the check (``receipts.mismatch``). ``--compare-base``
     runs a different comparison and is not read as one check."""
-    words = _plain_words(command) if isinstance(command, str) else None
+    words = _plain_words(literal_capture_input(command)[0]) if isinstance(command, str) else None
     if not words:
         return None
     if Path(words[0]).name == "autocode" and words[1:2] == ["capture"]:
