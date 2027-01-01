@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import copy
 import math
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 try:
     from . import autocode_source_log as source_log
@@ -15,7 +19,7 @@ except ImportError:
     import autocode_source_log as source_log
 
 
-def required_cases(state) -> dict:
+def required_cases(state: RunState) -> dict:
     if not (state.get("settings") or {}).get("review_only"):
         return {}
     packet: dict = {}
@@ -64,7 +68,7 @@ def plan_problems(criteria, required) -> list[str]:
     return problems
 
 
-def expected(state) -> dict:
+def expected(state: RunState) -> dict:
     """Use only the contract, never the Builder's own list of checks."""
     body = (state.get("goal_contract") or {}).get("body") or {}
     return {
