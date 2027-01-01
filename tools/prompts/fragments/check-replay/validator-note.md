@@ -18,6 +18,9 @@ An approved "compile: run `COMMAND`" check is compile/vet readiness only: exit z
 tests is intentional, and it supplies no regression or suite proof. An approved "suite: run `COMMAND`"
 requires complete nonempty results from a recognized test runner. Named test:/guard: criteria retain
 their fail-to-pass/pass-to-pass proof. Only the approved plan, never the Tester's report, classifies a check.
+Run each capture directly. Pass a multiline program as a literal quoted argument after -- or use a
+quoted here-document. Avoid shell substitutions that read a script from a file and filters that
+rewrite the receipt. Run report-check while tools are available so you can recapture a rejected check.
 An explicit planned exit-code expectation is replayed as an assertion: a usage-error probe expected to exit 2
 must actually exit 2. Your reported checks in a PASS still need to exit 0 themselves.
 When the runner supplies a verification copy (including read-only Codex and configured-provider judging stages), capture commands execute

@@ -19,6 +19,10 @@ PR template asks for an entry here; a change without one is incomplete.
 - **Negative `--context-soft-tokens` and `--rotate-after-input-tokens` are refused** like every other numeric
   limit, instead of being saved: a negative rotation threshold read as already reached on every check, so
   sessions rotated constantly, and a negative soft budget read as always over budget.
+- **PR reviews carry discovered requirements through planning and evidence checks.** Each
+  example keeps its measurements, separate claims get separate judgments and deferred work
+  stays visible. Literal multiline checks retain their input on replay. The Tester gets
+  feedback on unsupported captures while it can still rerun them.
 - **The suite gate refuses a negative or non-finite `--module-timeout`** instead of silently
   dropping the per-module bound (`nan`, negative) or setting one no module could reach (`inf`);
   `0` remains the documented no-limit spelling.

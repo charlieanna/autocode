@@ -812,7 +812,7 @@ def _origin_run_dir(run_dir: Path | None) -> Path | None:
         return None
 
 
-def cited_files(value: dict, workspace, run_dir) -> dict[str, Path]:
+def cited_files(value: dict, workspace, run_dir, *, for_probe=True) -> dict[str, Path]:
     """Resolve evidence_refs; return the run-directory ones as {run/<file name>: source file}.
 
     A ref is a repository path, a path under this run's directory (or its authenticated pre-worktree
@@ -837,6 +837,9 @@ def cited_files(value: dict, workspace, run_dir) -> dict[str, Path]:
             continue
         found = found.resolve()
         if any(found.is_relative_to(root) for root in run_roots):
+            # Only a probe flattens paths. A diagnosis can compare several attempts by full path.
+            if not for_probe:
+                continue
             # At run/<file name>, as the prompt says, wherever the file sits: a rejected output
             # is moved into an archived-* directory before the Investigator runs.
             if copies.setdefault("run/" + found.name, found) != found:
@@ -933,7 +936,6 @@ def apply(
     if value["recommendation"] == "replan" and not can_replan:
         raise ValueError("recommendation='replan' requires an approved contract on a retryable execution stage")
     run_dir = state.get("run_dir") or (Path(record["output"]).parent if record.get("output") else None)
-    cited = cited_files(value, workspace, run_dir)
     probe = value.get("probe", "").strip()
     untestable = value.get("untestable", "").strip()
     if (
@@ -964,6 +966,7 @@ def apply(
         if reason:
             untestable = untestable or reason
             probe = ""
+    cited = cited_files(value, workspace, run_dir, for_probe=bool(probe))
     runner = (
         (lambda command: run_probe(command, cited))
         if run_probe

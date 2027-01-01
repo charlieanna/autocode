@@ -55,6 +55,7 @@ try:
     )
     from . import autocode_progressive_plan as progressive_plan
     from . import autocode_progressive_state as progressive_state
+    from . import autocode_receipt_auth as receipt_auth
     from . import (
         autocode_requirement_coverage as requirement_coverage,
     )
@@ -110,6 +111,7 @@ except ImportError:
     import autocode_planning_graph as planning_graph
     import autocode_progressive_plan as progressive_plan
     import autocode_progressive_state as progressive_state
+    import autocode_receipt_auth as receipt_auth
     import autocode_requirement_coverage as requirement_coverage
     import autocode_requirement_cues as requirement_cues
     import autocode_requirement_quotes as requirement_quotes
@@ -270,6 +272,7 @@ def build_spec(
 
 
 def _check_requirements_gather(data: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
+    errors.extend(review_only.evidence.inventory_problems(data))
     sources = [str(text) for text in (spec.get("source_texts") or []) if str(text)]
     checklist = [str(item) for item in (spec.get("coverage_checklist") or [])]
     rows = data.get("requirements") or []
@@ -587,8 +590,9 @@ def _references_autocode_dir(command: str, workspace: Path) -> bool:
     return bool(_AUTOCODE_DIR_RE.search(scrubbed))
 
 
-def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[str]) -> list[Any]:
+def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[str], attempt) -> list[Any]:
     hydrated: list[Any] = []
+    outputs = None
     has_workspace = bool(str(workspace))
     autocode_root = (workspace / ".autocode").resolve() if has_workspace else None
     for pos, raw in enumerate(checks, 1):
@@ -626,6 +630,17 @@ def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[s
                                 "checks requires 'event:' or an autocode capture JSON receipt."
                             )
                         else:
+                            # A live log may still be incomplete. Only an observed failure needs a rerun.
+                            stdin = ""
+                            if attempt.get("events") and attempt.get("output_mode") != "report_file":
+                                try:
+                                    if outputs is None:
+                                        outputs = claim_evidence.capture_events(attempt)
+                                    stdin = receipt_auth.event_input(receipt, path, workspace, outputs) or ""
+                                except receipt_auth.CaptureExecutionRequired as error:
+                                    errors.append(f"Check {pos} ({ref}): {error}")
+                                except OSError:
+                                    outputs = []
                             argv = receipt.get("command")
                             if (
                                 check.get("command") is None
@@ -633,7 +648,7 @@ def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[s
                                 and argv
                                 and all(isinstance(word, str) for word in argv)
                             ):
-                                check["command"] = shlex.join(argv)
+                                check["command"] = shlex.join(argv) + stdin
                             rec_exit = receipt.get("exit_code")
                             if type(rec_exit) is int:
                                 if check.get("exit_code") is None:
@@ -651,10 +666,12 @@ def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[s
     return hydrated
 
 
-def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str], *, replay_stage: bool = True) -> None:
+def _check_validator(
+    data: dict[str, Any], workspace: Path, errors: list[str], *, replay_stage: bool = True, attempt=None
+) -> None:
     raw_checks = data.get("checks")
     checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
-    hydrated = _hydrate_validator_checks(checks, workspace, errors)
+    hydrated = _hydrate_validator_checks(checks, workspace, errors, attempt or {})
     verdict_or_status = data.get("verdict") or data.get("status")
     passing_claim = verdict_or_status == "PASS"
     evidence_strings = _iter_evidence_strings(data)
@@ -907,6 +924,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
             workspace,
             errors,
             replay_stage=stage in check_refs.TESTING_STAGES,
+            attempt=(spec.get(claim_evidence.SPEC_KEY) or {}).get("attempt"),
         )
         _check_evidence_binding(stage, data, spec, errors)
         _check_claims(stage, data, spec, workspace, errors)

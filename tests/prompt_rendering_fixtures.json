@@ -596,8 +596,8 @@
     "sha256": "8c2e72fd4a7a9d11e6c01d44a13118b973bda93da1b1d15a831e6eb570355bee"
   },
   "review/tester": {
-    "bytes": 25897,
-    "sha256": "567f622668333bc004717b9d0ea8b56e5da57a32c5d13c69fe4c8b3e4bb6b39e"
+    "bytes": 26195,
+    "sha256": "29088a8a28c6a4d0d91fb3fb5b471ceb7da38bc5d5d04925e2944e054f084cec"
   },
   "scratch/answer_question": {
     "bytes": 293,
@@ -720,8 +720,8 @@
     "sha256": "52c1630a57b7893b2b23f5f305d18d7498330b2afb5d0ee458c7de0b2b6f2ebe"
   },
   "unit/tester": {
-    "bytes": 25897,
-    "sha256": "567f622668333bc004717b9d0ea8b56e5da57a32c5d13c69fe4c8b3e4bb6b39e"
+    "bytes": 26195,
+    "sha256": "29088a8a28c6a4d0d91fb3fb5b471ceb7da38bc5d5d04925e2944e054f084cec"
   },
   "workflow/review_checkpoint/False": {
     "bytes": 13741,

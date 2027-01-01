@@ -743,6 +743,120 @@ class RuleTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_pr_discovery_survives_revision_and_requires_each_measurement_and_consumer(self):
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_source_log as source_log
+        from goal_fixtures import body
+        from units import autoplanner
+
+        pull = {
+            "id": "pr:org:repo:8",
+            "text": "Resolve GitHub pull request org/repo#8\n\nPull request description:\n\n"
+            "> - `empty stream`\n> - `multi-byte trailer`\n>\n> `check data` and `lint .` pass.\n>\n"
+            "> Output order is stable. Retries will follow later.",
+        }
+        issue = {"id": "issue:org:repo:6", "text": "Issue description:\n\n> Preserve all stream attributes."}
+        state = dict(self.state, task="Review this change", answers={})
+        state.pop("goal_contract")
+        with patch.object(source_log, "review_issues", return_value=([pull, issue], "")):
+            packet = {}
+            source_log.add_linked_context(state, packet, "requirements_gather")
+            subjects = packet["review_scope"]["subjects"]
+            self.assertEqual(["check data", "lint ."], [subjects["3.1"], subjects["3.2"]])
+            schema = autoplanner.schema_for(state, "requirements_gather")
+            inventory = {
+                "subjects": {
+                    "1": "example",
+                    "2": "example",
+                    "3.1": "tool",
+                    "3.2": "tool",
+                    "4.1": "claim",
+                    "4.2": "deferred",
+                },
+                "measurements": [" byte offset ", "decoded length"],
+                "consumers": ["buffered reader", "nested decoder", "preprocessed input"],
+                "examples": ["missing header"],
+                "deferred": ["decoder upgrade"],
+            }
+            spec = schema["properties"]["review_inventory"]
+            util.validate_schema(inventory, spec)
+            with self.assertRaisesRegex(ValueError, "3.2"):
+                util.validate_schema(
+                    dict(inventory, subjects={k: v for k, v in inventory["subjects"].items() if k != "3.2"}), spec
+                )
+            state["requirements_handoff"] = {"report": {"review_inventory": inventory}, "output": "first"}
+            cases = review_only.evidence.required_cases(state)
+            for stage in ("draft_plan", "revise_plan", "review_plan", "builder", "tester", "review_completion"):
+                source_log.add_linked_context(state, packet, stage)
+                self.assertEqual(cases, packet["review_scope"]["evidence_cases"])
+            for key in ("example:1", "example:2", "example:extra:missing header"):
+                self.assertTrue(
+                    {"base_exit", "head_exit", "byte offset", "decoded length", "observed"} <= set(cases[key])
+                )
+            self.assertTrue({"with_operation", "without_operation"} <= set(cases["consumer:side_effects"]))
+            self.assertEqual(["remaining_work"], cases["deferred:4.2"])
+            self.assertEqual(["remaining_work"], cases["deferred:extra:decoder upgrade"])
+            for condition in inventory["consumers"]:
+                self.assertIn("precondition", cases["consumer:" + condition])
+            self.assertTrue({"head_attributes", "base_attributes"} <= set(cases[issue["id"]]))
+            plan = body()
+            row = plan["acceptance_criteria"][0]
+            row["review_evidence"] = [{"cases": [k], "fields": list(v)} for k, v in cases.items()]
+            lifecycle.validate_body(state, plan)
+            for group in row["review_evidence"]:
+                if group["cases"] == ["example:2"]:
+                    group["fields"].remove("byte offset")
+            with self.assertRaisesRegex(ValueError, "byte offset"):
+                lifecycle.validate_body(state, plan)
+            check = report_check.build_spec(stage="draft_plan", workspace=self.root, schema={}, state=state)
+            errors = report_check.check_report(json.dumps({"contract": plan}), spec=check)
+            self.assertIn("byte offset", str(errors))
+            state["turns"] = [{"previous": {"requirements_output": "first"}}]
+            self.assertNotIn("example:2", review_only.evidence.required_cases(state))
+            for bad in (dict(measurements=[]), dict(consumers=[" "]), dict(examples=["copy", "copy"])):
+                data = {"review_inventory": dict(inventory, **bad)}
+                with self.assertRaisesRegex(ValueError, "review_inventory"):
+                    autoplanner.requirements_checks(state, "requirements_gather", data, None)
+                errors = report_check.check_report(
+                    json.dumps(data), spec={"stage": "requirements_gather", "schema": {}}
+                )
+                self.assertIn("review_inventory", str(errors))
+
+    def test_deferred_work_cannot_disappear_from_the_review(self):
+        self.groups.append({"cases": ["deferred:1"], "fields": ["remaining_work"]})
+        self.observed["deferred:1"] = {"remaining_work": 1}
+        self.assertTrue(self.submit())
+        self.report["remaining_work"] = ["Enable compression after the decoder upgrade"]
+        self.assertFalse(self.submit())
+        self.observed["deferred:1"]["remaining_work"] = 2
+        self.assertTrue(self.submit())
+
+    def test_atomic_commitments_need_separate_ordered_judgments_or_explained_gaps(self):
+        cases = ["tool:2.1", "tool:2.2", "claim:4"]
+        self.groups.append({"cases": cases, "fields": ["judgment", "part"]})
+        for n, case in enumerate(cases, 1):
+            self.observed[case] = {"judgment": "holds", "part": n}
+        rows = [
+            dict(part=name, judgment="holds", findings=[], why="checked independently")
+            for name in ("build", "analyse", "deliver")
+        ]
+        self.report["parts"] = rows
+        self.assertFalse(self.submit())
+        for indices in ((1, 1, 3), (2, 1, 3), (1, 2, 4), (1, True, 3)):
+            for case, index in zip(cases, indices, strict=True):
+                self.observed[case]["part"] = index
+            self.assertTrue(
+                review_only.evidence.report_problems(self.report, review_only.evidence.expected(self.state))
+            )
+        self.report.update(
+            parts=rows[:2], unverified=["Delivery target unavailable"], verdict="requirements_unverified"
+        )
+        self.observed["tool:2.2"]["part"] = 2
+        self.observed["claim:4"] = {"judgment": {"unverified": 1}, "part": {"unverified": 1}}
+        self.assertFalse(self.submit())
+        self.observed["tool:2.2"]["judgment"] = "blocks"
+        self.assertTrue(self.submit())
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

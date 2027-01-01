@@ -315,26 +315,23 @@ def _read(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def capture_events(attempt):
+    events = attempt.get("events")
+    return receipt_auth.capture_outputs(event_log.events(events) if events else [])
+
+
 def _authenticated(path: Path, receipt: dict, claim_context: dict) -> bool:
     """The same attempt-bound capture check as Validator admission, never a model-written JSON alone."""
     workspace = claim_context.get("workspace") or ""
     attempt = claim_context.get("attempt") or {}
-    events = attempt.get("events")
     try:
         if not workspace or not path.resolve().is_relative_to(Path(workspace).resolve() / ".autocode"):
             return False
-        rows = event_log.events(events) if events else []
-        outputs = [
-            row["item"]
-            for row in rows
-            if row.get("type") == "item.completed"
-            and row.get("item", {}).get("type") in ("command_execution", "tool_output")
-        ]
         receipt_auth.authenticate(
             receipt,
             path,
             workspace,
-            outputs,
+            capture_events(attempt),
             # A provider can see its report-file nonce. Reference sensitivity
             # requires an observed invocation as well as attempt binding.
             receipt_only=attempt.get("output_mode") == "report_file" and "sphinx_reference_control" not in receipt,

@@ -1919,6 +1919,17 @@ class ProbeTests(unittest.TestCase):
         )
         self.assertEqual("retried", state["stuck_investigations"][0]["outcome"])
 
+    def test_pause_without_a_probe_can_compare_distinct_attempts_with_the_same_filename(self):
+        state, workspace, run_dir = self.setup()
+        archived = run_dir / "archived" / "draft_plan-03.json"
+        archived.parent.mkdir()
+        archived.write_text("{}")
+        refs = [str(run_dir / archived.name), str(archived)]
+        with self.assertRaisesRegex(ValueError, "not found there"):
+            self.apply(state, run_dir, workspace, recommendation="pause", evidence_refs=refs + ["missing"])
+        self.apply(state, run_dir, workspace, recommendation="pause", evidence_refs=refs)
+        self.assertEqual(refs, state["stuck_investigations"][0]["evidence_refs"])
+
     def test_two_cited_run_files_with_one_name_are_refused(self):
         state, workspace, run_dir = self.setup()
         (run_dir / "archived").mkdir()

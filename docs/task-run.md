@@ -3716,13 +3716,30 @@ The review compares recursive checks with explicit tracked files. Cached test de
 inside a private temporary directory are staged in scratch and independently verified.
 The review records individual commitments in `parts` and deferred work in `remaining_work`.
 
-For a single identified PR, `review_scope.evidence_cases` names the minimum cases and fields.
+For a single identified PR, Requirements records a `review_inventory` before the Planner drafts
+criteria. It classifies the description and individual inline subjects, so two tool claims in a
+paragraph can be checked separately. It also names additional examples from the diff, the values
+to trace for every example, the consumers and conditions that need independent checks, and
+agreed follow-ups from linked issues and discussion.
+
+`review_scope.evidence_cases` carries these minimum cases and fields through plan revisions.
 They cover the numbered description blocks, linked issues, truncated spans and four ways to
 exercise affected consumers. Check a nondefault configuration, another execution context,
 the path with the feature disabled and the effects of the operation itself. A case that cannot
 apply needs a reason grounded in the source. The Planner adds the individual examples,
 output segments, intermediate values and measurements that the change requires. The Plan
 Reviewer checks the list for omissions against the original sources and diff.
+
+Record the attributes of each issue reproduction on both revisions alongside its output. Compare
+side effects with and without the operation. For numbered claims, tools and examples, `part` points
+to a distinct entry in `parts` in source order and `judgment` matches that entry. An unsettled claim
+uses the same explicit gap for both. A deferred subject points to its entry in `remaining_work`.
+These references start at 1. Approved reviews keep their frozen cases and fields.
+
+For multiline checks, pass a literal script directly to the interpreter or use a quoted here-document.
+AutoCode preserves literal standard input for replay and checks literal arguments against the receipt.
+It never reads a mutable script to reconstruct a command. With the event log available, `report-check`
+can flag a capture that needs repeating before the Tester gives up its tools.
 
 Each criterion lists its groups in `review_evidence`. For example, a group with
 `"cases": ["empty", "compressed"]` and `"fields": ["size", "offset"]` requires four values.

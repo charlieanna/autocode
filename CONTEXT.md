@@ -34,6 +34,10 @@ the public interface.
 - Owner request, 2026-12-31. For PR reviews, bind the cases and measurements to the approved
   plan. The findings file must contain every planned observation or identify the specific
   evidence gap. Check completeness before independent review and keep the checked file intact.
+- Owner request, 2027-01-01. Discover individual commitments, examples, measurements and affected
+  consumers before drafting a PR review plan. Keep deferred work visible. Preserve literal scripts
+  for replay and flag unsupported captures while the Tester can repeat them. See
+  [review runs](docs/task-run.md#review-only-runs).
 - Owner decision, 2026-12-31. A provider that stops answering asks for help instead of ending the run:
   after two calls in a row on one connection get no response, AutoCode asks the calling agent, which
   relays to the person when only they can fix the network, VPN or sign-in, and asks the person when no
