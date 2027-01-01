@@ -32,6 +32,7 @@ try:
     from . import autocode_recovery_history as recovery_history
     from . import autocode_run_status as run_status
     from . import autocode_stage_activity as stage_activity
+    from . import autocode_stop_kinds as stop_kinds
 except ImportError:
     import autocode_acceptance_retry_next as retry_next
     import autocode_attempt_ledger as attempt_ledger
@@ -41,6 +42,7 @@ except ImportError:
     import autocode_recovery_history as recovery_history
     import autocode_run_status as run_status
     import autocode_stage_activity as stage_activity
+    import autocode_stop_kinds as stop_kinds
 
 COMPLETE = ("TASK_COMPLETE", "COMPLETE")
 # What each `needs.kind` asks of a person, and the headline while it waits.
@@ -146,6 +148,48 @@ def progress(
     active = _mapping(state.get("active_stage"))
     open_record = attempt_ledger.running_stage(state)
     working = stage_activity.working_stage(state, liveness)
+    # What the working attempt is a retry of, from the settled records of the same stage: a stage
+    # that is on its second or later attempt after a stall looks identical to a busy one in the
+    # headline ("Requirements working" for fifteen minutes while the provider never emitted a
+    # first event, live run 2026-12-31), so the retry and its cause belong in the one line every
+    # client reads. Trailing failures of this request only: a later settled attempt that was not a
+    # failure ends the run of failures, a person's stop or the cost cap is not one (autocode_stop_kinds),
+    # and a finished stage's branches below never read this.
+    retrying = None
+    if working:
+        stage_id = working.get("original_stage") or working.get("stage")
+        turns = _rows(state.get("turns"))
+        since = turns[-1].get("at") if turns else None
+        settled = [
+            row
+            for row in _rows(state.get("stages"))
+            if stage_id
+            and (row.get("original_stage") or row.get("stage")) == stage_id
+            and row.get("finished_at")
+            and not stop_kinds.unfailed(row.get("timeout_kind"))
+            and not (since and str(row.get("started_at") or "") <= since)
+        ]
+        failures = 0
+        for row in reversed(settled):
+            if (
+                row.get("rejected")
+                or row.get("timed_out")
+                or (type(row.get("exit_code")) is int and row["exit_code"] != 0)
+            ):
+                failures += 1
+            else:
+                break
+        if failures:
+            newest = settled[-1]
+            if newest.get("stall_phase") == "before_first_event":
+                cause = "the model provider has not started responding"
+            elif newest.get("timed_out"):
+                cause = "the last attempt timed out"
+            elif newest.get("rejected"):
+                cause = "the last answer was not accepted"
+            else:
+                cause = "the last attempt did not finish"
+            retrying = f"retry {failures + 1} after {cause}"
     planned_only = plan_only.owns(state)
     tasks = _tasks(
         state,
@@ -244,6 +288,8 @@ def progress(
                 if purpose
                 else f"{stage} writing tests first"
             )
+        if retrying:
+            headline = f"{headline} · {retrying}"
     elif stage and open_record:
         headline = f"{stage}: activity could not be confirmed."
     elif (check := _mapping(state.get("active_runner_check"))).get("summary"):
@@ -568,6 +614,9 @@ def _asked(needs, state: RunState | None = None):
         questions = needs.get("questions") or []
         if len(questions) == 1 and isinstance(questions[0], dict) and questions[0].get("id") == "requirements_review":
             return "requirements confirmation needed"
+        if needs.get("request_kind") == "connection":
+            # What help is needed, where every client reads it: "1 question to answer" hid it.
+            return "help reaching the model provider: check the network, VPN or sign-in, then answer"
         return f"{_count(len(questions), 'question')} to answer"
     if kind == "review":
         return f"{_count(len(needs.get('criteria') or []), 'requirement')} to review"

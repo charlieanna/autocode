@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_activity as activity_monitor_mod
+    from . import autocode_agent_context as agent_context
     from . import autocode_agent_env as agent_env
     from . import autocode_changed_code_evidence as changed_code_evidence
     from . import autocode_classification_recovery as classification_recovery
@@ -68,6 +69,7 @@ try:
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_activity as activity_monitor_mod
+    import autocode_agent_context as agent_context
     import autocode_agent_env as agent_env
     import autocode_changed_code_evidence as changed_code_evidence
     import autocode_classification_recovery as classification_recovery
@@ -353,6 +355,8 @@ def admit_launch(
 
     It runs inside the intervention admission, before the stage becomes active: a refusal here starts nothing.
     """
+    if reason := agent_context.ask_for_connection(state, record):
+        raise support.Paused(agent_context.ASSISTANCE, reason)
     stale_handoff.capture_launch_binding(state, record, before)
     native_prepared = (
         native.prepare_writer_launch(

@@ -406,6 +406,65 @@ class TaskAndHeadlineTests(unittest.TestCase):
         self.assertEqual("Builder finished", view["headline"])
         self.assertNotIn("working", [item["state"] for item in view["tasks"]["items"]])
 
+    def test_a_working_retry_after_a_provider_stall_says_where_it_is_stuck(self):
+        """2026-12-31 live run: two Requirements attempts timed out before the provider emitted a
+        first event and a third was running, while every client read "Requirements working ·
+        nothing needed from you" for fifteen minutes. The retry and its cause are in the headline
+        and line every client reads."""
+        stalled = {
+            "stage": "requirements_gather",
+            "started_at": "2026-12-31T13:00:31+00:00",
+            "finished_at": "2026-12-31T13:02:02+00:00",
+            "rejected": True,
+            "timed_out": True,
+            "stall_phase": "before_first_event",
+            "exit_code": -15,
+        }
+        # A report repair of the same stage counts as one of its attempts.
+        repair = {**stalled, "stage": "requirements_gather_report_repair", "original_stage": "requirements_gather"}
+
+        def headline(*rows, turns=()):
+            saved = state(active_stage={"stage": "requirements_gather"}, stages=list(rows), turns=list(turns))
+            return project(saved, stage="Requirements")
+
+        view = headline(stalled, repair)
+        self.assertEqual(
+            "Requirements working · retry 3 after the model provider has not started responding", view["headline"]
+        )
+        self.assertTrue(view["line"].startswith(view["headline"] + " ·"))
+        late = {**stalled, "stall_phase": "during_reasoning_or_output"}
+        for row, cause in (
+            (late, "the last attempt timed out"),
+            ({**late, "timed_out": False}, "the last answer was not accepted"),
+            ({**late, "timed_out": False, "rejected": False}, "the last attempt did not finish"),
+        ):
+            with self.subTest(cause=cause):
+                self.assertEqual(f"Requirements working · retry 2 after {cause}", headline(row)["headline"])
+        # A first attempt, a retry after a settled non-failure, after a person's own stop or the cost cap,
+        # or after a failure answering an earlier request keep the plain headline.
+        for rows, turns in (
+            ((), ()),
+            (
+                (stalled, {"stage": "requirements_gather", "finished_at": "2026-12-31T13:20:00+00:00", "exit_code": 0}),
+                (),
+            ),
+            (({**stalled, "timeout_kind": "person"},), ()),
+            (({**stalled, "timeout_kind": "cost"},), ()),
+            ((stalled,), ({"at": "2026-12-31T13:30:00+00:00"},)),
+        ):
+            with self.subTest(rows=rows, turns=turns):
+                self.assertEqual("Requirements working", headline(*rows, turns=turns)["headline"])
+
+    def test_a_connection_help_request_says_what_help_is_needed(self):
+        """The provider stopped answering (autocode_agent_context.ask_for_connection): "1 question to answer"
+        hid what help the run needs from whoever reads the line."""
+        need = {"kind": "answer", "request_kind": "connection", "questions": [{"id": "assist", "question": "?"}]}
+        saved = state(status="PAUSED_AGENT_ASSISTANCE", active_stage=None)
+        view = progress_view.progress(saved, accepted=[], stage="Requirements", needs=need)
+        self.assertEqual(
+            "help reaching the model provider: check the network, VPN or sign-in, then answer", view["needs_you"]
+        )
+
     def test_a_tester_writing_tests_before_the_builder_says_so(self):
         """2026-11-11 live run: "Tester working · 0 of 1 task done" while the Tester wrote the approved
         tests before any Builder ran read as a Tester checking finished work that never came."""

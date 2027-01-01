@@ -109,6 +109,12 @@ environment variable a `-` reads it from; both are null while the run works or n
   independent checks and spending cap still apply. To clarify requirements or scope send
   `ask-human: QUESTION` as the answer. Relay the resulting `human` question to the person and
   pass their reply as `clarification` with the new token. This returns to planning for approval.
+- **Connection help** is an `answer` with `needs.request_kind = connection` (owner decision 2026-12-31).
+  When two calls in a row on one connection (engine and provider) got no response before the provider's
+  first event, AutoCode launches no third call and asks the calling agent; with no agent attached it asks
+  the person (`needs.audience = human`). Answer `assist "retry"` once the provider should work, or
+  `assist "ask-human: QUESTION"` when only the person can fix the network, VPN or sign-in, then pass their
+  reply under the new token. Either answer launches the next call; two more silent calls ask again.
 - **A question** (`answer`) takes your answer and `needs.resolver_token` from the
   view you answered. Several answers to questions of the same request go in one
   call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the

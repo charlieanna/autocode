@@ -18,6 +18,7 @@ import autocode_follow_up as follow_up
 import autocode_goals as goals
 import autocode_replay_recording as replay_recording
 import autocode_requirement_cues as requirement_cues
+import autocode_run_view as run_view
 import autocode_source_log as source_log
 import autocode_stage_context as stage_context
 import autocode_support as support
@@ -120,6 +121,111 @@ class AgentContextUnitTests(unittest.TestCase):
             self.assertEqual(_HYPOTHESIS_CONTEXT, agent_context.for_stage(state, "tester"))
             state["stages"].append({"stage": "builder"})
             self.assertEqual(_HYPOTHESIS_CONTEXT, agent_context.for_stage(state, "builder"))
+
+    def test_an_unreachable_provider_asks_for_help_before_a_third_call(self):
+        """2026-12-31 live run: every call on OpenCode via gocode ended before the provider's first event
+        (network or VPN down). AutoCode made seven such calls over fifty minutes (retries, report repairs
+        of a report that never existed, the Resolver and the Investigator), then ended the run without
+        asking anyone. Two silent calls on one connection now ask the calling agent, or the person when
+        no agent is attached, before a third is launched; the answer lets the next call launch."""
+
+        def call(at, phase="before_first_event", engine="opencode", provider="gocode", **more):
+            return {
+                "stage": "requirements_gather",
+                "finished_at": at,
+                "engine": engine,
+                "provider": provider,
+                "stall_phase": phase,
+                "timed_out": True,
+                "rejected": True,
+                **more,
+            }
+
+        launch = {"stage": "requirements_gather_report_repair", "engine": "opencode", "provider": "gocode"}
+        state = {
+            "workspace": "/w",
+            "status": "RUNNING",
+            "phase": "DISCOVERING",
+            "next_stage": "requirements_gather",
+            "settings": {"agent_integration": True},
+            "stages": [call("13:02"), {"stage": "resolver", "engine": "runner", "finished_at": "13:02"}],
+        }
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "one silent call is retried")
+        for other in (
+            call("13:12", phase="during_reasoning_or_output"),
+            call("13:12", provider="other"),
+            call("13:12", engine="codex", provider=None),
+            # A person's Stop now, or the cost cap, ended the call: not the provider's silence.
+            call("13:12", timeout_kind="person"),
+            call("13:12", timeout_kind="cost"),
+        ):
+            with self.subTest(other=other):
+                self.assertIsNone(
+                    agent_context.ask_for_connection({**state, "stages": [*state["stages"], other]}, launch)
+                )
+        child = {**state, "parent_run": "/parent", "stages": [*state["stages"], call("13:12")]}
+        self.assertIsNone(agent_context.ask_for_connection(child, launch), "a parallel Builder's parent asks")
+        state["stages"].append(call("13:12"))
+        reason = agent_context.ask_for_connection(state, launch)
+        self.assertIn("cannot reach the model provider gocode", reason)
+        self.assertIn("VPN", reason)
+        self.assertEqual((agent_context.ASSISTANCE, reason), (state["status"], state["stop_reason"]))
+        need = agent_context.assistance_need(state)
+        self.assertEqual(
+            ("answer", "connection", "outer_agent"), (need["kind"], need["request_kind"], need["audience"])
+        )
+        self.assertEqual("assist", need["questions"][0]["id"])
+        self.assertIn("ask-human:", need["questions"][0]["question"])
+        token = need["resolver_token"]
+        for answers, key in ((["assist=retry"], "old"), (["clarification=retry"], token), (["assist= "], token)):
+            with self.subTest(answers=answers, key=key), self.assertRaises(ValueError):
+                agent_context.answer_assistance(state, answers, key, "any revision")
+        # Only the person can switch on the VPN: the agent relays the question, and the person's answer resumes.
+        agent_context.answer_assistance(state, ["assist=ask-human: Is your VPN on?"], token, "rev")
+        need = agent_context.assistance_need(state)
+        self.assertEqual(("human", "clarification"), (need["audience"], need["questions"][0]["id"]))
+        self.assertEqual("Is your VPN on?", need["questions"][0]["question"])
+        self.assertEqual(agent_context.ASSISTANCE, state["status"])
+        # The command shown to a person reads the token back with "-" (--resolver-token -).
+        agent_context.answer_assistance(state, ["clarification=It is on now"], "-", "edited source")
+        self.assertEqual(("RUNNING", "DISCOVERING"), (state["status"], state["phase"]))
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "the answer lets the next call launch")
+        state["stages"].append(call("13:25"))
+        self.assertIsNone(agent_context.ask_for_connection(state, launch), "one new silent call is retried")
+        state["stages"].append(call("13:35"))
+        self.assertIsNotNone(agent_context.ask_for_connection(state, launch), "two new silent calls ask again")
+        # A request about another connection does not reset this one's count (a second vendor checks the run).
+        mixed = {
+            **state,
+            "status": "RUNNING",
+            "stages": [call("14:00"), call("14:01", engine="codex", provider=None), call("14:02")],
+            "agent_assistance": [{"kind": agent_context.CONNECTION, "connection": ["codex", None], "stage_count": 2}],
+        }
+        self.assertIsNotNone(agent_context.ask_for_connection(mixed, launch))
+        # Every question in the status view carries the fields the status schema requires.
+        question = run_view.needs(state)["questions"][0]
+        self.assertTrue({"id", "question", "why", "options", "proposed_default", "allow_custom"} <= set(question))
+        # With no agent attached, the person is asked directly.
+        alone = {**state, "settings": {}, "agent_assistance": [], "status": "RUNNING"}
+        agent_context.ask_for_connection(alone, launch)
+        self.assertEqual("human", agent_context.assistance_need(alone)["audience"])
+
+    def test_builder_advice_survives_a_help_request_that_launched_nothing(self):
+        advice = {
+            "stage": "builder",
+            "advice": "Assert the tax amount.",
+            "plan_hash": "approved",
+            "stage_count": 0,
+            "task_id": "task",
+        }
+        state = {
+            "settings": {},
+            "stages": [],
+            "goal_contract": {"hash": "approved"},
+            "current_task": {"id": "task"},
+            "agent_assistance": [advice, {"kind": agent_context.CONNECTION, "answer": "retry", "stage_count": 0}],
+        }
+        self.assertIn("Assert the tax amount.", agent_context.for_stage(state, "builder"))
 
     def test_load_validates_bounds_blank_utf8_and_stdin(self):
         self.assertIsNone(agent_context.load(text=None, path=None))

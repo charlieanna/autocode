@@ -28,12 +28,14 @@ try:
     from . import autocode_prompts as prompts
     from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
+    from . import autocode_stop_kinds as stop_kinds
     from . import autocode_util as util
 except ImportError:
     import autocode_findings as findings
     import autocode_prompts as prompts
     import autocode_run_status as run_status
     import autocode_source_scope as source_scope
+    import autocode_stop_kinds as stop_kinds
     import autocode_util as util
 
 SETTING: Final = "agent_context"
@@ -215,9 +217,88 @@ def offer_assistance(state: RunState, milestone_key: str, workspace) -> bool:
     return True
 
 
+# Two calls in a row on one connection (engine and provider) that ended before the provider's first
+# event: no retry, report repair or Investigator call on it can settle that. Owner decision 2026-12-31,
+# replacing #3798's end without asking for this case: before a third call the run asks the calling
+# agent, which relays to the person when only they can fix it (network, VPN, sign-in); with no agent
+# attached it asks the person. A live run made seven silent calls in fifty minutes, then ended.
+CONNECTION: Final = "connection"
+SILENT_CALLS: Final = 2
+
+
+def ask_for_connection(state: RunState, record) -> str | None:
+    """Pause with a help request when ``record``'s connection did not answer its last calls; its reason, else None.
+
+    Only calls after the previous request count, so the answer lets the next call launch and only two
+    new silent calls ask again. A person's stop or the cost cap ending a call is not the provider's
+    silence (autocode_stop_kinds). A parallel Builder's own run has no one to ask; its parent does."""
+    connection = (record.get("engine"), record.get("provider"))
+    stages = state.get("stages") or []
+    asked = [
+        row
+        for row in state.get("agent_assistance") or []
+        if row.get("kind") == CONNECTION and row.get("connection") == list(connection)
+    ]
+    since = asked[-1]["stage_count"] if asked else 0
+    calls = [
+        row
+        for row in stages[since:]
+        if isinstance(row, dict)
+        and row.get("finished_at")
+        and (row.get("engine"), row.get("provider")) == connection
+        and not stop_kinds.unfailed(row.get("timeout_kind"))
+    ][-SILENT_CALLS:]
+    if (
+        not connection[0]
+        or state.get("parent_run")
+        or len(calls) < SILENT_CALLS
+        or any(row.get("stall_phase") != "before_first_event" for row in calls)
+    ):
+        return None
+    reason = (
+        f"AutoCode cannot reach the model provider {connection[1] or connection[0]}: its last {SILENT_CALLS} "
+        "calls got no response. Check the network, VPN or sign-in it needs, then answer to try again."
+    )
+    request = {
+        "kind": CONNECTION,
+        "milestone_key": None,
+        "stage": state.get("next_stage"),
+        "connection": list(connection),
+        "stage_count": len(stages),
+        "at": util.now(),
+        "phase": state.get("phase"),
+        "reason": reason,
+    }
+    if not (state.get("settings") or {}).get("agent_integration"):
+        request["question"] = reason
+    state.setdefault("agent_assistance", []).append(request)
+    run_status.pause(state, ASSISTANCE, reason)
+    return reason
+
+
 def assistance_need(state: RunState) -> dict:
-    task = state["current_task"] or {}
     request = state["agent_assistance"][-1]
+    if request.get("kind") == CONNECTION:
+        human = bool(request.get("question"))
+        return {
+            "kind": "answer",
+            "request_kind": CONNECTION,
+            "stage": request["stage"],
+            "audience": "human" if human else "outer_agent",
+            "resolver_token": util.digest([state.get("workspace"), request]),
+            "questions": [
+                {
+                    "id": "clarification" if human else "assist",
+                    "question": request.get("question")
+                    or (
+                        request["reason"] + " Reply 'retry' once it should work, or 'ask-human: QUESTION' "
+                        "when only the person can fix it."
+                    ),
+                }
+            ],
+            "reason": request["reason"],
+        }
+    task = state["current_task"] or {}
     question = request.get("question")
     stage = request.get("stage", "builder")
     if stage != "builder":
@@ -254,6 +335,32 @@ def answer_assistance(state: RunState, answers, token, revision):
     need = assistance_need(state)
     request = state["agent_assistance"][-1]
     key, _, text = answers[0].partition("=") if answers else ("", "", "")
+    if token == "-":
+        # The command shown to a person reads the token back from the run it names, as
+        # autocode_resolver_human.cli_token does for its requests; it grants nothing the run does not hold.
+        token = need["resolver_token"]
+    if request.get("kind") == CONNECTION:
+        # Nothing in the source binds a connection, so a person's edits while it waits do not refuse the answer.
+        if (
+            not answers
+            or len(answers) != 1
+            or state.get("status") != ASSISTANCE
+            or request.get("answered_at")
+            or key != need["questions"][0]["id"]
+            or token != need["resolver_token"]
+        ):
+            raise ValueError("Stale or mismatched assistance request. Inspect the current status.")
+        text = text.strip()
+        normalize(text, flag="Assistance")
+        if need["audience"] == "outer_agent" and text.startswith("ask-human:"):
+            question = text.removeprefix("ask-human:").strip()
+            normalize(question, flag="Clarification")
+            request.update(question=question, asked_at=util.now())
+            run_status.pause(state, ASSISTANCE, request["reason"])
+        else:
+            request.update(answer=text, answered_at=util.now())
+            run_status.running(state, request["phase"])
+        return None
     if (
         not answers
         or len(answers) != 1
@@ -286,8 +393,10 @@ def answer_assistance(state: RunState, answers, token, revision):
 
 def for_stage(state: RunState, stage: str) -> str | None:
     """Outer-agent context is supplied to planning and execution stages; execution rules keep the approved plan first."""
-    if stage in ASSISTED_STAGES and state.get("agent_assistance"):
-        request = state["agent_assistance"][-1]
+    advised = [row for row in state.get("agent_assistance") or [] if row.get("kind") != CONNECTION]
+    if stage in ASSISTED_STAGES and advised:
+        # A help request for a silent provider launched nothing, so the advice before it still applies.
+        request = advised[-1]
         task = state.get("current_task") or {}
         if (
             request.get("advice")

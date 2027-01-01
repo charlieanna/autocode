@@ -320,6 +320,10 @@ Leave writes to the Builder and verification to the independent checks. For Buil
 decide a requirement or scope choice, answer with `ask-human: QUESTION`. Never escalate retries,
 evidence handling or other machinery. For `human`, relay the exact question and wait for the
 person's answer. Use the new token and question ID. The decision returns to planning.
+When `needs.request_kind` is `connection`, the model provider stopped answering: check what you can
+(the network, VPN or sign-in it needs). Answer `assist "retry"` once it should work, or, when only the
+person can fix it, `assist "ask-human: QUESTION"` and relay their answer under the new token. Either
+answer launches the next call; AutoCode asks again only after two more calls get no response.
 
 A stop is a summary with `working` false. Say in plain words what AutoCode needs
 (`pause_category_label`, `explanation`). Never print raw approval or resolver

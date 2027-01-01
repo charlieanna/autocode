@@ -189,6 +189,8 @@ _INTERVENTION_PAUSES = frozenset(
         "PAUSED_INTERVENTION",
         "PAUSED_INTERVENTION_PENDING",
         "PAUSED_INTERVENTION_ACK",
+        # The launch gate's help request (autocode_agent_context.ask_for_connection): nothing launched.
+        "PAUSED_AGENT_ASSISTANCE",
     }
 )
 PLANNING = roles.ALL_PLANNING_STAGES
