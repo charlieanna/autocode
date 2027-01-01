@@ -2059,6 +2059,8 @@ def render_plan(plan: dict) -> str:
             if isinstance(entry, dict):
                 lines.append(f"      Replaces existing test: {entry.get('file')}::{entry.get('test')}")
         lines.append(f"      Checked by: {row['verification_method']}")
+        for group in row.get("review_evidence") or []:
+            lines.append(f"      Record {', '.join(group['fields'])} for each of {', '.join(group['cases'])}.")
         if row["human_review"]:
             lines.append("      You check this one yourself.")
     # The completion order the approval binds (#2434): a milestone can carry work the criteria

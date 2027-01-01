@@ -526,6 +526,8 @@ def _criteria(rows, *, review=False, observed_behavior="", legacy_escape=False) 
             out += ["Verified by:", "", *_block(method), ""]
         else:
             out += [f"Verified by: {_code(method)}", ""]
+        for group in row.get("review_evidence") or []:
+            out += [f"Record {_names(group['fields'], code=True)} for each of {_names(group['cases'], code=True)}.", ""]
         if row.get("human_review"):
             out += ["A person reviews the result before the run completes.", ""]
         elif review:

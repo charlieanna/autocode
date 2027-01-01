@@ -54,6 +54,30 @@ behaviors and evidence rather than one umbrella claim. The Plan Reviewer checks 
 the sources for omissions. The Builder and Tester each do the work independently. Completion checks
 the evidence against the original sources again. A schema check cannot establish behavior.
 
+When review_scope.evidence_cases is present, it gives the minimum case names and fields.
+Number description blocks and truncated spans from 1 in source order. Issue keys are source IDs.
+The Planner gives every criterion a review_evidence array. A group such as
+{{"cases":["empty input","encoded input"],"fields":["bytes","offset","decoded"]}}
+requires every field for every case. Assign each minimum case once, keeping its required fields.
+Add the specific cases and columns the sources and diff require. Use separate fields for every
+output segment on each revision (including unchanged rows), each input, intermediate value and
+result. Group comparable cases so they all require the same trace. Give each distinct consumer
+and condition its own case. For consumer:nondefault vary configuration, for consumer:alternate_context
+change the caller or environment, for consumer:disabled exercise the unchanged path, and for
+consumer:side_effects compare with and without the operation. Where a check cannot apply, plan
+to show why from the source. The Plan Reviewer compares the groups with the original examples,
+calculations and affected paths and corrects omissions before approval.
+
+For an approved plan with review_evidence, include "observations" in {report}, keyed by exact
+case name, then exact field name. Store each actual value there, for example
+{{"empty input":{{"bytes":0,"offset":0,"decoded":"empty payload"}}}}. Quote blank output explicitly.
+Keep checked as a summary and refer to cases by name. Cite evidence for any non-applicability
+or deferral. For a measurement you cannot make, use {{"unverified":1}} as the value, pointing
+to its specific explanation in unverified (1-based). Each truncated span's gap uses such a
+reference. A summary, a pass label or a scratch file alone earns no credit. Run report-check
+before handoff when available. The Tester independently checks every observation against the
+actual results. The Completion Reviewer checks both the coverage and the values in {report}.
+
 Before drafting, read the surrounding code using the runner's review_context_diff argument list
 when present. Widen the view to read whole neighboring tests. Inspect the original tests immediately
 before and after each group of new cases. Which still exercise an affected path or option, even
