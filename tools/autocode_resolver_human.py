@@ -1036,7 +1036,6 @@ def refresh_stranded(state: RunState, *, scope_question: bool = False):
     identity = entry["identity"]
     proposal = identity.get("proposal") or {}
     questions = proposal.get("questions") or []
-    binding = _binding(state)
     previous = identity.get("binding") or {}
     if scope_question:
         if (
@@ -1046,13 +1045,13 @@ def refresh_stranded(state: RunState, *, scope_question: bool = False):
             or state.get("status") not in (proposal.get("status"), "PAUSED_INVALID_OUTPUT")
         ):
             return None
-    elif (
-        state.get("status") != proposal.get("status")
-        or binding["runtime_sources"] == previous.get("runtime_sources")
-        or disposition.refused(state, proposal)
-    ):
+    elif state.get("status") != proposal.get("status") or disposition.refused(state, proposal):
         return None
-    if (
+    try:
+        binding = _binding(state)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None  # an unreadable frontier (an unsealed contract) refreshes nothing, as in current()
+    if (not scope_question and binding["runtime_sources"] == previous.get("runtime_sources")) or (
         {key: value for key, value in binding.items() if key != "runtime_sources"}
         != {key: value for key, value in previous.items() if key != "runtime_sources"}
         or any(binding["interruptions"].values())

@@ -107,11 +107,17 @@ class ResolverHumanTests(unittest.TestCase):
             refreshed = human.refresh_stranded(self.state)
             self.assertEqual(refreshed, human.current(self.state))
         self.assertEqual(published["request"], refreshed["request"])
+        with (
+            patch.object(human, "_binding", side_effect=ValueError("unsealed contract")),
+            patch.object(human, "current", return_value=None),
+        ):
+            self.assertIsNone(human.refresh_stranded(self.state), "an unreadable frontier refreshes nothing")
         self.state.pop(human.PUBLIC)
         self.publish_operational()
         before = copy.deepcopy(self.state)
-        with patch.object(human, "_binding", return_value={**human._binding(self.state), "runtime_sources": "new"}):
+        with patch.object(human, "_binding") as sampled:
             self.assertIsNone(human.refresh_stranded(self.state))
+        sampled.assert_not_called()  # refused before the workspace is hashed
         self.assertEqual(before, self.state)
 
     def test_assigned_scope_refresh_does_not_rebind_other_changes_or_gates(self):
