@@ -53,7 +53,7 @@ def _candidate(state: RunState):
     candidate = copy.deepcopy(state)
     run_status.pause(candidate, "WAITING_FOR_USER")
     try:
-        published = human.current(candidate) or human.refresh_assigned_scope(candidate)
+        published = human.current(candidate) or human.refresh_stranded(candidate, scope_question=True)
     except ValueError:
         return None
     if (

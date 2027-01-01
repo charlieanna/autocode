@@ -16,7 +16,7 @@ class AssignmentActionTests(unittest.TestCase):
         with (
             patch.object(action.assignment, "current", return_value={"identity": "current"}),
             patch.object(action.human, "current", return_value=None),
-            patch.object(action.human, "refresh_assigned_scope", return_value=published) as refresh,
+            patch.object(action.human, "refresh_stranded", return_value=published) as refresh,
             patch.object(action.human, "supersede_assigned_scope") as supersede,
         ):
             self.assertEqual(
@@ -32,7 +32,7 @@ class AssignmentActionTests(unittest.TestCase):
                     None,
                 ),
             )
-        refresh.assert_called_once_with(state)
+        refresh.assert_called_once_with(state, scope_question=True)
         supersede.assert_called_once_with(state, published, [], {"identity": "current"})
         runner.write_json.assert_called_once()
 
@@ -98,7 +98,7 @@ class AssignmentActionTests(unittest.TestCase):
                 with (
                     patch.object(action.assignment, "current", return_value={"identity": "current"}),
                     patch.object(action.human, "current", return_value=None),
-                    patch.object(action.human, "refresh_assigned_scope", return_value=published),
+                    patch.object(action.human, "refresh_stranded", return_value=published),
                     patch.object(action.human, "supersede_assigned_scope") as supersede,
                 ):
                     with self.assertRaisesRegex(ValueError, "cannot release"):

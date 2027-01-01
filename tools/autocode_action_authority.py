@@ -521,6 +521,11 @@ def reconsider(runner, args, parser, state: RunState, state_path, run_dir, works
         and (state.get(resolver_human.PUBLIC) or {}).get("scope") == "operational_exhaustion"
     ):
         if not resolver_runtime.reconsider_operational_request(runner, state, run_dir, workspace):
+            if not resolver_human.current(state) and resolver_human.refresh_stranded(state):
+                # The view offered this refresh because an update to AutoCode expired the request.
+                runner.write_json(state_path, state)
+                print(lifecycle.render(state))
+                return 2
             if state.get("stop_reason"):
                 print(state["stop_reason"])
             print("AutoResolver retained the operational request; no unchanged, permitted recovery credit was proven.")

@@ -57,7 +57,7 @@ class ResolverHumanTests(unittest.TestCase):
         fresh_binding = {**original_binding, "runtime_sources": "repaired-runtime"}
         with patch.object(human, "_binding", return_value=fresh_binding):
             self.assertIsNone(human.current(self.state))
-            refreshed = human.refresh_assigned_scope(self.state)
+            refreshed = human.refresh_stranded(self.state, scope_question=True)
             self.assertEqual(old["questions"], refreshed["questions"])
             self.assertNotEqual(old["request_id"], refreshed["request_id"])
             self.assertEqual(refreshed, human.current(self.state))
@@ -65,6 +65,24 @@ class ResolverHumanTests(unittest.TestCase):
         self.assertEqual([], self.state["user_events"])
         self.assertEqual("draft", self.state["goal_contract"]["approval_status"])
         self.assertEqual("superseded", self.state["resolver"]["human_escalations"][old["request_id"]]["status"])
+
+    def test_any_request_stranded_only_by_an_update_to_autocode_is_refreshed(self):
+        """2026-12-31 live run: updating AutoCode expired a provider budget question, and the refresh the
+        view offered reissued only workspace-scope questions, so it changed nothing and the run could not
+        go on. Any authentic request whose only change is AutoCode's own code is reissued as it was."""
+        self.queue_question()
+        self.assertEqual("escalate", human.evaluate(self.state))
+        old = human.current(self.state)
+        fresh = {**human._binding(self.state), "runtime_sources": "updated-autocode"}
+        with patch.object(human, "_binding", return_value=fresh):
+            self.assertIsNone(human.current(self.state))
+            self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
+            refreshed = human.refresh_stranded(self.state)
+            self.assertEqual(old["questions"], refreshed["questions"])
+            self.assertNotEqual(old["request_id"], refreshed["request_id"])
+            self.assertEqual(refreshed, human.current(self.state))
+        with patch.object(human, "_binding", return_value={**fresh, "settings": "changed"}):
+            self.assertIsNone(human.refresh_stranded(self.state), "another change is not refreshed")
 
     def test_assigned_scope_refresh_does_not_rebind_other_changes_or_gates(self):
         self.question["id"] = "workspace-scope-current"
@@ -79,7 +97,7 @@ class ResolverHumanTests(unittest.TestCase):
                 with patch.object(
                     human, "_binding", return_value={**binding, "runtime_sources": "new", field: "changed"}
                 ):
-                    self.assertIsNone(human.refresh_assigned_scope(self.state))
+                    self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
                 self.assertEqual(original, self.state)
         for change in ("question", "token", "consumed"):
             with self.subTest(change=change):
@@ -93,7 +111,7 @@ class ResolverHumanTests(unittest.TestCase):
                     self.state["resolver"]["human_escalations"][key]["status"] = "consumed"
                 before = copy.deepcopy(self.state)
                 with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}):
-                    self.assertIsNone(human.refresh_assigned_scope(self.state))
+                    self.assertIsNone(human.refresh_stranded(self.state, scope_question=True))
                 self.assertEqual(before, self.state)
 
     def test_assigned_scope_refresh_recovers_its_refused_action_pause(self):
@@ -104,7 +122,7 @@ class ResolverHumanTests(unittest.TestCase):
         binding = human._binding(self.state)
         self.state["status"] = "PAUSED_INVALID_OUTPUT"
         with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}):
-            self.assertIsNotNone(human.refresh_assigned_scope(self.state))
+            self.assertIsNotNone(human.refresh_stranded(self.state, scope_question=True))
             self.assertEqual("WAITING_FOR_USER", self.state["status"])
 
     def setUp(self):

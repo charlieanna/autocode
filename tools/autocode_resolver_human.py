@@ -1014,12 +1014,15 @@ def restage_pending(state: RunState):
     return True
 
 
-def refresh_assigned_scope(state: RunState):
-    """Reissue an authentic scope-only receipt stranded solely by a runtime repair.
+def refresh_stranded(state: RunState, *, scope_question: bool = False):
+    """Reissue an authentic published request stranded solely by a runtime repair.
 
-    The caller still validates the exact core-owned repository assignment. No
-    source, contract, settings, accounting or other frontier change is accepted.
-    Publication grants no answer, plan approval or execution authority.
+    A request is bound to AutoCode's own code (``runtime_sources``), so updating AutoCode expires every
+    question it left waiting; a refresh that reissued only workspace-scope questions left a provider's
+    budget question expired for good, and the view offered a refresh that changed nothing (2026-12-31).
+    No source, contract, settings, accounting or other frontier change is accepted. Publication grants
+    no answer, plan approval or execution authority. With ``scope_question`` only a core-assigned
+    workspace-scope question qualifies; its caller still validates the exact repository assignment.
     """
     live = current(state)
     if live:
@@ -1031,9 +1034,14 @@ def refresh_assigned_scope(state: RunState):
     proposal = identity.get("proposal") or {}
     questions = proposal.get("questions") or []
     if (
-        proposal.get("scope") not in ("clarification", "intake")
-        or not questions
-        or any(not str(row.get("id", "")).startswith("workspace-scope-") for row in questions)
+        not questions
+        or (
+            scope_question
+            and (
+                proposal.get("scope") not in ("clarification", "intake")
+                or any(not str(row.get("id", "")).startswith("workspace-scope-") for row in questions)
+            )
+        )
         or state.get("status") not in (proposal.get("status"), "PAUSED_INVALID_OUTPUT")
     ):
         return None
