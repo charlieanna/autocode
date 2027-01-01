@@ -1896,7 +1896,7 @@
 
 
 <h1 id="task-run-interface">Task-run interface<a class="headerlink" href="#task-run-interface" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/1c9a2e8ec1bd0ec994737a7d1b4cd78a55c82170/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/970415741691fcd6ce5c2681d8702b6e451e2ca1/README.md">← Back to README</a></p>
 <p>How a program drives one AutoCode task run: start it, read where it stands,
 answer what it asks, and let it continue. This is the only supported way for
 code outside the runner (the scenario harness, <code>autocode issue</code>, the
@@ -3324,7 +3324,7 @@ attempts' elapsed over the deliveries). An early stop therefore never counts as 
 <h2 id="canonical-completion-evidence">Canonical completion evidence<a class="headerlink" href="#canonical-completion-evidence" title="Permanent link">&para;</a></h2>
 <p>Every newly completed task publishes <code>evidence.json</code> and <code>evidence.md</code> beside
 its <code>state.json</code>. The version 1 JSON schema is
-<a href="https://github.com/charlieanna/autocode/blob/1c9a2e8ec1bd0ec994737a7d1b4cd78a55c82170/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
+<a href="https://github.com/charlieanna/autocode/blob/970415741691fcd6ce5c2681d8702b6e451e2ca1/tools/autocode-schemas/evidence-report.schema.json"><code>tools/autocode-schemas/evidence-report.schema.json</code></a>.
 Markdown is rendered deterministically from that document. The report records
 the approved plan, checked source snapshot, criterion results, independent
 commands and their exit codes, artifact paths and hashes, roles/models and
@@ -4206,7 +4206,7 @@ blocking finding. Identical failures only support that exemption when the cited
 file and line range are verified unchanged in the actual applied scratch source;
 changed, unknown and out-of-range locations retain the blocker. Legacy findings
 and reviews without an explicit patch retain blocking behavior. This attribution
-applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/1c9a2e8ec1bd0ec994737a7d1b4cd78a55c82170/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
+applies to review findings, not the task's acceptance criteria. See <a href="https://github.com/charlieanna/autocode/blob/970415741691fcd6ce5c2681d8702b6e451e2ca1/docs/bugs/2026-10-19-review-patch-attribution.md">patch attribution</a>.</p>
 <p><code>proof_stability</code> is the proving tests' repeats: <code>repeats</code>, <code>unstable</code> (each
 test, which side, its kind and the run outcomes), <code>unrepeated</code>, <code>next_step</code> when
 a test disagreed, and <code>note</code>; <code>null</code> when the proof did not repeat tests.
@@ -5913,13 +5913,27 @@ an ignored scratch directory. The reviewer checks the processed files before cre
 The review compares recursive checks with explicit tracked files. Cached test dependencies needed
 inside a private temporary directory are staged in scratch and independently verified.
 The review records individual commitments in <code>parts</code> and deferred work in <code>remaining_work</code>.</p>
-<p>For a single identified PR, <code>review_scope.evidence_cases</code> names the minimum cases and fields.
+<p>For a single identified PR, Requirements records a <code>review_inventory</code> before the Planner drafts
+criteria. It classifies the description and individual inline subjects, so two tool claims in a
+paragraph can be checked separately. It also names additional examples from the diff, the values
+to trace for every example, the consumers and conditions that need independent checks, and
+agreed follow-ups from linked issues and discussion.</p>
+<p><code>review_scope.evidence_cases</code> carries these minimum cases and fields through plan revisions.
 They cover the numbered description blocks, linked issues, truncated spans and four ways to
 exercise affected consumers. Check a nondefault configuration, another execution context,
 the path with the feature disabled and the effects of the operation itself. A case that cannot
 apply needs a reason grounded in the source. The Planner adds the individual examples,
 output segments, intermediate values and measurements that the change requires. The Plan
 Reviewer checks the list for omissions against the original sources and diff.</p>
+<p>Record the attributes of each issue reproduction on both revisions alongside its output. Compare
+side effects with and without the operation. For numbered claims, tools and examples, <code>part</code> points
+to a distinct entry in <code>parts</code> in source order and <code>judgment</code> matches that entry. An unsettled claim
+uses the same explicit gap for both. A deferred subject points to its entry in <code>remaining_work</code>.
+These references start at 1. Approved reviews keep their frozen cases and fields.</p>
+<p>For multiline checks, pass a literal script directly to the interpreter or use a quoted here-document.
+AutoCode preserves literal standard input for replay and checks literal arguments against the receipt.
+It never reads a mutable script to reconstruct a command. With the event log available, <code>report-check</code>
+can flag a capture that needs repeating before the Tester gives up its tools.</p>
 <p>Each criterion lists its groups in <code>review_evidence</code>. For example, a group with
 <code>"cases": ["empty", "compressed"]</code> and <code>"fields": ["size", "offset"]</code> requires four values.
 The approval view shows these groups. The Builder records the actual values under
