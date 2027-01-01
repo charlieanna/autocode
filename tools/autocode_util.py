@@ -334,6 +334,16 @@ _SECRET_PATTERNS = (
     (re.compile(r"AKIA[0-9A-Z]{16}"), _REDACTED),
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), _REDACTED),
     (re.compile(r"xox[baprs]-[0-9A-Za-z-]{12,}"), _REDACTED),
+    # Prefixed keys whose prefix names the service: Stripe secret/restricted
+    # (not the public pk_ publishable key) and webhook signing secrets, npm,
+    # Hugging Face, PyPI, SendGrid and DigitalOcean tokens.
+    (re.compile(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"), _REDACTED),
+    (re.compile(r"whsec_[A-Za-z0-9]{16,}"), _REDACTED),
+    (re.compile(r"npm_[A-Za-z0-9]{30,}"), _REDACTED),
+    (re.compile(r"hf_[A-Za-z0-9]{30,}"), _REDACTED),
+    (re.compile(r"pypi-[A-Za-z0-9_-]{20,}"), _REDACTED),
+    (re.compile(r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"), _REDACTED),
+    (re.compile(r"dop_v1_[0-9a-fA-F]{32,}"), _REDACTED),
     # A JWT: the base64 header always opens with the `{"` these letters encode.
     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), _REDACTED),
     (re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/-]{8,}={0,2}"), r"\1" + _REDACTED),
@@ -353,7 +363,7 @@ _SECRET_PATTERNS = (
         re.compile(
             r"(?i)((?<![A-Za-z0-9_-])(?!(?:contract_token|token_variable)\b)"
             r"(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
-            r"(?:api[_-]?key|secret|token|password|passwd)(?:[_-][A-Za-z0-9]{1,32}){0,3}"
+            r"(?:api[_-]?key|account[_-]?key|private[_-]?key|secret|token|password|passwd)(?:[_-][A-Za-z0-9]{1,32}){0,3}"
             r"[\"']?\s*[=:]\s*[\"']?)(?!r[1-9]\d*:[0-9a-f]{64}\b)[^\s'\"]{8,}"
         ),
         r"\1" + _REDACTED,

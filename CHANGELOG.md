@@ -11,6 +11,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Export redaction masks prefixed API keys and key assignments.** Stripe secret/restricted
+  and webhook signing secrets, npm, Hugging Face, PyPI, SendGrid and DigitalOcean tokens left
+  the run directory unmasked, as did `AccountKey=` (Azure connection strings) and
+  `private_key=` assignments, whose names carry no api/secret/token segment. A Stripe
+  publishable `pk_` key and short prefixed words in prose stay readable.
 - **Export redaction masks a multiline PEM private key whole.** The pattern added with the
   credential shapes below stopped at the first line end, so every base64 body line after the
   first left the run directory unmasked; complete and truncated keys (including encrypted
