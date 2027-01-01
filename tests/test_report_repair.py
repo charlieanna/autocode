@@ -2478,6 +2478,17 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": saved["i
                 runner.execute_report_repair(resumed, self.run, self.root)
         self.assertEqual(2, support.read(self.run / "state.json")["pending_report_repair"]["attempts"])
 
+    def test_a_repair_the_launch_gate_refuses_for_an_unreachable_provider_is_not_charged(self):
+        """The launch gate asks for help when the provider stopped answering (autocode_agent_context.
+        ask_for_connection) before the repair starts; charging it would leave the answered run at its
+        repair limit, the end without asking that the help request replaces (live run 2026-12-31)."""
+        self.queue()
+        refused = support.Paused("PAUSED_AGENT_ASSISTANCE", "AutoCode cannot reach the model provider gocode")
+        with patch.object(runner, "run_role", side_effect=refused), self.assertRaises(support.Paused):
+            runner.execute_report_repair(self.state, self.run, self.root)
+        self.assertEqual(0, self.state["pending_report_repair"]["attempts"])
+        self.assertEqual(0, support.read(self.run / "state.json")["pending_report_repair"]["attempts"])
+
     def test_missing_completion_never_qualifies_for_repair(self):
         pending = self.queue()
         state = copy.deepcopy(self.state)

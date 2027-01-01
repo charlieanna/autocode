@@ -1694,7 +1694,12 @@ def needs(
     ):
         return None
     if status == agent_context.ASSISTANCE:
-        return agent_context.assistance_need(state) if state.get("agent_assistance") else None
+        if not state.get("agent_assistance"):
+            return None
+        assistance = agent_context.assistance_need(state)
+        # The status schema requires every question's fields (why, options, proposed_default, allow_custom).
+        assistance["questions"] = [_question_view(question) for question in assistance["questions"]]
+        return assistance
     if status == "PAUSED_VERIFICATION_UNCERTAIN" and (
         runner_check.restart_recoverable(state, run_dir or state.get("run_dir"))
         or runner_check.cleanup_recoverable(state, run_dir or state.get("run_dir"))

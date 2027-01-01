@@ -180,6 +180,46 @@ class ReviewerFallbackTests(unittest.TestCase):
         self.assertNotIn("reviewer_fallback_grant", record)
 
 
+class ConnectionGateTests(unittest.TestCase):
+    def test_a_silent_provider_refuses_the_launch_before_anything_else(self):
+        """Every model launch passes admit_launch; two silent calls on its connection ask for help there,
+        before any binding, charge or provider start (autocode_agent_context.ask_for_connection)."""
+        silent = {"engine": "opencode", "provider": "gocode", "stall_phase": "before_first_event"}
+        state = {
+            "status": "RUNNING",
+            "phase": "DISCOVERING",
+            "next_stage": "requirements_gather",
+            "settings": {"agent_integration": True},
+            "stages": [{**silent, "finished_at": "13:02"}, {**silent, "finished_at": "13:12"}],
+        }
+        record = {"stage": "requirements_gather", "engine": "opencode", "provider": "gocode"}
+        with (
+            patch.object(role_launch.stale_handoff, "capture_launch_binding") as later_step,
+            self.assertRaises(Paused) as caught,
+        ):
+            role_launch.admit_launch(state, record, {}, "/w", "/run", **dict.fromkeys(ADMIT_OPTIONS))
+        self.assertEqual("PAUSED_AGENT_ASSISTANCE", caught.exception.status)
+        self.assertIn("cannot reach the model provider gocode", str(caught.exception))
+        later_step.assert_not_called()
+
+
+ADMIT_OPTIONS = (
+    "native",
+    "native_isolation",
+    "worker_context",
+    "command",
+    "environment",
+    "child_environment",
+    "visual_context",
+    "original_stage",
+    "report_only",
+    "joint_stage",
+    "fallback_route",
+    "retry_authorization",
+    "controller",
+)
+
+
 class ActivityReporterTests(unittest.TestCase):
     def test_every_observation_is_saved_and_one_line_is_printed_per_change(self):
         save, state, record = MagicMock(), {}, {}
