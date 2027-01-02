@@ -11,6 +11,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The dependency worker refuses a non-finite `--interval`.** Its `interval < 1` check let `nan`
+  through (every comparison is false) and accepted `inf`, so `--watch` crashed or slept forever
+  instead of rechecking for the producer's delivery; it now reads the shared positive-finite parser
+  type, and intervals under one second are still refused.
 - **Export redaction masks a multiline PEM private key whole.** The pattern added with the
   credential shapes below stopped at the first line end, so every base64 body line after the
   first left the run directory unmasked; complete and truncated keys (including encrypted
