@@ -6,7 +6,6 @@ run's settings. The run asked the person instead.
 """
 
 import json
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -152,16 +151,14 @@ class InvestigatorAfterExhaustedRecoveryCliTests(unittest.TestCase):
             cwd=self.root,
             timeout=600,
         )
-        status = subprocess.run(
-            [*run.command, "--status", "--workspace", str(self.project), "--run-dir", str(run.run_dir)],
-            env=self.env,
-            cwd=self.root,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        )
-        view = json.loads(status.stdout)["view"]
+        # Two calls without a first event must ask for connection help before a third call (#4822).
+        view = run.status()
+        need = view["needs"]
+        self.assertEqual(("answer", "connection", "human"), (need["kind"], need["request_kind"], need["audience"]))
+        attempts = view["usage"]["accounting"]["attempts"]
+        self.assertEqual(["requirements_gather"] * 2, [row["stage"] for row in attempts if not row["runner_owned"]])
+        run.answer("clarification", "Retry the connection.", resolver_token=need["resolver_token"])
+        view = run.advance_until_input()
         stages = [row["stage"] for row in view["usage"]["accounting"]["attempts"] if not row["runner_owned"]]
         # Three timed-out Requirements attempts, then the Investigator itself runs (and, on this silent
         # tool, times out too); it is never refused before launch.
